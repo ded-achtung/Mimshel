@@ -154,6 +154,9 @@ pub struct SelectionRenderer {
     /// Картинка ARGB, созданная для окна desktop-band. Живёт как окно Shell.
     picture: u32,
     previous: Option<Rect>,
+    /// The screen's size for the selection being drawn: asked from the
+    /// server once per selection, not on every move of the pointer.
+    screen: Option<(u16, u16)>,
 }
 
 impl SelectionRenderer {
@@ -205,6 +208,7 @@ impl SelectionRenderer {
         Some(Self {
             picture,
             previous: None,
+            screen: None,
         })
     }
 
@@ -219,7 +223,8 @@ impl SelectionRenderer {
 
     /// Каждый переход обновляет лишь отличающиеся участки заливки и границы.
     pub fn paint(&mut self, d: &Display, rect: (f32, f32, f32, f32)) -> Result<()> {
-        let next = Rect::from_points(rect, d.scale(), d.screen_pixels());
+        let screen = *self.screen.get_or_insert_with(|| d.screen_pixels());
+        let next = Rect::from_points(rect, d.scale(), screen);
         if next == self.previous {
             return Ok(());
         }
@@ -248,6 +253,8 @@ impl SelectionRenderer {
         }
         d.conn.flush()?;
         self.previous = None;
+        // The next selection asks again: the screen may have changed.
+        self.screen = None;
         Ok(())
     }
 }

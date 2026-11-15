@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -85,7 +86,21 @@ struct DragOut {
     queued: Option<[u32; 5]>,
     /// Что сейчас разрешено в `XdndActionList`: `Some(true)` — только копия.
     only_copy: Option<bool>,
+    /// When the window under the pointer was last looked up, and the
+    /// motion that came sooner than [`MOTION_GAP`] after it (see there).
+    looked: Option<Instant>,
+    held: Option<(i16, i16, bool)>,
+    /// Which windows take drops (`XdndAware` and its version), as answered
+    /// during this drag: asked once per window, not on every motion.
+    aware: HashMap<Window, Option<u32>>,
 }
+
+/// The least time between two lookups of the window under the pointer.
+/// A lookup is up to sixteen round trips to the server, and a mouse reports
+/// up to a thousand motions a second: without a limit the drag fell behind
+/// the pointer. A motion that comes sooner is held and looked up with the
+/// next one or when the button is released, so the drop is never stale.
+const MOTION_GAP: Duration = Duration::from_millis(8);
 
 pub(crate) type DropCell = Mutex<DropState>;
 
@@ -174,7 +189,13 @@ impl Display {
         if out.source == 0 {
             return DragTarget::Own;
         }
-        let (hit, version) = self.drop_window_at(out.source, px, py);
+        if out.looked.is_some_and(|at| at.elapsed() < MOTION_GAP) {
+            out.held = Some((x, y, copy));
+            return out.last;
+        }
+        out.looked = Some(Instant::now());
+        out.held = None;
+        let (hit, version) = self.drop_window_at(out.source, px, py, &mut out.aware);
         if hit != out.target {
             if out.target != 0 {
                 self.send_client(out.target, a.XdndLeave, [out.source, 0, 0, 0, 0]);
@@ -239,6 +260,16 @@ impl Display {
     /// Отпустили кнопку. Над согласной программой — бросаем ей файлы
     /// (дальше она сама: переместит или скопирует); иначе — отменяем.
     pub fn drag_end(&self) -> DragTarget {
+        // The last motion may have been held back: the drop goes where the
+        // pointer is, not where it was a moment ago.
+        let held = {
+            let mut st = self.drop.lock().unwrap_or_else(|p| p.into_inner());
+            st.out.looked = None;
+            st.out.held.take()
+        };
+        if let Some((x, y, copy)) = held {
+            self.drag_motion(x, y, copy);
+        }
         let a = &self.atoms;
         let mut st = self.drop.lock().unwrap_or_else(|p| p.into_inner());
         let out = &mut st.out;
@@ -266,7 +297,13 @@ impl Display {
     /// Окно, принимающее перетаскивание, под точкой (в пикселях): спускаемся
     /// от корня по окнам под указателем (картинка, которую тащат, мышь
     /// пропускает). Наше окно — `(0, u32::MAX)`, не принимает — `(0, 0)`.
-    fn drop_window_at(&self, own: Window, x: i16, y: i16) -> (Window, u32) {
+    fn drop_window_at(
+        &self,
+        own: Window,
+        x: i16,
+        y: i16,
+        aware: &mut HashMap<Window, Option<u32>>,
+    ) -> (Window, u32) {
         let mut parent = self.root;
         for _ in 0..8 {
             let Some(child) = self
@@ -282,12 +319,13 @@ impl Display {
             if child == own {
                 return (0, u32::MAX);
             }
-            let version = self
-                .conn
-                .get_property(false, child, self.atoms.XdndAware, AtomEnum::ATOM, 0, 1)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .and_then(|r| r.value32().and_then(|mut v| v.next()));
+            let version = *aware.entry(child).or_insert_with(|| {
+                self.conn
+                    .get_property(false, child, self.atoms.XdndAware, AtomEnum::ATOM, 0, 1)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            });
             if let Some(v) = version.filter(|&v| v >= 3) {
                 return (child, v);
             }
