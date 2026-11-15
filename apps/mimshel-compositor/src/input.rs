@@ -83,14 +83,9 @@ impl State {
                 let serial = SERIAL_COUNTER.next_serial();
                 if event.button_code() == 0x110
                     && event.state() == ButtonState::Released
-                    && let Some(drag) = self.drag.take()
+                    && self.drag.is_some()
                 {
-                    if drag.edges.is_some()
-                        && let Some(top) = drag.window.toplevel()
-                    {
-                        top.with_pending_state(|s| { s.states.unset(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Resizing); });
-                        top.send_pending_configure();
-                    }
+                    self.end_drag();
                     if self.decoration_pressed {
                         self.decoration_pressed = false;
                     }
@@ -334,7 +329,7 @@ impl State {
                 |_, _, _| FilterResult::Forward,
             );
         }
-        self.drag = None;
+        self.end_drag();
         self.pointer_inside = false;
         self.decoration_pressed = false;
         if self.hovered.take().is_some() {
@@ -406,7 +401,7 @@ impl State {
             .find(|(_, w)| w == &drag.window)
             .map(|(id, _)| *id)
         else {
-            self.drag = None;
+            self.end_drag();
             return;
         };
         if !self
@@ -415,7 +410,7 @@ impl State {
             .iter()
             .any(|w| w.id == id && w.mode == crate::model::Mode::Normal)
         {
-            self.drag = None;
+            self.end_drag();
             return;
         }
         let delta: smithay::utils::Point<i32, Logical> = (self.pointer - drag.start).to_i32_round();
@@ -473,6 +468,28 @@ impl State {
         }
         self.model.geometry(id, r);
         self.sync_positions();
+    }
+}
+
+impl State {
+    /// End the move or resize in progress, however it ends: the button is
+    /// released, the pointer leaves, the window is gone or no longer a
+    /// normal one. A resize tells its window that it is over — a window
+    /// left in the resizing state kept drawing as if it were being resized.
+    pub(crate) fn end_drag(&mut self) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if drag.edges.is_some()
+            && let Some(top) = drag.window.toplevel()
+        {
+            top.with_pending_state(|s| {
+                s.states.unset(
+                    smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Resizing,
+                );
+            });
+            top.send_pending_configure();
+        }
     }
 }
 

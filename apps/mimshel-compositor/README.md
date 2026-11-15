@@ -308,14 +308,26 @@ The shell must connect before launching programs. Our shell uses
 `WAYLAND_SOCKET` and sets `FD_CLOEXEC` on the consumed socket. Its children
 therefore connect through the ordinary listener. This is covered by a real
 `--shell` process test, including a child launched after connection. Wrappers
-before the shell must preserve stdin and the environment; `env` and
-`dbus-run-session` do so. A shell that deliberately passes its connection to
-another process can delegate its authority, as any privileged client can.
+before the shell must preserve stdin and the environment, and should become
+the shell by `exec` alone, as `env` does: the connection is an inherited file
+descriptor, so a wrapper that starts other programs hands it to them as well.
+`dbus-run-session` is such a wrapper (the bus it starts inherits the
+connection), so it belongs around the compositor, not after `--shell`;
+`tools/nested-session.sh` does it that way. A shell that deliberately passes
+its connection to another process can delegate its authority, as any
+privileged client can.
+
+The shell's rights belong to that connection, so the compositor is also the
+shell's guard: when the shell ends, it is started again on a new privileged
+connection (what it left running in its process group is ended first). A
+shell that ends five times in a row within a minute of its start is left
+alone, as the X11 guard does. The lock stays a state of the compositor
+meanwhile; the restarted shell can take it over and unlock.
 
 `MIMSHEL_COMPOSITOR_OPEN_PROTOCOLS=1` exposes shell globals to all clients for
 development. The default is restricted. `tools/nested-session.sh` now uses
 `--shell`, retaining its isolated runtime/state/cache, copied configuration
-and private D-Bus session.
+and private D-Bus session (which now also holds the compositor).
 
 Headless tests exercise actual XWayland Copy negotiation and URI bytes in
 both directions, native drag-icon ordering/offset/removal, hidden globals,

@@ -24,24 +24,162 @@ use std::{
     time::Instant,
 };
 
-/// Own the initial process group even after its leader exits.
+/// Own the initial process group even after its leader exits. The leader
+/// is reaped only here: while it is not, its number — the group's number —
+/// cannot be given to another process, so the signal to the group at the
+/// end reaches this group or nobody, never a stranger's that got the number.
 struct Launcher {
     child: Rc<RefCell<Option<Child>>>,
-    group: Option<Pid>,
+    group: Rc<std::cell::Cell<Option<Pid>>>,
 }
 
 impl Drop for Launcher {
     fn drop(&mut self) {
-        if let Some(group) = self.group {
+        let Some(mut child) = self.child.borrow_mut().take() else {
+            return;
+        };
+        if let Some(group) = self.group.get() {
             let _ = kill_process_group(group, Signal::TERM);
         }
-        if let Some(mut child) = self.child.borrow_mut().take() {
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+/// The shell's command and what it is started with.
+struct ShellCommand {
+    command: Vec<OsString>,
+    wayland_display: std::path::PathBuf,
+    display: u32,
+}
+
+impl ShellCommand {
+    /// Start the shell on a connection of its own that carries the shell's
+    /// rights (panels, the window list, the lock). The rights belong to
+    /// that connection, so every start gets a new one.
+    fn spawn(
+        &self,
+        dh: &smithay::reexports::wayland_server::DisplayHandle,
+    ) -> Result<Child, Error> {
+        let (server_socket, shell_socket) = std::os::unix::net::UnixStream::pair()?;
+        dh.clone().insert_client(
+            server_socket,
+            std::sync::Arc::new(crate::state::ClientState::privileged()),
+        )?;
+        let program = self.command.first().ok_or("--shell requires a command")?;
+        // Stdio installs the socket as fd 0 safely in the child. wayland-client
+        // consumes WAYLAND_SOCKET, removes it, and sets CLOEXEC before connecting.
+        // The command must lead to the shell by `exec` alone (`env …` does): a
+        // wrapper that starts other programs hands them this connection too.
+        Ok(Command::new(program)
+            .args(&self.command[1..])
+            .process_group(0)
+            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                shell_socket,
+            )))
+            .env("WAYLAND_SOCKET", "0")
+            .env("WAYLAND_DISPLAY", &self.wayland_display)
+            .env("DISPLAY", format!(":{}", self.display))
+            .spawn()?)
+    }
+}
+
+/// How often the shell may be started again: like the X11 guard, a shell
+/// that ends [`Starts::MOST_QUICK`] times in a row soon after its start is
+/// left alone.
+struct Starts {
+    quick: u32,
+    last: Instant,
+}
+
+impl Starts {
+    const MOST_QUICK: u32 = 5;
+    const STABLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            quick: 0,
+            last: Instant::now(),
         }
     }
+
+    /// The shell ended after running for `lived`: may it start again?
+    fn again(&mut self, lived: std::time::Duration) -> bool {
+        self.quick = if lived >= Self::STABLE {
+            1
+        } else {
+            self.quick + 1
+        };
+        self.last = Instant::now();
+        self.quick < Self::MOST_QUICK
+    }
+}
+
+/// What the watch of the running shell needs to start the next one.
+struct ShellWatch {
+    shell: Rc<ShellCommand>,
+    child: Rc<RefCell<Option<Child>>>,
+    group: Rc<std::cell::Cell<Option<Pid>>>,
+    starts: Rc<RefCell<Starts>>,
+    running: Rc<std::cell::Cell<bool>>,
+}
+
+/// Wait for the running shell to end and start it again. The shell's rights
+/// were given to its connection once, at launch: after the shell had ended
+/// for any reason there were no panels, and no way to unlock, until the
+/// whole compositor was started anew.
+fn watch_shell(
+    handle: smithay::reexports::calloop::LoopHandle<'static, crate::state::State>,
+    watch: ShellWatch,
+) -> Result<(), Error> {
+    let Some(pid) = watch.child.borrow().as_ref().map(Pid::from_child) else {
+        return Ok(());
+    };
+    let fd = pidfd_open(pid, PidfdFlags::empty())?;
+    let again = handle.clone();
+    let mut watch = Some(watch);
+    handle.insert_source(
+        Generic::new(fd, Interest::READ, PollMode::Level),
+        move |_, _, state| {
+            let Some(watch) = watch.take() else {
+                return Ok(PostAction::Remove);
+            };
+            // What the ended shell left running goes with it, while its
+            // number still names its own group; then it is reaped.
+            if let Some(mut ended) = watch.child.borrow_mut().take() {
+                if let Some(group) = watch.group.take() {
+                    let _ = kill_process_group(group, Signal::TERM);
+                }
+                ended.wait()?;
+            }
+            if !watch.running.get() {
+                return Ok(PostAction::Remove);
+            }
+            let lived = watch.starts.borrow().last.elapsed();
+            if !watch.starts.borrow_mut().again(lived) {
+                eprintln!(
+                    "the shell ended {} times in a row soon after its start: not started again",
+                    Starts::MOST_QUICK
+                );
+                return Ok(PostAction::Remove);
+            }
+            match watch.shell.spawn(&state.dh) {
+                Ok(child) => {
+                    eprintln!("the shell ended after {lived:.1?}: started again");
+                    watch.group.set(Some(Pid::from_child(&child)));
+                    *watch.child.borrow_mut() = Some(child);
+                    if let Err(error) = watch_shell(again.clone(), watch) {
+                        eprintln!("the shell is not watched: {error}");
+                    }
+                }
+                Err(error) => eprintln!("the shell did not start again: {error}"),
+            }
+            Ok(PostAction::Remove)
+        },
+    )?;
+    Ok(())
 }
 
 /// Run the nested compositor and manage its launched client.
@@ -53,37 +191,25 @@ pub fn run(shell: Vec<OsString>, command: Vec<OsString>) -> Result<(), Error> {
         "WAYLAND_DISPLAY={} DISPLAY=:{display}",
         server.socket_name.to_string_lossy()
     );
-    let shell_child = if let Some(program) = shell.first() {
-        let (server_socket, shell_socket) = std::os::unix::net::UnixStream::pair()?;
-        server.state.dh.insert_client(
-            server_socket,
-            std::sync::Arc::new(crate::state::ClientState::privileged()),
-        )?;
-        // Stdio installs the socket as fd 0 safely in the child. wayland-client
-        // consumes WAYLAND_SOCKET, removes it, and sets CLOEXEC before connecting.
-        Some(
-            Command::new(program)
-                .args(&shell[1..])
-                .process_group(0)
-                .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
-                    shell_socket,
-                )))
-                .env("WAYLAND_SOCKET", "0")
-                .env(
-                    "WAYLAND_DISPLAY",
-                    std::path::PathBuf::from(
-                        std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?,
-                    )
-                    .join(&server.socket_name),
-                )
-                .env("DISPLAY", format!(":{display}"))
-                .spawn()?,
-        )
-    } else {
+    let wayland_display = std::path::PathBuf::from(
+        std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?,
+    )
+    .join(&server.socket_name);
+    let running = Rc::new(std::cell::Cell::new(true));
+    let shell = Rc::new(ShellCommand {
+        command: shell,
+        wayland_display: wayland_display.clone(),
+        display,
+    });
+    let shell_child = if shell.command.is_empty() {
         None
+    } else {
+        Some(shell.spawn(&server.state.dh)?)
     };
     let shell_launcher = Launcher {
-        group: shell_child.as_ref().map(Pid::from_child),
+        group: Rc::new(std::cell::Cell::new(
+            shell_child.as_ref().map(Pid::from_child),
+        )),
         child: Rc::new(RefCell::new(shell_child)),
     };
     let child = if let Some(program) = command.first() {
@@ -91,13 +217,7 @@ pub fn run(shell: Vec<OsString>, command: Vec<OsString>) -> Result<(), Error> {
             Command::new(program)
                 .args(&command[1..])
                 .process_group(0)
-                .env(
-                    "WAYLAND_DISPLAY",
-                    std::path::PathBuf::from(
-                        std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?,
-                    )
-                    .join(&server.socket_name),
-                )
+                .env("WAYLAND_DISPLAY", &wayland_display)
                 .env("DISPLAY", format!(":{display}"))
                 .env_remove("WAYLAND_SOCKET")
                 .spawn()?,
@@ -106,23 +226,29 @@ pub fn run(shell: Vec<OsString>, command: Vec<OsString>) -> Result<(), Error> {
         None
     };
     let launcher = Launcher {
-        group: child.as_ref().map(Pid::from_child),
+        group: Rc::new(std::cell::Cell::new(child.as_ref().map(Pid::from_child))),
         child: Rc::new(RefCell::new(child)),
     };
-    for launcher in [&launcher, &shell_launcher] {
-        if let Some(child) = launcher.child.borrow().as_ref() {
-            let fd = pidfd_open(Pid::from_child(child), PidfdFlags::empty())?;
-            let child = launcher.child.clone();
-            server.events.handle().insert_source(
-                Generic::new(fd, Interest::READ, PollMode::Level),
-                move |_, _, _| {
-                    if let Some(mut child) = child.borrow_mut().take() {
-                        child.wait()?;
-                    }
-                    Ok(PostAction::Remove)
-                },
-            )?;
-        }
+    // The command's end is only noted (it is reaped at the very end, see
+    // `Launcher`); the shell's end starts it again.
+    if let Some(child) = launcher.child.borrow().as_ref() {
+        let fd = pidfd_open(Pid::from_child(child), PidfdFlags::empty())?;
+        server.events.handle().insert_source(
+            Generic::new(fd, Interest::READ, PollMode::Level),
+            |_, _, _| Ok(PostAction::Remove),
+        )?;
+    }
+    if shell_launcher.child.borrow().is_some() {
+        watch_shell(
+            server.events.handle(),
+            ShellWatch {
+                shell,
+                child: shell_launcher.child.clone(),
+                group: shell_launcher.group.clone(),
+                starts: Rc::new(RefCell::new(Starts::new())),
+                running: running.clone(),
+            },
+        )?;
     }
     // Mask before EGL/winit creates threads; the child was spawned unmasked.
     let signals = smithay::reexports::calloop::signals::Signals::new(&[
@@ -130,7 +256,6 @@ pub fn run(shell: Vec<OsString>, command: Vec<OsString>) -> Result<(), Error> {
         smithay::reexports::calloop::signals::Signal::SIGINT,
         smithay::reexports::calloop::signals::Signal::SIGHUP,
     ])?;
-    let running = Rc::new(std::cell::Cell::new(true));
     let signal_running = running.clone();
     server
         .events

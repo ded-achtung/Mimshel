@@ -1036,12 +1036,25 @@ fn shell_connection_probe() {
     connection.display().get_registry(&queue.handle(), ());
     let mut client = Client::default();
     queue.roundtrip(&mut client).unwrap();
-    let privileged = role == "shell";
+    let privileged = role == "shell" || role == "restarted";
     assert_eq!(client.layer.is_some(), privileged);
     assert_eq!(client.lock.is_some(), privileged);
     assert_eq!(client.idle.is_some(), privileged);
     assert_eq!(client.list.is_some(), privileged);
     assert_eq!(client.foreign.is_some(), privileged);
+    if role == "restarted" {
+        // Every start of the shell leaves a line and ends at once.
+        let mut starts = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(
+                std::path::PathBuf::from(std::env::var_os("MIMSHEL_PROBE_DIR").unwrap())
+                    .join("starts"),
+            )
+            .unwrap();
+        starts.write_all(b"privileged\n").unwrap();
+        return;
+    }
     if privileged {
         // Wait for eager XWayland initialization before the parent tears down
         // this short session and its runtime directory.
@@ -1118,4 +1131,63 @@ fn nested_shell_gets_capability_but_its_child_and_command_do_not() {
     kill_process(Pid::from_child(&compositor), Signal::TERM).unwrap();
     compositor.wait().unwrap();
     assert!(success, "shell/ordinary/child connection probe failed");
+}
+
+/// The shell's rights belong to its connection. A shell that ends is
+/// started again by the compositor on a new connection with the same
+/// rights; before, the panels and the lock were gone until the compositor
+/// itself was started anew.
+#[test]
+fn a_shell_that_ends_is_started_again_with_its_rights() {
+    if std::env::var_os("DISPLAY").is_none()
+        || std::process::Command::new("Xwayland")
+            .arg("-version")
+            .output()
+            .is_err()
+    {
+        eprintln!("SKIP: --shell process test needs DISPLAY and Xwayland");
+        return;
+    }
+    let runtime = tempfile::tempdir().unwrap();
+    let mut compositor = std::process::Command::new(env!("CARGO_BIN_EXE_mimshel-compositor"))
+        .args([
+            "--nested",
+            "--shell",
+            "env",
+            "MIMSHEL_SHELL_PROBE=restarted",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "shell_connection_probe", "--nocapture"])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("MIMSHEL_PROBE_DIR", runtime.path())
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("MIMSHEL_COMPOSITOR_OPEN_PROTOCOLS")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let starts = || {
+        std::fs::read_to_string(runtime.path().join("starts")).map_or(0, |text| {
+            text.lines().filter(|l| *l == "privileged").count()
+        })
+    };
+    // The probe ends at once every time: four starts, and after the fifth
+    // quick end the compositor leaves the shell alone.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while starts() < 3 && compositor.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shell was started {} times",
+            starts()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let total = starts();
+    use smithay::reexports::rustix::process::{Pid, Signal, kill_process};
+    kill_process(Pid::from_child(&compositor), Signal::TERM).unwrap();
+    let output = compositor.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(total, 5, "the first start and four more; log:\n{log}");
+    assert!(log.contains("not started again"), "{log}");
 }
