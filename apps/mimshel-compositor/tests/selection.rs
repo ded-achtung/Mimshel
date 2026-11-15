@@ -335,6 +335,32 @@ impl Harness {
             loop {
                 server.dispatch(Some(Duration::from_millis(2))).unwrap();
                 if let Ok(action) = rx.try_recv() {
+                    // XWayland ties an X11 window to its Wayland surface a
+                    // moment after the window appears. An action on a window
+                    // waits for that: taking the surface at once failed
+                    // about one run in fifty.
+                    let window = match &action {
+                        Action::DragStart => Some(0),
+                        Action::DragTarget => Some(1),
+                        Action::Press(i) | Action::Target(i) => Some(*i),
+                        _ => None,
+                    };
+                    if let Some(i) = window {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while server
+                            .state
+                            .windows
+                            .get(i)
+                            .and_then(|w| mimshel_compositor::xwayland::surface(&w.1))
+                            .is_none()
+                        {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "window {i} got no surface"
+                            );
+                            server.dispatch(Some(Duration::from_millis(2))).unwrap();
+                        }
+                    }
                     let state = &mut server.state;
                     let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                     let mut result = 0;

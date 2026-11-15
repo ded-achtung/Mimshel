@@ -42,6 +42,23 @@ Kept since the first public alpha. **Mimshel** became the project name after the
   installed from and is installed again when the pin differs (themes installed before
   this have no record and are installed again once). Without a network the theme that
   is there stays.
+- **Copying survives a restart of Mimshel safely.** Every `mimshel apply` restarts the
+  service; a copy in progress went on by itself, and the next transfer into the same
+  folder removed its temporary folder from under it. The temporary folder is now locked
+  for as long as the copy runs, and the copy ends together with the service. Two drops of
+  the same name onto a phone can no longer delete each other's files.
+- **A network disk that stopped answering no longer freezes everything.** The side bar's
+  folders, «move or copy» for a drop, a rename and a typed path waited on such a disk on
+  the thread that draws. They now wait for a moment only: a drop becomes a copy, a rename
+  says «The disk does not answer».
+- **A home folder with a space in its name** no longer breaks the autostart of the
+  service, the lock command, the keyboard shortcuts and the menu items: the program's
+  path is written there as one quoted word.
+- The global menu forgets the windows of programs that have quit (a later window with
+  the same number could get the old program's menu), and opens the right menu when a
+  program hides some of its top items.
+- Dragging files no longer falls behind the pointer with a fast mouse: the window under
+  the pointer is looked up at most once per 8 ms instead of on every motion.
 - The menu bar and the Dock no longer stay on top of fullscreen games and videos: they
   were marked «always on top», which xfwm4 places above even a focused fullscreen
   window. Now they are ordinary panels — above normal windows, below the one on full
