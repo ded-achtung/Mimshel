@@ -754,6 +754,26 @@ impl Popup {
     pub fn present(&self, d: &Display, image: &impl Image) -> Result<()> {
         present(d, self.id, image.image(), None)
     }
+
+    /// Replace a part of the picture shown, with `image`'s top left corner
+    /// at `x`, `y` (pixels).
+    pub fn present_at(&self, d: &Display, image: &impl Image, x: i32, y: i32) -> Result<()> {
+        patch(d, self.id, image.image(), x, y)
+    }
+
+    /// Let the pointer through to what is below (the picture of files being
+    /// dragged, the selection band): an empty input region.
+    pub fn pass_through(&self, d: &Display) -> Result<()> {
+        let state = lock(&d.state);
+        if let Some(win) = state.windows.iter().find(|w| w.id == self.id) {
+            let region = Region::new(&state.compositor)?;
+            win.surface().set_input_region(Some(region.wl_region()));
+            win.commit();
+        }
+        drop(state);
+        d.conn.flush()?;
+        Ok(())
+    }
 }
 
 /// The exclusive zone for reserving `height` points: none at all is -1

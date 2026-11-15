@@ -1438,4 +1438,31 @@ fn the_shells_door_draws_the_desktop_and_knows_the_work_area() {
     wait("still drawn", &|| {
         names() == ["menubar", "window", "desktop"]
     });
+
+    // The picture of files being dragged: a popup that lets the pointer
+    // through and has a piece of its picture replaced. The desktop and the
+    // folder windows make one at their start; without these two calls the
+    // whole shell ended right there.
+    let drag = door.create_popup("desktop-drag").unwrap();
+    drag.pass_through(&door).unwrap();
+    drag.show_passive(&door, 400, 300, 64, 64).unwrap();
+    hear(Event::Expose { window: drag.id() });
+    drag.present(&door, &cell).unwrap();
+    let dot = tiny_skia::Pixmap::new(8, 8).unwrap();
+    drag.present_at(&door, &dot, 10, 10).unwrap();
+    wait("the drag picture above everything", &|| {
+        names() == ["desktop-drag", "menubar", "window", "desktop"]
+    });
+    assert!(
+        h.inspect(|s| {
+            s.pointer = (420.0, 320.0).into();
+            let output = s.space.outputs().next().unwrap();
+            s.surface_under().is_none_or(|(surface, _)| {
+                smithay::desktop::layer_map_for_output(output)
+                    .layer_for_surface(&surface, smithay::desktop::WindowSurfaceType::ALL)
+                    .is_none_or(|layer| layer.namespace() != "desktop-drag")
+            })
+        }),
+        "the pointer goes through the drag picture"
+    );
 }

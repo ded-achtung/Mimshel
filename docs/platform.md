@@ -92,7 +92,12 @@ While the Wayland side is being built, a door call without its Wayland side
 answers "nothing" there (or an error, for calls that create something). Each
 such call names what is missing — a `mimshel_platform::Capability`:
 `DragAndDrop`, `WindowProperties`, `KeyboardLayouts`, `PointerPosition`,
-`ScreenCapture`.
+`ScreenCapture`, `ScreenLock`.
+
+With these the whole service — menu bar, dock, desktop — starts inside the
+nested compositor and draws (seen on a private X server, 2026-11-15, debug
+build: `mimshel-compositor --nested --shell env -u DISPLAY … mimshel daemon
+--child`; the own wallpaper takes some seconds to draw in a debug build).
 
 `DesktopLayer` and `ScreenArea` have their Wayland side since 2026-11-15: the
 desktop's background is a background-layer surface over the whole first

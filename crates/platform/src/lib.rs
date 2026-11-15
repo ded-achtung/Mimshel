@@ -38,10 +38,12 @@ pub enum Capability {
     PointerPosition,
     /// A picture of the screen or of a window.
     ScreenCapture,
+    /// Covering the screen and holding all input: the lock screen.
+    ScreenLock,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 8] = [
+    pub const ALL: [Capability; 9] = [
         Capability::DesktopLayer,
         Capability::ScreenArea,
         Capability::DragAndDrop,
@@ -50,6 +52,7 @@ impl Capability {
         Capability::KeyboardLayouts,
         Capability::PointerPosition,
         Capability::ScreenCapture,
+        Capability::ScreenLock,
     ];
 }
 

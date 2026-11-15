@@ -37,6 +37,7 @@ const NOT_ON_WAYLAND: &str = "not available on Wayland yet";
 /// calls has its Wayland side.
 const WAYLAND_LACKS: &[Capability] = &[
     Capability::DragAndDrop,
+    Capability::ScreenLock,
     Capability::WindowProperties,
     Capability::KeyboardLayouts,
     Capability::PointerPosition,
@@ -727,18 +728,19 @@ impl Popup {
     /// lock screen must then exit so its guard starts it again (CLAUDE.md
     /// lessons 1, 21). Wayland: an `ext-session-lock-v1` surface.
     pub fn show_lock(&self, d: &Display, w: u16, h: u16) -> Result<bool> {
-        match (self, &d.backend) {
-            (Popup::X11(p), Backend::X11(x)) => p.show_lock(x, w, h),
-            _ => Err(NOT_ON_WAYLAND.into()),
+        let x = d.x11(Capability::ScreenLock)?;
+        match self {
+            Popup::X11(p) => p.show_lock(x, w, h),
+            Popup::Wayland(_) => Err(NOT_ON_WAYLAND.into()),
         }
     }
 
-    /// Raise above every other window. Wayland: not needed under the
-    /// session lock.
+    /// Raise above every other window. Wayland: nothing to do — an overlay
+    /// surface is above the windows as it is.
     pub fn raise(&self, d: &Display) -> Result<()> {
         match (self, &d.backend) {
             (Popup::X11(p), Backend::X11(x)) => p.raise(x),
-            _ => Err(NOT_ON_WAYLAND.into()),
+            _ => Ok(()),
         }
     }
 
@@ -746,9 +748,10 @@ impl Popup {
     /// `true` — it is ours. Wayland: the session lock keeps input; always
     /// `true` there.
     pub fn regrab(&self, d: &Display) -> Result<bool> {
-        match (self, &d.backend) {
-            (Popup::X11(p), Backend::X11(x)) => p.regrab(x),
-            _ => Err(NOT_ON_WAYLAND.into()),
+        let x = d.x11(Capability::ScreenLock)?;
+        match self {
+            Popup::X11(p) => p.regrab(x),
+            Popup::Wayland(_) => Err(NOT_ON_WAYLAND.into()),
         }
     }
 
@@ -778,18 +781,18 @@ impl Popup {
 
     /// Let pointer input reach the surface below. Wayland: an empty input region.
     pub fn pass_through(&self, d: &Display) -> Result<()> {
-        match (self, &d.backend) {
-            (Popup::X11(p), Backend::X11(x)) => p.pass_through(x),
-            _ => Err(NOT_ON_WAYLAND.into()),
-        }
+        on_backend!(self, Popup, d, |p, x| p.pass_through(x), p.pass_through(x))
     }
 
     /// Update a picture at an offset in pixels. Wayland: surface buffer damage.
     pub fn present_at(&self, d: &Display, image: &impl Image, x: i32, y: i32) -> Result<()> {
-        match (self, &d.backend) {
-            (Popup::X11(p), Backend::X11(xd)) => p.present_at(xd, image, x, y),
-            _ => Err(NOT_ON_WAYLAND.into()),
-        }
+        on_backend!(
+            self,
+            Popup,
+            d,
+            |p, xd| p.present_at(xd, image, x, y),
+            p.present_at(xd, image, x, y)
+        )
     }
 
     /// Show a picture the size of the popup, in pixels.
