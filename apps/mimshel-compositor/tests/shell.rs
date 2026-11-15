@@ -1191,3 +1191,129 @@ fn a_shell_that_ends_is_started_again_with_its_rights() {
     assert_eq!(total, 5, "the first start and four more; log:\n{log}");
     assert!(log.contains("not started again"), "{log}");
 }
+
+/// The shell's own Wayland side (`mimshel_wayland`, behind the door of
+/// `apps/mimshel`) against the real compositor: other programs' windows are
+/// listed with their titles and app ids, the active one is known, and they
+/// can be activated, minimized and closed — what the dock and the menu bar
+/// do through the window manager on X11.
+#[test]
+fn the_shells_door_lists_and_controls_other_programs_windows() {
+    use mimshel_platform::{Event, Property};
+    let h = Harness::new();
+    let (server_socket, shell_socket) = UnixStream::pair().unwrap();
+    h.inspect(move |s| {
+        s.dh.insert_client(
+            server_socket,
+            std::sync::Arc::new(mimshel_compositor::state::ClientState::privileged()),
+        )
+        .unwrap();
+    });
+    let door = std::sync::Arc::new(mimshel_wayland::Display::connect_socket(shell_socket).unwrap());
+    assert!(door.sees_other_windows());
+    assert!(door.program_windows().is_empty());
+    assert_eq!(door.active_window(), None);
+    // The part's thread that waits for events.
+    let (events, heard) = mpsc::channel();
+    {
+        let door = door.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = door.next_event() {
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "waited for: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let mut programs = h.client();
+    let (one_surface, one_toplevel) = programs.window("one");
+    let _two = programs.window("two");
+    wait("two windows in the list", &|| {
+        door.program_windows().len() == 2
+    });
+    let ids = door.program_windows();
+    let info = |id: u32| door.window_info(id).unwrap();
+    assert_eq!(
+        ids.iter().map(|id| info(*id).title).collect::<Vec<_>>(),
+        ["one", "two"],
+        "in the order they appeared"
+    );
+    assert_eq!(info(ids[0]).class, "test.one");
+    assert_eq!(info(ids[0]).instance, "test.one");
+    assert!(!info(ids[0]).minimized);
+    assert_eq!(door.window_info(12345), None);
+    // The newest window has the keyboard.
+    wait("the newest window is active", &|| {
+        door.active_window() == Some(ids[1])
+    });
+
+    // What the part heard: the list changed, both windows have drawn.
+    let mut seen = Vec::new();
+    while let Ok(event) = heard.recv_timeout(Duration::from_millis(300)) {
+        seen.push(event);
+    }
+    let screen = mimshel_wayland::SCREEN;
+    assert!(seen.contains(&Event::Property {
+        window: screen,
+        what: Property::ClientList
+    }));
+    assert!(seen.contains(&Event::Property {
+        window: screen,
+        what: Property::ActiveWindow
+    }));
+    for id in &ids {
+        assert!(seen.contains(&Event::Drawn { window: *id }), "{seen:?}");
+    }
+
+    // The dock's click on a window that is behind.
+    door.activate(ids[0]).unwrap();
+    wait("the first window is active", &|| {
+        door.active_window() == Some(ids[0])
+    });
+    assert_eq!(
+        h.inspect(|s| s.model.focus),
+        h.inspect(|s| s.model.windows.last().map(|w| w.id)),
+        "activated means raised and focused in the compositor"
+    );
+
+    door.minimize(ids[0]).unwrap();
+    wait("the first window is minimized", &|| info(ids[0]).minimized);
+    assert!(
+        heard.try_iter().any(|event| event
+            == Event::Property {
+                window: ids[0],
+                what: Property::State
+            }),
+        "a state change is told for the window itself"
+    );
+    // Activating brings it back.
+    door.activate(ids[0]).unwrap();
+    wait("the first window is back", &|| !info(ids[0]).minimized);
+
+    // «Quit» in the dock's menu: the program is asked to close its window.
+    door.close(ids[1]).unwrap();
+    programs.wait_for(|client| client.close_requests == 1);
+
+    // A window that goes away leaves the list.
+    one_toplevel.destroy();
+    one_surface.destroy();
+    programs.sync();
+    wait("one window is left", &|| door.program_windows() == [ids[1]]);
+    assert_eq!(door.window_info(ids[0]), None);
+
+    // Any other connection is told nothing about other programs' windows.
+    let ordinary = mimshel_wayland::Display::connect_socket(
+        UnixStream::connect(h.runtime.path().join("shell")).unwrap(),
+    )
+    .unwrap();
+    assert!(!ordinary.sees_other_windows());
+    assert!(ordinary.program_windows().is_empty());
+}

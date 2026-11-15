@@ -19,6 +19,8 @@ smithay = { git = "https://github.com/Smithay/smithay", rev = "2b285e2d2d5ecbabe
 calloop = { version = "0.14", features = ["signals"] }
 
 [dev-dependencies]
+mimshel-wayland = { path = "../../crates/wayland" }
+mimshel-platform = { path = "../../crates/platform" }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

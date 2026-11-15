@@ -8,6 +8,7 @@
 //! window ids today; a Wayland backend numbers its surfaces itself.
 
 pub use mimshel_core::input::{Key, KeyPress};
+pub use mimshel_core::windows::WindowInfo;
 use xkeysym::key;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -25,9 +26,12 @@ pub enum Capability {
     ScreenArea,
     /// Dragging files to and from other programs.
     DragAndDrop,
-    /// Other programs' windows: the list, titles, icons, menus, and
+    /// Other programs' windows: the list, titles, which one is active, and
     /// activating, minimizing and closing them.
     OtherWindows,
+    /// What an X11 window carries besides: its own icon, its rectangle on
+    /// the screen, the address of its menu, and whether it has drawn yet.
+    WindowProperties,
     /// The keyboard layouts and switching between them.
     KeyboardLayouts,
     /// Where the pointer is when it is over no window of ours.
@@ -37,11 +41,12 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 8] = [
         Capability::DesktopLayer,
         Capability::ScreenArea,
         Capability::DragAndDrop,
         Capability::OtherWindows,
+        Capability::WindowProperties,
         Capability::KeyboardLayouts,
         Capability::PointerPosition,
         Capability::ScreenCapture,

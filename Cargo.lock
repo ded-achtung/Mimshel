@@ -1408,7 +1408,9 @@ version = "0.0.6-alpha"
 dependencies = [
  "calloop 0.14.5",
  "mimshel-core",
+ "mimshel-platform",
  "mimshel-text",
+ "mimshel-wayland",
  "smithay",
  "tempfile",
  "tiny-skia",
@@ -1606,6 +1608,7 @@ dependencies = [
  "smithay-client-toolkit",
  "tiny-skia",
  "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

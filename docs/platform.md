@@ -91,8 +91,19 @@ notification history (50) and the icon caches are full: no leak.
 While the Wayland side is being built, a door call without its Wayland side
 answers "nothing" there (or an error, for calls that create something). Each
 such call names what is missing — a `mimshel_platform::Capability`:
-`DesktopLayer`, `ScreenArea`, `DragAndDrop`, `OtherWindows`,
+`DesktopLayer`, `ScreenArea`, `DragAndDrop`, `WindowProperties`,
 `KeyboardLayouts`, `PointerPosition`, `ScreenCapture`.
+
+`OtherWindows` has its Wayland side since 2026-11-15
+(`crates/wayland/src/toplevels.rs`, `wlr-foreign-toplevel-management`): the
+list of other programs' windows, their titles and app ids, the active one,
+and activating, minimizing and closing them. Desktop state events come for
+the window id `mimshel_wayland::SCREEN` (`Display::is_screen`). What a Wayland
+client is never told about another window — its own icon, its rectangle, its
+menu address, its process — is `WindowProperties`: the dock matches such a
+window by its app id alone. Our own app windows are in the list too, under
+other ids than their parts use; `active_window` gives a part's own id when
+that window has the keyboard.
 
 - A part that offers something which needs one of these asks
   `Display::can(Capability)` — **what the screen can do, never which screen

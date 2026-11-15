@@ -10,12 +10,16 @@
 //! set a title). Both sides share the state behind a mutex; the reader never
 //! holds it while it waits.
 
+mod toplevels;
+
+pub use toplevels::SCREEN;
+
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use mimshel_platform::{Event, Key, KeyPress, Property, Result};
+use mimshel_platform::{Event, Key, KeyPress, Property, Result, WindowInfo};
 use mimshel_render::Image;
 use rustix::event::{PollFd, PollFlags, poll};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
@@ -149,6 +153,8 @@ struct State {
     /// Points to pixels, and the integer buffer scale used for surfaces.
     scale: f32,
     buffer_scale: i32,
+    /// Other programs' windows.
+    toplevels: toplevels::Toplevels,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -158,7 +164,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Display {
     /// Connect to the compositor named by `WAYLAND_DISPLAY`.
     pub fn connect() -> Result<Self> {
-        let conn = Connection::connect_to_env()?;
+        Self::on(Connection::connect_to_env()?)
+    }
+
+    /// Use a connection that is already open (the compositor's tests hand
+    /// one over directly).
+    pub fn connect_socket(socket: std::os::unix::net::UnixStream) -> Result<Self> {
+        Self::on(Connection::from_socket(socket)?)
+    }
+
+    fn on(conn: Connection) -> Result<Self> {
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
         let scale = mimshel_render::scale();
@@ -184,6 +199,9 @@ impl Display {
             // Fractional scales would need wp_viewporter; until then the
             // nearest whole number.
             buffer_scale: (scale.round() as i32).max(1),
+            // Offered to the shell's own connection only; any other program
+            // of ours (the terminal, the settings window) does not get it.
+            toplevels: toplevels::Toplevels::new(globals.bind(&qh, 1..=3, ()).ok()),
         };
         // Seats and outputs announce themselves in the first roundtrips.
         queue.roundtrip(&mut state)?;
@@ -276,9 +294,60 @@ impl Display {
         Ok(())
     }
 
-    /// Our window that has the keyboard.
+    /// The active window: our own app window when it has the keyboard —
+    /// under the id its part knows it by — otherwise the window of another
+    /// program that the compositor calls active. Our panels and popups never
+    /// count, as on X11.
     pub fn active_window(&self) -> Option<u32> {
-        lock(&self.state).focus
+        let state = lock(&self.state);
+        let own = state.focus.filter(|id| {
+            state
+                .windows
+                .iter()
+                .any(|w| w.id == *id && matches!(w.role, Role::Window(_)))
+        });
+        own.or_else(|| state.toplevels.active())
+    }
+
+    /// Whether the compositor tells this connection about other programs'
+    /// windows (it tells the shell only).
+    pub fn sees_other_windows(&self) -> bool {
+        lock(&self.state).toplevels.available()
+    }
+
+    /// Other programs' windows in the order they appeared. Our own app
+    /// windows are among them, under other ids than their parts use.
+    pub fn program_windows(&self) -> Vec<u32> {
+        lock(&self.state).toplevels.ids()
+    }
+
+    pub fn window_info(&self, window: u32) -> Option<WindowInfo> {
+        lock(&self.state).toplevels.info(window)
+    }
+
+    /// Bring a program's window forward and give it the keyboard.
+    pub fn activate(&self, window: u32) -> Result<()> {
+        {
+            let state = lock(&self.state);
+            if let Some(seat) = state.seats.seats().next() {
+                state.toplevels.activate(window, &seat);
+            }
+        }
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    pub fn minimize(&self, window: u32) -> Result<()> {
+        lock(&self.state).toplevels.minimize(window);
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Ask a program's window to close, as its close button does.
+    pub fn close(&self, window: u32) -> Result<()> {
+        lock(&self.state).toplevels.close(window);
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// Ctrl and Shift held, in that order.

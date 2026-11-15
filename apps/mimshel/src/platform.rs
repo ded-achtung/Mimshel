@@ -39,7 +39,7 @@ const WAYLAND_LACKS: &[Capability] = &[
     Capability::DesktopLayer,
     Capability::ScreenArea,
     Capability::DragAndDrop,
-    Capability::OtherWindows,
+    Capability::WindowProperties,
     Capability::KeyboardLayouts,
     Capability::PointerPosition,
     Capability::ScreenCapture,
@@ -235,8 +235,9 @@ impl Display {
     pub fn watch_desktop(&self) -> Result<()> {
         match &self.backend {
             Backend::X11(x) => x.watch_root(),
-            // Focus changes come with the keyboard; the rest has no
-            // Wayland side yet.
+            // The compositor tells the shell's connection about the window
+            // list and the active window without asking; the work area has
+            // no Wayland side yet.
             Backend::Wayland(_) => Ok(()),
         }
     }
@@ -253,7 +254,10 @@ impl Display {
     /// Bring a window forward and give it keyboard focus. Wayland: an
     /// activation request through foreign-toplevel management in our compositor.
     pub fn activate(&self, window: u32) -> Result<()> {
-        x11_or!(self, OtherWindows, Ok(()), |xd| xd.activate(window))
+        match &self.backend {
+            Backend::X11(x) => x.activate(window),
+            Backend::Wayland(w) => w.activate(window),
+        }
     }
 
     /// Find an already running app window by its class and try to raise it.
@@ -322,70 +326,98 @@ impl Display {
     /// Whether an event concerns the whole screen / desktop state rather
     /// than one window. Wayland: desktop/output state identified by our compositor.
     pub fn is_screen(&self, window: u32) -> bool {
-        x11_or!(self, ScreenArea, false, |x| window == x.root())
+        match &self.backend {
+            Backend::X11(x) => window == x.root(),
+            Backend::Wayland(_) => window == mimshel_wayland::SCREEN,
+        }
     }
 
     /// A program window's metadata. Wayland: ext-foreign-toplevel-list /
     /// wlr-foreign-toplevel-management, implemented by our compositor.
     pub fn window_info(&self, window: u32) -> Option<WindowInfo> {
-        x11_or!(self, OtherWindows, None, |xd| xd.window_info(window))
+        match &self.backend {
+            Backend::X11(x) => x.window_info(window),
+            Backend::Wayland(w) => w.window_info(window),
+        }
     }
 
     /// List program windows. Wayland: ext-foreign-toplevel-list.
     pub fn program_windows(&self) -> Vec<u32> {
-        x11_or!(self, OtherWindows, Vec::new(), |xd| xd.client_list())
+        match &self.backend {
+            Backend::X11(x) => x.client_list(),
+            Backend::Wayland(w) => w.program_windows(),
+        }
     }
 
     /// A program window's title. Wayland: foreign-toplevel metadata.
     pub fn window_title(&self, window: u32) -> String {
-        x11_or!(self, OtherWindows, String::new(), |xd| xd
-            .window_title(window))
+        match &self.backend {
+            Backend::X11(x) => x.window_title(window),
+            Backend::Wayland(w) => w.window_info(window).map(|i| i.title).unwrap_or_default(),
+        }
     }
 
     /// A program window's icon at the requested size in points.
     /// Wayland: foreign-toplevel icon data from our compositor.
     pub fn window_icon(&self, window: u32, size: u32) -> Option<tiny_skia::Pixmap> {
-        x11_or!(self, OtherWindows, None, |xd| xd.window_icon(window, size))
+        x11_or!(self, WindowProperties, None, |xd| xd
+            .window_icon(window, size))
     }
 
     /// A program window's rectangle on screen, including its frame, in points.
     /// Wayland: our compositor knows the foreign toplevel's frame rectangle.
     pub fn window_frame(&self, window: u32) -> Option<(i32, i32, u32, u32)> {
-        x11_or!(self, OtherWindows, None, |xd| xd.frame_geometry(window))
+        x11_or!(self, WindowProperties, None, |xd| xd.frame_geometry(window))
     }
 
     /// Follow one program window's title, icon and state changes.
     /// Wayland: foreign-toplevel updates from our compositor.
     pub fn watch_window(&self, window: u32) -> Result<()> {
-        x11_or!(self, OtherWindows, Ok(()), |xd| xd.watch_window(window))
+        match &self.backend {
+            Backend::X11(x) => x.watch_window(window),
+            // Every listed window's changes arrive without asking.
+            Backend::Wayland(_) => Ok(()),
+        }
     }
 
     /// Watch new program windows and their first frame.
     /// Wayland: our compositor tells the shell directly.
     pub fn watch_new_windows(&self) -> Result<()> {
-        x11_or!(self, OtherWindows, Ok(()), |xd| xd.watch_new_windows())
+        match &self.backend {
+            Backend::X11(x) => x.watch_new_windows(),
+            // A window is listed once it has drawn: [`Event::Drawn`] comes
+            // with it, without asking.
+            Backend::Wayland(_) => Ok(()),
+        }
     }
 
     /// How much longer to wait for a new window's first frame over a screen
     /// rectangle in pixels. Wayland: our compositor tells the shell directly.
     pub fn undrawn_over(&self, rect: (i32, i32, u32, u32)) -> Option<std::time::Duration> {
-        x11_or!(self, OtherWindows, None, |xd| xd.undrawn_over(rect))
+        x11_or!(self, WindowProperties, None, |xd| xd.undrawn_over(rect))
     }
 
     /// Close a program window. Wayland: foreign-toplevel management.
     pub fn close(&self, window: u32) -> Result<()> {
-        x11_or!(self, OtherWindows, Ok(()), |xd| xd.close(window))
+        match &self.backend {
+            Backend::X11(x) => x.close(window),
+            Backend::Wayland(w) => w.close(window),
+        }
     }
 
     /// Minimize a program window. Wayland: foreign-toplevel management.
     pub fn minimize(&self, window: u32) -> Result<()> {
-        x11_or!(self, OtherWindows, Ok(()), |xd| xd.minimize(window))
+        match &self.backend {
+            Backend::X11(x) => x.minimize(window),
+            Backend::Wayland(w) => w.minimize(window),
+        }
     }
 
     /// Read an app-menu address property by name. X11 only; None on Wayland,
     /// where GTK has no standard global menu (docs/wayland-plan.md).
     pub fn window_menu_property(&self, window: u32, name: &str) -> Option<String> {
-        x11_or!(self, OtherWindows, None, |xd| xd.window_text(window, name))
+        x11_or!(self, WindowProperties, None, |xd| xd
+            .window_text(window, name))
     }
 
     /// Watch layout/group changes. Wayland: the compositor's xkb keymap.
@@ -433,13 +465,19 @@ impl Display {
     /// screen can stay on top. Wayland: not needed — under
     /// `ext-session-lock-v1` nothing else is shown while locked.
     pub fn watch_stacking(&self) -> Result<()> {
-        x11_or!(self, OtherWindows, Ok(()), |xd| xd.watch_stacking())
+        match &self.backend {
+            Backend::X11(x) => x.watch_stacking(),
+            Backend::Wayland(_) => Ok(()),
+        }
     }
 
     /// Give the keyboard back to the active window after the lock screen
     /// had it. Wayland: the compositor restores focus when the lock ends.
     pub fn restore_focus(&self) -> Result<()> {
-        x11_or!(self, OtherWindows, Ok(()), |xd| xd.restore_focus())
+        match &self.backend {
+            Backend::X11(x) => x.restore_focus(),
+            Backend::Wayland(_) => Ok(()),
+        }
     }
 
     /// A picture of the whole screen (the Apps window's blurred background).
