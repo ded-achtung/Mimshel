@@ -229,6 +229,7 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
     // Свои сочетания: Mimshel, прежний macos-look или rofi, поставленный нами.
     let ours = [
         paths.shell_bin.display().to_string(),
+        crate::paths::shell_word(&paths.shell_bin),
         home().join(".local/bin/macos-look").display().to_string(),
         "rofi -show drun".to_string(),
     ];

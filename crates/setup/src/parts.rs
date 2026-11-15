@@ -12,7 +12,7 @@ use std::path::Path;
 
 use mimshel_core::config::{Config, DockHide};
 
-use crate::paths::{APPS_SHORTCUT, Paths, SHORTCUTS, shortcut_command};
+use crate::paths::{APPS_SHORTCUT, Paths, SHORTCUTS, exec_word, shell_word, shortcut_command};
 use crate::sys::{
     DESKTOP_OFF, MANAGED_MARK, OLD_DESKTOP_OFF, OLD_PANEL_OFF, PANEL_OFF, THUNAR_DAEMON,
     THUNAR_OFF, is_managed,
@@ -456,7 +456,7 @@ impl Plan<'_> {
                 &file,
                 &desktop_entry(
                     "Проводник",
-                    &format!("{} folder %U", self.paths.shell_bin.display()),
+                    &format!("{} folder %U", exec_word(&self.paths.shell_bin)),
                     "system-file-manager",
                     &format!(
                         "Comment=Папки и файлы\nCategories=System;FileTools;FileManager;\n\
@@ -551,7 +551,9 @@ impl Plan<'_> {
             Some(bg) => println!("  фон: {}", bg.display()),
             None => println!("  ⚠ фон не нарисован — блокировка будет на тёмном фоне"),
         }
-        let bin = self.paths.shell_bin.display().to_string();
+        // The lock command is read by a shell, the autostart entry as a
+        // desktop file's `Exec`: one word each, also with a space in the path.
+        let bin = shell_word(&self.paths.shell_bin);
         xset(
             "xfce4-session",
             "/general/LockCommand",
@@ -588,7 +590,10 @@ impl Plan<'_> {
             "bool",
             "true",
         );
-        let xss = format!("xss-lock --transfer-sleep-lock -- {bin} lock --nofork");
+        let xss = format!(
+            "xss-lock --transfer-sleep-lock -- {} lock --nofork",
+            exec_word(&self.paths.shell_bin)
+        );
         write(
             &self.paths.autostart.join(LOCK_AUTOSTART),
             &desktop_entry(
@@ -640,7 +645,7 @@ impl Plan<'_> {
             &self.paths.applications.join("mimshel-settings.desktop"),
             &desktop_entry(
                 "Системные настройки",
-                &format!("{} settings", self.paths.shell_bin.display()),
+                &format!("{} settings", exec_word(&self.paths.shell_bin)),
                 "preferences-system",
                 &format!("StartupWMClass=mimshel-settings\nCategories=Settings;\n{MANAGED_MARK}\n"),
             ),
@@ -671,7 +676,7 @@ impl Plan<'_> {
             &self.paths.applications.join("mimshel-terminal.desktop"),
             &desktop_entry(
                 "Терминал Mimshel",
-                &format!("{} terminal", self.paths.shell_bin.display()),
+                &format!("{} terminal", exec_word(&self.paths.shell_bin)),
                 "utilities-terminal",
                 &format!(
                     "GenericName=Терминал\nComment=Командная строка\n\
@@ -758,7 +763,7 @@ pub fn overlay_logo_current(paths: &Paths) -> bool {
 pub fn daemon_autostart_text(paths: &Paths) -> String {
     desktop_entry(
         "Mimshel: строка меню, док, стол, «Поиск» и «Программы»",
-        &format!("{} daemon", paths.shell_bin.display()),
+        &format!("{} daemon", exec_word(&paths.shell_bin)),
         "",
         &format!("NoDisplay=true\n{MANAGED_MARK}\n"),
     )
@@ -1171,7 +1176,7 @@ impl Plan<'_> {
     /// порядком и разделителями (его читают и своя строка меню, и панель Xfce).
     fn apple_menu(&self) {
         let dir = self.paths.main_menu_items();
-        let bin = self.paths.shell_bin.display();
+        let bin = exec_word(&self.paths.shell_bin);
         let mut wanted = Vec::new();
         for (id, label, _) in crate::paths::APPLE_MENU {
             let file = format!("{}-{id}.desktop", mimshel_core::names::APP);

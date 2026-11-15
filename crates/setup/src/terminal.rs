@@ -40,7 +40,7 @@ fn helper_file() -> PathBuf {
 
 /// Xfce helper for our terminal: how to open it and how to run a command in it.
 fn helper_text(bin: &Path) -> String {
-    let bin = bin.display();
+    let bin = crate::paths::shell_word(bin);
     format!(
         "{HELPER_MARK}\n[Desktop Entry]\nNoDisplay=true\nVersion=1.0\nType=X-XFCE-Helper\n\
          X-XFCE-Category=TerminalEmulator\nName=Терминал Mimshel\nIcon=utilities-terminal\n\

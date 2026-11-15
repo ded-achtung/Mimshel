@@ -7,7 +7,9 @@ use std::path::Path;
 
 use mimshel_core::config::Config;
 
-use crate::paths::{APPLE_MENU, APPS_SHORTCUT, Paths, SHORTCUTS, shortcut_command};
+use crate::paths::{
+    APPLE_MENU, APPS_SHORTCUT, Paths, SHORTCUTS, exec_word, shell_word, shortcut_command,
+};
 use crate::sys::{DESKTOP_OFF, OLD_PANEL_OFF, PANEL_OFF, THUNAR_DAEMON, THUNAR_OFF};
 use crate::sys::{
     bus_owner, home, in_desktop_session, keyboard_ok, output, output_any, parent, pgrep, read,
@@ -416,8 +418,9 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
         add(
             "menu",
             &format!("пункт «{label}» → mimshel action {id}"),
-            read(&menu_dir.join(format!("{}-{id}.desktop", mimshel_core::names::APP)))
-                .contains(&format!("Exec={} action {id}\n", paths.shell_bin.display())),
+            read(&menu_dir.join(format!("{}-{id}.desktop", mimshel_core::names::APP))).contains(
+                &format!("Exec={} action {id}\n", exec_word(&paths.shell_bin)),
+            ),
             "mimshel apply launchers",
         );
     }
@@ -425,7 +428,7 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
         "menu",
         "ярлык системных настроек",
         read(&paths.applications.join("mimshel-settings.desktop"))
-            .contains(&format!("Exec={} settings\n", paths.shell_bin.display())),
+            .contains(&format!("Exec={} settings\n", exec_word(&paths.shell_bin))),
         "mimshel apply launchers",
     );
     let apps_desktop = paths
@@ -471,7 +474,7 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
         "lock",
         "команда блокировки → mimshel lock",
         xget("xfce4-session", "/general/LockCommand").as_deref()
-            == Some(&*format!("{} lock", paths.shell_bin.display())),
+            == Some(&*format!("{} lock", shell_word(&paths.shell_bin))),
         "mimshel apply lock",
     );
     add(
@@ -525,7 +528,7 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
         "lock",
         "автозапуск xss-lock → mimshel lock",
         read(&paths.autostart.join(crate::parts::LOCK_AUTOSTART))
-            .contains(&format!("-- {} lock --nofork", paths.shell_bin.display())),
+            .contains(&format!("-- {} lock --nofork", exec_word(&paths.shell_bin))),
         "mimshel apply lock",
     );
     add(
