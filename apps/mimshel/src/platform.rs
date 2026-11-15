@@ -36,8 +36,6 @@ const NOT_ON_WAYLAND: &str = "not available on Wayland yet";
 /// the calls the same. A capability leaves the list when the last of its
 /// calls has its Wayland side.
 const WAYLAND_LACKS: &[Capability] = &[
-    Capability::DesktopLayer,
-    Capability::ScreenArea,
     Capability::DragAndDrop,
     Capability::WindowProperties,
     Capability::KeyboardLayouts,
@@ -114,18 +112,22 @@ impl Display {
 
     /// The wallpaper and icons layer. Wayland: layer-shell background layer.
     pub fn create_background(&self) -> Result<Background> {
-        Ok(Background(
-            self.x11(Capability::DesktopLayer)?.create_desktop()?,
-        ))
+        Ok(match &self.backend {
+            Backend::X11(x) => Background::X11(x.create_desktop()?),
+            Backend::Wayland(w) => Background::Wayland(w.create_background()?),
+        })
     }
 
     /// Whether other programs have desktop windows (a video wallpaper),
     /// and those of them above our background `ours` (`None` while the
     /// window manager has not taken ours). Wayland: other clients'
-    /// background-layer surfaces, which our compositor orders (none yet).
+    /// background-layer surfaces — there are none: our compositor gives the
+    /// layers to the shell alone.
     pub fn foreign_desktops(&self, ours: u32) -> (bool, Option<Vec<u32>>) {
-        x11_or!(self, DesktopLayer, (false, Some(Vec::new())), |xd| xd
-            .foreign_desktops(ours))
+        match &self.backend {
+            Backend::X11(x) => x.foreign_desktops(ours),
+            Backend::Wayland(_) => (false, Some(Vec::new())),
+        }
     }
 
     /// Output rectangles in points. Wayland: outputs from our compositor.
@@ -138,12 +140,19 @@ impl Display {
 
     /// Usable output area in points. Wayland: output minus exclusive zones.
     pub fn workarea(&self) -> Option<(i32, i32, u32, u32)> {
-        x11_or!(self, ScreenArea, None, |xd| xd.workarea())
+        match &self.backend {
+            Backend::X11(x) => x.workarea(),
+            // The output less what our own panels reserve.
+            Backend::Wayland(w) => w.workarea(),
+        }
     }
 
     /// Screen size in physical pixels. Wayland: compositor output bounds.
     pub fn screen_pixels(&self) -> (u16, u16) {
-        x11_or!(self, ScreenArea, (0, 0), |xd| xd.screen_pixels())
+        match &self.backend {
+            Backend::X11(x) => x.screen_pixels(),
+            Backend::Wayland(w) => w.screen_size(),
+        }
     }
 
     /// Begin offering files. Wayland: `wl_data_device` / `wl_data_source`.
@@ -820,50 +829,79 @@ pub fn clipboard_files() -> Option<(bool, Vec<std::path::PathBuf>)> {
 }
 
 /// The wallpaper and icons layer. Wayland: layer-shell background layer.
-pub struct Background(mimshel_x11::DesktopWindow);
+pub enum Background {
+    X11(mimshel_x11::DesktopWindow),
+    Wayland(mimshel_wayland::Background),
+}
 
 impl Background {
     pub fn id(&self) -> u32 {
-        self.0.id()
+        match self {
+            Background::X11(b) => b.id(),
+            Background::Wayland(b) => b.id(),
+        }
     }
 
     pub fn show(&self, d: &Display) -> Result<()> {
-        self.0.show(d.x11(Capability::DesktopLayer)?)
+        on_backend!(self, Background, d, |b, x| b.show(x), b.show(x))
     }
 
     /// Over other programs' desktop windows (our icons on a video
-    /// wallpaper). Wayland: the compositor orders background layers.
+    /// wallpaper). Wayland: nothing to do, there are no such windows.
     pub fn raise_over_others(&self, d: &Display) -> Result<()> {
-        x11_or!(d, DesktopLayer, Ok(()), |xd| self.0.remap(xd))
+        match (self, &d.backend) {
+            (Background::X11(b), Backend::X11(x)) => b.remap(x),
+            _ => Ok(()),
+        }
     }
 
     pub fn set_wallpaper(&self, d: &Display, image: &tiny_skia::Pixmap) -> Result<()> {
-        self.0
-            .set_wallpaper(d.x11(Capability::DesktopLayer)?, image)
+        on_backend!(
+            self,
+            Background,
+            d,
+            |b, x| b.set_wallpaper(x, image),
+            b.set_wallpaper(x, image)
+        )
     }
 
     /// Update an area at an offset in pixels. Wayland: surface buffer damage.
     pub fn update(&self, d: &Display, image: &tiny_skia::Pixmap, x: i32, y: i32) -> Result<()> {
-        self.0.update(d.x11(Capability::DesktopLayer)?, image, x, y)
+        on_backend!(
+            self,
+            Background,
+            d,
+            |b, disp| b.update(disp, image, x, y),
+            b.update(disp, image, x, y)
+        )
     }
 }
 
-/// Rubber-band selection drawing over the desktop. X11: an XRender picture
-/// with XFixes shaping; Wayland: a small overlay surface or compositor drawing.
+/// Rubber-band selection drawing over the desktop: an XRender picture with
+/// XFixes shaping. An optional acceleration that exists on X11 only; without
+/// it (always on Wayland) the desktop draws the band as a picture.
 pub struct SelectionOverlay(mimshel_x11::SelectionRenderer);
 
 impl SelectionOverlay {
-    /// Optional acceleration; the desktop retains its picture-based fallback.
     pub fn new(d: &Display, window: u32) -> Option<Self> {
-        mimshel_x11::SelectionRenderer::new(d.x11(Capability::DesktopLayer).ok()?, window).map(Self)
+        match &d.backend {
+            Backend::X11(x) => mimshel_x11::SelectionRenderer::new(x, window).map(Self),
+            Backend::Wayland(_) => None,
+        }
     }
 
     pub fn paint(&mut self, d: &Display, rect: (f32, f32, f32, f32)) -> Result<()> {
-        self.0.paint(d.x11(Capability::DesktopLayer)?, rect)
+        match &d.backend {
+            Backend::X11(x) => self.0.paint(x, rect),
+            Backend::Wayland(_) => Err(NOT_ON_WAYLAND.into()),
+        }
     }
 
     pub fn reset(&mut self, d: &Display) -> Result<()> {
-        self.0.reset(d.x11(Capability::DesktopLayer)?)
+        match &d.backend {
+            Backend::X11(x) => self.0.reset(x),
+            Backend::Wayland(_) => Err(NOT_ON_WAYLAND.into()),
+        }
     }
 }
 

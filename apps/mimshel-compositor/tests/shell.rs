@@ -1317,3 +1317,125 @@ fn the_shells_door_lists_and_controls_other_programs_windows() {
     assert!(!ordinary.sees_other_windows());
     assert!(ordinary.program_windows().is_empty());
 }
+
+/// The desktop through the shell's door: a background surface over the
+/// whole screen under everything else, a picture on it and a piece of the
+/// picture replaced; and the area the shell's own panels leave free.
+#[test]
+fn the_shells_door_draws_the_desktop_and_knows_the_work_area() {
+    use mimshel_platform::{Event, Property};
+    let h = Harness::new();
+    let (server_socket, shell_socket) = UnixStream::pair().unwrap();
+    h.inspect(move |s| {
+        s.dh.insert_client(
+            server_socket,
+            std::sync::Arc::new(mimshel_compositor::state::ClientState::privileged()),
+        )
+        .unwrap();
+    });
+    let door = std::sync::Arc::new(mimshel_wayland::Display::connect_socket(shell_socket).unwrap());
+    let (events, heard) = mpsc::channel();
+    {
+        let door = door.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = door.next_event() {
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let hear = |wanted: Event| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match heard.recv_timeout(left) {
+                Ok(event) if event == wanted => return,
+                Ok(_) => {}
+                Err(_) => panic!("never heard {wanted:?}"),
+            }
+        }
+    };
+    let screen = mimshel_wayland::SCREEN;
+    let names = || {
+        h.inspect(|s| {
+            let mut scene = Vec::new();
+            mimshel_compositor::render::scene(s, &mut scene);
+            let output = s.space.outputs().next().unwrap();
+            let map = smithay::desktop::layer_map_for_output(output);
+            scene
+                .iter()
+                .map(|e| match e {
+                    mimshel_compositor::render::SceneElement::Window(_) => "window".to_owned(),
+                    mimshel_compositor::render::SceneElement::Surface { surface, .. } => map
+                        .layer_for_surface(surface, smithay::desktop::WindowSurfaceType::ALL)
+                        .unwrap()
+                        .namespace()
+                        .to_owned(),
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "waited for: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // The desktop: told when the compositor has sized it, then drawn.
+    let background = door.create_background().unwrap();
+    hear(Event::Configure { window: screen });
+    assert_eq!(door.screen_size(), (1280, 800));
+    assert_eq!(door.workarea(), Some((0, 0, 1280, 800)));
+    let mut picture = tiny_skia::Pixmap::new(1280, 800).unwrap();
+    picture.fill(tiny_skia::Color::from_rgba8(200, 0, 0, 255));
+    background.set_wallpaper(&door, &picture).unwrap();
+    wait("the desktop on the screen", &|| names() == ["desktop"]);
+    assert_eq!(
+        h.inspect(|s| {
+            let output = s.space.outputs().next().unwrap();
+            let map = smithay::desktop::layer_map_for_output(output);
+            let layer = map.layers().next().unwrap();
+            let area = map.layer_geometry(layer).unwrap();
+            (area.loc.x, area.loc.y, area.size.w, area.size.h)
+        }),
+        (0, 0, 1280, 800),
+        "the whole screen"
+    );
+    // An icon's cell redrawn: inside, over the edge, and off the picture.
+    let mut cell = tiny_skia::Pixmap::new(64, 64).unwrap();
+    cell.fill(tiny_skia::Color::from_rgba8(0, 0, 200, 255));
+    for (x, y) in [(100, 200), (1250, 780), (-30, -30), (5000, 5000)] {
+        background.update(&door, &cell, x, y).unwrap();
+    }
+
+    // The menu bar keeps its height at the top for itself.
+    let bar = door.create_panel("menubar").unwrap();
+    bar.set_geometry(&door, 0, 0, 1280, 28).unwrap();
+    bar.reserve_top(&door, 28, 0, 1280).unwrap();
+    hear(Event::Property {
+        window: screen,
+        what: Property::WorkArea,
+    });
+    assert_eq!(door.workarea(), Some((0, 28, 1280, 772)));
+    hear(Event::Expose { window: bar.id() });
+    let strip = tiny_skia::Pixmap::new(1280, 28).unwrap();
+    bar.present(&door, &strip).unwrap();
+    wait("the compositor's work area", &|| {
+        h.inspect(|s| s.model.area.y) == 28
+    });
+
+    // A program's window goes between the bar and the desktop.
+    let mut programs = h.client();
+    let _window = programs.window("one");
+    wait("bar, window, desktop", &|| {
+        names() == ["menubar", "window", "desktop"]
+    });
+    // The desktop is still whole after the pieces.
+    background.update(&door, &cell, 300, 300).unwrap();
+    wait("still drawn", &|| {
+        names() == ["menubar", "window", "desktop"]
+    });
+}

@@ -91,8 +91,20 @@ notification history (50) and the icon caches are full: no leak.
 While the Wayland side is being built, a door call without its Wayland side
 answers "nothing" there (or an error, for calls that create something). Each
 such call names what is missing — a `mimshel_platform::Capability`:
-`DesktopLayer`, `ScreenArea`, `DragAndDrop`, `WindowProperties`,
-`KeyboardLayouts`, `PointerPosition`, `ScreenCapture`.
+`DragAndDrop`, `WindowProperties`, `KeyboardLayouts`, `PointerPosition`,
+`ScreenCapture`.
+
+`DesktopLayer` and `ScreenArea` have their Wayland side since 2026-11-15: the
+desktop's background is a background-layer surface over the whole first
+output (`mimshel_wayland::Background`); its picture lives in the shared
+buffer only, and a piece of it is replaced in place. The work area is the
+output less what our own panels reserve — a client is not told about other
+programs' panels, and our compositor gives layers to the shell alone. A
+change of the screen comes as `Event::Configure` for `SCREEN`, also when the
+compositor has sized the background, which is when the desktop can first be
+drawn. Keyboard layouts are not done: a panel never has the keyboard, so the
+compositor does not tell it when the layout changes — that needs a channel
+of its own from the compositor to the shell.
 
 `OtherWindows` has its Wayland side since 2026-11-15
 (`crates/wayland/src/toplevels.rs`, `wlr-foreign-toplevel-management`): the

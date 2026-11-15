@@ -78,6 +78,12 @@ pub struct Panel {
     id: u32,
 }
 
+/// The wallpaper and desktop icons ([`Display::create_background`]): a
+/// background-layer surface over the whole screen, under every window.
+pub struct Background {
+    id: u32,
+}
+
 /// A popup ([`Display::create_popup`]): an overlay-layer surface placed by
 /// its margins from the top left corner, mapped while shown.
 pub struct Popup {
@@ -98,6 +104,12 @@ struct Win {
     /// The last buffer shown, to update only a rectangle of it when the
     /// compositor has released it.
     buffer: Option<Buffer>,
+    /// The desktop's background: it counts as the active window when it has
+    /// the keyboard, as the desktop window does on X11.
+    desktop: bool,
+    /// Points this panel keeps for itself at the top and at the bottom of
+    /// the screen.
+    reserve: (u32, u32),
 }
 
 impl Win {
@@ -304,7 +316,7 @@ impl Display {
             state
                 .windows
                 .iter()
-                .any(|w| w.id == *id && matches!(w.role, Role::Window(_)))
+                .any(|w| w.id == *id && (w.desktop || matches!(w.role, Role::Window(_))))
         });
         own.or_else(|| state.toplevels.active())
     }
@@ -384,6 +396,8 @@ impl Display {
             size,
             configured: false,
             buffer: None,
+            desktop: false,
+            reserve: (0, 0),
         });
         drop(state);
         self.conn.flush()?;
@@ -396,6 +410,46 @@ impl Display {
     pub fn create_panel(&self, name: &str) -> Result<Panel> {
         let id = self.create_layer(name, Layer::Top, KeyboardInteractivity::None)?;
         Ok(Panel { id })
+    }
+
+    /// The desktop's background: a background-layer surface over the whole
+    /// first output, also under the panels, that takes the keyboard when
+    /// clicked. The compositor says how big it is; then
+    /// [`Event::Configure`] for [`SCREEN`] tells the desktop to draw.
+    pub fn create_background(&self) -> Result<Background> {
+        let id = self.create_layer(
+            "desktop",
+            Layer::Background,
+            KeyboardInteractivity::OnDemand,
+        )?;
+        if let Some(win) = lock(&self.state).window(id) {
+            win.desktop = true;
+        }
+        self.layer_change(id, |layer, _| {
+            layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+            layer.set_size(0, 0);
+        })?;
+        Ok(Background { id })
+    }
+
+    /// The first output's area in pixels that our panels leave free (the
+    /// menu bar at the top, a dock that reserves space at the bottom).
+    /// Other programs' panels are not known to a client. `None` before the
+    /// output is known.
+    pub fn workarea(&self) -> Option<(i32, i32, u32, u32)> {
+        let (x, y, w, h) = self.monitors().first().copied()?;
+        let state = lock(&self.state);
+        let (top, bottom) = state.windows.iter().fold((0u32, 0u32), |(t, b), win| {
+            (t.max(win.reserve.0), b.max(win.reserve.1))
+        });
+        let px = |points: u32| mimshel_render::to_px(points, state.scale);
+        let points_y = u32::try_from(y).ok()?.checked_add(top)?;
+        Some((
+            i32::try_from(px(u32::try_from(x).ok()?)).ok()?,
+            i32::try_from(px(points_y)).ok()?,
+            px(w),
+            px(h.saturating_sub(top).saturating_sub(bottom)),
+        ))
     }
 
     /// A popup: an overlay-layer surface named `name`, shown and hidden by
@@ -430,6 +484,8 @@ impl Display {
             size: (1, 1),
             configured: false,
             buffer: None,
+            desktop: false,
+            reserve: (0, 0),
         });
         Ok(id)
     }
@@ -452,6 +508,14 @@ impl Display {
     /// The first output in points: where the menu bar and the dock go.
     pub fn primary_area(&self) -> (i32, i32, u32, u32) {
         self.monitors().first().copied().unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Tell the parts that the area our panels leave free has changed.
+    fn work_area_changed(&self) {
+        lock(&self.state).events.push_back(Event::Property {
+            window: SCREEN,
+            what: Property::WorkArea,
+        });
     }
 
     /// Send a layer surface's new state: commit without a picture, which the
@@ -571,17 +635,23 @@ impl Panel {
     /// are maximized below it (the layer surface's exclusive zone; the
     /// panel spans the whole width, `x_from..x_to` is for X11's struts).
     pub fn reserve_top(&self, d: &Display, height: u32, _x_from: u32, _x_to: u32) -> Result<()> {
-        d.layer_change(self.id, |layer, _| {
+        d.layer_change(self.id, |layer, win| {
             layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
             layer.set_exclusive_zone(zone(height));
-        })
+            win.reserve.0 = height;
+        })?;
+        d.work_area_changed();
+        Ok(())
     }
 
     /// The same at the bottom; 0 reserves nothing.
     pub fn reserve_bottom(&self, d: &Display, height: u32, _x_from: u32, _x_to: u32) -> Result<()> {
-        d.layer_change(self.id, |layer, _| {
+        d.layer_change(self.id, |layer, win| {
             layer.set_exclusive_zone(zone(height));
-        })
+            win.reserve.1 = height;
+        })?;
+        d.work_area_changed();
+        Ok(())
     }
 
     pub fn present(&self, d: &Display, image: &impl Image) -> Result<()> {
@@ -592,6 +662,29 @@ impl Panel {
     pub fn present_columns(&self, d: &Display, image: &impl Image, x0: u32, x1: u32) -> Result<()> {
         let pixmap = image.image();
         present(d, self.id, pixmap, Some((x0, 0, x1, pixmap.height())))
+    }
+}
+
+impl Background {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Nothing to do: the surface maps with its first picture and is always
+    /// the lowest one.
+    pub fn show(&self, _: &Display) -> Result<()> {
+        Ok(())
+    }
+
+    /// The whole picture, in pixels of the screen.
+    pub fn set_wallpaper(&self, d: &Display, image: &tiny_skia::Pixmap) -> Result<()> {
+        present(d, self.id, image, None)
+    }
+
+    /// Replace a part of the picture by `image` with its top left corner at
+    /// `x`, `y` (pixels) — the cell of an icon, for example.
+    pub fn update(&self, d: &Display, image: &tiny_skia::Pixmap, x: i32, y: i32) -> Result<()> {
+        patch(d, self.id, image, x, y)
     }
 }
 
@@ -748,6 +841,96 @@ fn present(
     Ok(())
 }
 
+/// Put `image` into the picture surface `id` shows, with its top left corner
+/// at `x`, `y` (pixels); what lies outside the picture is cut off. Nothing
+/// happens while the surface shows no picture yet. The picture lives in the
+/// shared buffer only: when the compositor still holds that buffer, its
+/// content is copied into a new one first.
+fn patch(d: &Display, id: u32, image: &tiny_skia::Pixmap, x: i32, y: i32) -> Result<()> {
+    {
+        let mut guard = lock(&d.state);
+        let state = &mut *guard;
+        let Some(pool) = &mut state.pool else {
+            return Ok(());
+        };
+        let Some(win) = state.windows.iter_mut().find(|win| win.id == id) else {
+            return Ok(());
+        };
+        let Some(buffer) = &win.buffer else {
+            return Ok(());
+        };
+        let (stride, height) = (buffer.stride(), buffer.height());
+        let (bw, bh) = ((stride / 4).max(0) as usize, height.max(0) as usize);
+        if pool.canvas(buffer).is_none() {
+            let slot = buffer.slot();
+            let shown: Vec<u8> = pool
+                .raw_data_mut(&slot)
+                .get(..bw * bh * 4)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            let (fresh, canvas) =
+                pool.create_buffer(stride / 4, height, stride, wl_shm::Format::Argb8888)?;
+            if let Some(to) = canvas.get_mut(..shown.len()) {
+                to.copy_from_slice(&shown);
+            }
+            win.buffer = Some(fresh);
+        }
+        let Some(buffer) = &win.buffer else {
+            return Ok(());
+        };
+        let Some(canvas) = pool.canvas(buffer) else {
+            return Ok(());
+        };
+        let Some(rect) = paste(image, canvas, (bw, bh), (x, y)) else {
+            return Ok(());
+        };
+        let surface = win.surface();
+        surface.damage_buffer(rect.0, rect.1, rect.2, rect.3);
+        buffer.attach_to(surface)?;
+        win.commit();
+    }
+    d.conn.flush()?;
+    Ok(())
+}
+
+/// Copy a premultiplied RGBA picture into an ARGB8888 buffer of `size`
+/// pixels at `at`, cut to the buffer. The rectangle that changed
+/// (`x, y, width, height`), or `None` when the picture lies outside.
+fn paste(
+    image: &tiny_skia::Pixmap,
+    canvas: &mut [u8],
+    (bw, bh): (usize, usize),
+    (x, y): (i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let (iw, ih) = (i64::from(image.width()), i64::from(image.height()));
+    let (x, y) = (i64::from(x), i64::from(y));
+    // The part of the picture that lands inside the buffer.
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + iw).min(bw as i64), (y + ih).min(bh as i64));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let src = image.data();
+    for row in y0..y1 {
+        let from = (((row - y) * iw + (x0 - x)) * 4) as usize;
+        let to = ((row * bw as i64 + x0) * 4) as usize;
+        let len = ((x1 - x0) * 4) as usize;
+        let (Some(src), Some(dst)) = (src.get(from..from + len), canvas.get_mut(to..to + len))
+        else {
+            return None;
+        };
+        for (s, d) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            *d = [s[2], s[1], s[0], s[3]];
+        }
+    }
+    Some((x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32))
+}
+
 /// Copy `rect` of a premultiplied RGBA picture into an ARGB8888 shm buffer
 /// (little-endian: B, G, R, A).
 fn copy_rect(
@@ -868,9 +1051,14 @@ impl OutputHandler for State {
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    /// The screen changed its size, place or scale.
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.events.push_back(Event::Configure { window: SCREEN });
+    }
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.events.push_back(Event::Configure { window: SCREEN });
+    }
 }
 
 impl WindowHandler for State {
@@ -940,6 +1128,7 @@ impl LayerShellHandler for State {
         );
         let changed = size != win.size;
         let first = !win.configured;
+        let desktop = win.desktop;
         win.size = size;
         win.configured = true;
         if changed {
@@ -948,6 +1137,11 @@ impl LayerShellHandler for State {
         }
         if first || changed {
             self.events.push_back(Event::Expose { window: id });
+            // The background follows the screen: its size is the screen's,
+            // and only now can the desktop's picture be shown.
+            if desktop {
+                self.events.push_back(Event::Configure { window: SCREEN });
+            }
         }
     }
 }
@@ -1233,5 +1427,53 @@ mod tests {
         assert_eq!(&canvas[..16], &[0; 16]);
         assert_eq!(&canvas[16..20], &[30, 20, 10, 255]);
         assert_eq!(&canvas[20..24], &[30, 20, 10, 255]);
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::paste;
+
+    /// The rectangle that changed.
+    type Changed = Option<(i32, i32, i32, i32)>;
+
+    /// A 4×3 buffer of zeroes and a 2×2 picture of one colour.
+    fn try_at(at: (i32, i32)) -> (Changed, Vec<u8>) {
+        let mut picture = tiny_skia::Pixmap::new(2, 2).unwrap();
+        picture.fill(tiny_skia::Color::from_rgba8(10, 20, 30, 255));
+        let mut canvas = vec![0u8; 4 * 3 * 4];
+        let rect = paste(&picture, &mut canvas, (4, 3), at);
+        // Which pixels were written: red goes third (B, G, R, A).
+        let written = canvas.as_chunks::<4>().0.iter().map(|p| p[2]).collect();
+        (rect, written)
+    }
+
+    #[test]
+    fn a_piece_lands_where_it_is_put_with_the_colours_swapped() {
+        let (rect, written) = try_at((1, 1));
+        assert_eq!(rect, Some((1, 1, 2, 2)));
+        assert_eq!(written, [0, 0, 0, 0, 0, 10, 10, 0, 0, 10, 10, 0]);
+        let mut picture = tiny_skia::Pixmap::new(1, 1).unwrap();
+        picture.fill(tiny_skia::Color::from_rgba8(10, 20, 30, 255));
+        let mut canvas = vec![0u8; 4];
+        paste(&picture, &mut canvas, (1, 1), (0, 0));
+        assert_eq!(canvas, [30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn a_piece_over_the_edge_is_cut_and_one_outside_changes_nothing() {
+        // Over the right and bottom edges: one pixel is left.
+        let (rect, written) = try_at((3, 2));
+        assert_eq!(rect, Some((3, 2, 1, 1)));
+        assert_eq!(written, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
+        // Over the left and top edges.
+        let (rect, written) = try_at((-1, -1));
+        assert_eq!(rect, Some((0, 0, 1, 1)));
+        assert_eq!(written, [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for outside in [(4, 0), (0, 3), (-2, 0), (0, -2), (100, 100)] {
+            let (rect, written) = try_at(outside);
+            assert_eq!(rect, None, "{outside:?}");
+            assert!(written.iter().all(|p| *p == 0), "{outside:?}");
+        }
     }
 }

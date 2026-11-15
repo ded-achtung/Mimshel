@@ -21,6 +21,7 @@ calloop = { version = "0.14", features = ["signals"] }
 [dev-dependencies]
 mimshel-wayland = { path = "../../crates/wayland" }
 mimshel-platform = { path = "../../crates/platform" }
+tiny-skia = "0.12.0"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
