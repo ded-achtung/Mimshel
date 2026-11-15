@@ -101,6 +101,7 @@ pub fn start(notify: impl Fn(AppMenuUpdate) + Send + 'static) -> zbus::Result<Ap
         Ok(reply) => eprintln!("Регистратор меню: {reply:?}"),
         Err(e) => eprintln!("Регистратор меню не занят: {e}"),
     }
+    registrar::watch_leavers(&conn, windows.clone());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         // Что делают пункты последнего прочитанного меню.
@@ -501,6 +502,18 @@ fn link(item: &HashMap<String, OwnedValue>, key: &str) -> Option<(u32, u32)> {
     <(u32, u32)>::try_from(Value::from(item.get(key)?.try_clone().ok()?)).ok()
 }
 
+/// Where in `top` the `open`-th menu of the bar is. The bar shows only the
+/// visible items that are not separators, and counts among those; taking
+/// the number as a place in the whole list opened (and filled) the wrong
+/// menu as soon as a program had a hidden top item before it.
+fn shown_index(top: &[MenuItem], open: usize) -> Option<usize> {
+    top.iter()
+        .enumerate()
+        .filter(|(_, item)| item.visible && !item.separator)
+        .nth(open)
+        .map(|(at, _)| at)
+}
+
 /// Меню через регистратор: где оно (имя на шине и путь) и верхние пункты.
 fn load_registrar(
     conn: &Connection,
@@ -549,9 +562,8 @@ fn load_registrar(
     };
     let mut top = layout(0)?;
     // Qt достраивает подменю только перед показом.
-    if let Some(i) = open
-        && let Some(item) = top.get(i).map(|t| t.id)
-    {
+    if let Some(i) = open.and_then(|open| shown_index(&top, open)) {
+        let item = top[i].id;
         let _ = conn.call_method(
             Some(bus.as_str()),
             path.as_str(),
@@ -569,4 +581,36 @@ fn load_registrar(
         .map(|t| (t.label, t.children))
         .collect();
     Some((bus, path, menus))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: i32, visible: bool, separator: bool) -> MenuItem {
+        MenuItem {
+            id,
+            label: String::new(),
+            enabled: true,
+            visible,
+            separator,
+            toggle: None,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_open_menu_is_counted_among_the_shown_ones() {
+        // Hidden «File», then a separator, then «Edit» and «View».
+        let top = [
+            item(10, false, false),
+            item(11, true, true),
+            item(12, true, false),
+            item(13, true, false),
+        ];
+        assert_eq!(shown_index(&top, 0), Some(2));
+        assert_eq!(shown_index(&top, 1), Some(3));
+        assert_eq!(shown_index(&top, 2), None);
+        assert_eq!(shown_index(&[], 0), None);
+    }
 }
