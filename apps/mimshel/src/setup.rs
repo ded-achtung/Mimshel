@@ -70,8 +70,21 @@ pub fn doctor_json() -> i32 {
 /// What the Status page of the settings window shows: the checks counted,
 /// the failures by part, and whether `apply` can mend any of them.
 pub fn health() -> mimshel_settings::Health {
-    let found = checks(&load_config(), config_path().as_deref());
+    let config = load_config();
+    let lang = config.language.resolve();
+    let found = checks(&config, config_path().as_deref());
     mimshel_settings::Health {
+        details: found
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| {
+                (
+                    c.part.to_string(),
+                    c.what_text.in_lang(lang),
+                    c.hint_text.in_lang(lang),
+                )
+            })
+            .collect(),
         checks: found.len(),
         failed: mimshel_setup::doctor::failed_by_part(&found)
             .into_iter()

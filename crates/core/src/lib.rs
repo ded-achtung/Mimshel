@@ -3,6 +3,7 @@
 pub mod config;
 pub mod crash;
 pub mod dates;
+pub mod doctor_texts;
 pub mod i18n;
 pub mod input;
 pub mod keyboard;

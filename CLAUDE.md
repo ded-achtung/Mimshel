@@ -155,7 +155,11 @@ the environment; the service links the whole `setup` crate.
 - `mimshel doctor [--fix]` checks the setup; `doctor --json` prints the checks for other
   programs; `doctor --report` makes an archive for a bug report with home path, user
   names, real name, host and Wi-Fi names removed. The settings window's Status page
-  (`mimshel settings health`) shows the failures by part and mends them like `--fix`.
+  (`mimshel settings health`) shows the failed checks by part and mends them like `--fix`.
+  A check's words are keys of the language table (`doctor.*` in
+  `crates/core/src/doctor_texts.rs`, placeholders `{0}`, `{1}`): the terminal prints the
+  Russian column, the Status page the window's language. A new check needs its key in
+  that table in all four languages (a test compares the keys both ways).
 - **A check compares content, not presence** (2026-11-14): a file an older build
   wrote is there too. What `apply` writes has a function that gives its text
   (`parts::daemon_autostart_text`, `main_menu_text`, `logo_current`…) and `doctor`

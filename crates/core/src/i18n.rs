@@ -791,19 +791,7 @@ pub fn t(lang: Language, key: &str) -> &str {
             "需要处理：{total} 项检查中的 {n} 项",
             "需要處理：{total} 項檢查中的 {n} 項",
         ),
-        "settings.health_details" => (
-            "Details: mimshel doctor in a terminal",
-            "Подробности: mimshel doctor в терминале",
-            "详情：在终端中运行 mimshel doctor",
-            "詳情：在終端機中執行 mimshel doctor",
-        ),
         "settings.health_check" => ("Check again", "Проверить снова", "重新检查", "重新檢查"),
-        "settings.health_attention" => (
-            "Needs attention",
-            "Требует внимания",
-            "需要处理",
-            "需要處理",
-        ),
         "settings.health_problems" => ("Problems: {n}", "Проблем: {n}", "问题：{n}", "問題：{n}"),
         "settings.health_fix_label" => (
             "Fix what Mimshel can fix itself",
@@ -1164,7 +1152,11 @@ pub fn t(lang: Language, key: &str) -> &str {
             "登入時開啟 Num Lock",
         ),
         "settings.space" => ("Space", "Пробел", "空格", "空白鍵"),
-        _ => return key,
+        // The checks of `mimshel doctor` have a table of their own.
+        _ => match crate::doctor_texts::texts(key) {
+            Some(texts) => texts,
+            None => return key,
+        },
     };
     match lang {
         Language::En => en,
@@ -1383,9 +1375,7 @@ pub const KEYS: &[&str] = &[
     "settings.health_ok",
     "settings.health_passed",
     "settings.health_failed",
-    "settings.health_details",
     "settings.health_check",
-    "settings.health_attention",
     "settings.health_problems",
     "settings.health_fix_label",
     "settings.health_fix_hint",
@@ -1518,7 +1508,7 @@ mod tests {
 
     #[test]
     fn every_key_has_all_languages() {
-        for key in KEYS {
+        for key in KEYS.iter().chain(crate::doctor_texts::KEYS) {
             for lang in [Language::En, Language::Ru, Language::Zh, Language::ZhTw] {
                 let s = t(lang, key);
                 assert!(!s.is_empty(), "{key} is empty for {lang:?}");

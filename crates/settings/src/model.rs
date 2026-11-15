@@ -84,6 +84,9 @@ pub struct Health {
     pub failed: Vec<(String, usize)>,
     /// Mimshel can mend some of it by applying those parts again.
     pub fixable: bool,
+    /// Every failed check, in the language of the window: the part it
+    /// belongs to, what was checked, and what to do about it (may be empty).
+    pub details: Vec<(String, String, String)>,
 }
 
 /// What the pages offer that depends on the machine.
@@ -512,11 +515,7 @@ fn health(lang: Language, health: Option<&Health>) -> Vec<Group> {
         } else {
             count("settings.health_failed", failed).replace("{total}", &health.checks.to_string())
         },
-        hint: Some(if failed == 0 {
-            count("settings.health_passed", health.checks)
-        } else {
-            tr("settings.health_details")
-        }),
+        hint: (failed == 0).then(|| count("settings.health_passed", health.checks)),
         control: Control::Button(tr("settings.health_check")),
     };
     let mut groups = vec![Group {
@@ -526,22 +525,35 @@ fn health(lang: Language, health: Option<&Health>) -> Vec<Group> {
     if failed == 0 {
         return groups;
     }
-    groups.push(Group {
-        title: Some(tr("settings.health_attention")),
-        rows: health
-            .failed
+    // One box per part with its failed checks; a part whose checks did not
+    // come along (an older caller) gets one line with their number.
+    for (part, n) in &health.failed {
+        let (label, advice) = health_part(part);
+        let mut rows: Vec<Row> = health
+            .details
             .iter()
-            .map(|(part, n)| {
-                let (label, advice) = health_part(part);
-                Row {
-                    key: format!("health.part.{part}"),
-                    label: label.map_or_else(|| part.clone(), tr),
-                    hint: Some(advice.map_or_else(|| count("settings.health_problems", *n), tr)),
-                    control: Control::None,
-                }
+            .filter(|(of, ..)| of == part)
+            .enumerate()
+            .map(|(i, (_, what, hint))| Row {
+                key: format!("health.check.{part}.{i}"),
+                label: what.clone(),
+                hint: (!hint.is_empty()).then(|| hint.clone()),
+                control: Control::None,
             })
-            .collect(),
-    });
+            .collect();
+        if rows.is_empty() {
+            rows.push(Row {
+                key: format!("health.part.{part}"),
+                label: count("settings.health_problems", *n),
+                hint: advice.map(tr),
+                control: Control::None,
+            });
+        }
+        groups.push(Group {
+            title: Some(label.map_or_else(|| part.clone(), tr)),
+            rows,
+        });
+    }
     if health.fixable {
         groups.push(Group {
             title: None,
@@ -864,6 +876,7 @@ mod tests {
             checks: 60,
             failed: Vec::new(),
             fixable: false,
+            details: Vec::new(),
         }));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, "health.check");
@@ -872,35 +885,82 @@ mod tests {
     }
 
     #[test]
-    fn status_page_lists_failed_parts_and_offers_the_fix() {
+    fn status_page_lists_failed_checks_by_part_and_offers_the_fix() {
         let failed = vec![
             ("lock".to_string(), 2),
-            ("install".to_string(), 3),
+            ("install".to_string(), 1),
             ("later-part".to_string(), 1),
         ];
-        let rows = health_rows(Some(Health {
-            checks: 60,
-            failed: failed.clone(),
-            fixable: true,
-        }));
-        let text = |key: &str| {
-            let row = rows.iter().find(|r| r.key == key).expect(key);
-            (row.label.clone(), row.hint.clone().unwrap_or_default())
+        let details = vec![
+            (
+                "lock".to_string(),
+                "the lock command → mimshel lock".to_string(),
+                "mimshel apply lock".to_string(),
+            ),
+            (
+                "install".to_string(),
+                "package zenity".to_string(),
+                "./install.sh in the project folder".to_string(),
+            ),
+            (
+                "lock".to_string(),
+                "xss-lock is running".to_string(),
+                String::new(),
+            ),
+        ];
+        let env = Env {
+            health: Some(Health {
+                checks: 60,
+                failed: failed.clone(),
+                fixable: true,
+                details,
+            }),
+            ..Env::default()
         };
-        assert_eq!(text("health.check").0, "Needs attention: 6 of 60 checks");
+        let all = pages(Language::En, &values(&Config::default()), &env);
+        let page = all.iter().find(|p| p.id == "health").expect("the page");
+        let PageKind::Rows(groups) = &page.kind else {
+            panic!("the Status page has rows");
+        };
+        assert_eq!(groups[0].rows[0].label, "Needs attention: 4 of 60 checks");
+        // A box per part, in the order the parts failed, with its checks.
+        type Lines<'a> = Vec<(&'a str, Option<&'a str>)>;
+        let boxes: Vec<(Option<&str>, Lines)> = groups[1..groups.len() - 1]
+            .iter()
+            .map(|g| {
+                (
+                    g.title.as_deref(),
+                    g.rows
+                        .iter()
+                        .map(|r| (r.label.as_str(), r.hint.as_deref()))
+                        .collect(),
+                )
+            })
+            .collect();
         assert_eq!(
-            text("health.part.lock"),
-            ("Lock Screen".to_string(), "Problems: 2".to_string())
+            boxes,
+            [
+                (
+                    Some("Lock Screen"),
+                    vec![
+                        (
+                            "the lock command → mimshel lock",
+                            Some("mimshel apply lock")
+                        ),
+                        ("xss-lock is running", None),
+                    ]
+                ),
+                (
+                    Some("Packages, themes and fonts"),
+                    vec![("package zenity", Some("./install.sh in the project folder"))]
+                ),
+                // A part the page has no name for, and no checks came for it.
+                (Some("later-part"), vec![("Problems: 1", None)]),
+            ]
         );
-        // What applying again cannot mend says what to do instead.
-        assert_eq!(
-            text("health.part.install").1,
-            "Run ./install.sh in the project folder"
-        );
-        // A part this page has no name for yet is shown by its id.
-        assert_eq!(text("health.part.later-part").0, "later-part");
+        let last = groups.last().unwrap();
         assert!(matches!(
-            rows.last().map(|r| (&*r.key, &r.control)),
+            last.rows.last().map(|r| (&*r.key, &r.control)),
             Some(("health.fix", Control::Button(_)))
         ));
 
@@ -909,6 +969,7 @@ mod tests {
             checks: 60,
             failed,
             fixable: false,
+            details: Vec::new(),
         }));
         assert!(rows.iter().all(|r| r.key != "health.fix"));
     }

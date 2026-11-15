@@ -19,11 +19,17 @@ Kept since the first public alpha. **Mimshel** became the project name after the
   says so in a notification, and goes back to the installed file as soon as another
   build is put there. `mimshel doctor` shows when the kept build is the one running.
   The lock screen is not covered: it has its own guard.
-- **Status page in System Settings** (`mimshel settings health`): what `mimshel doctor`
-  found, by part, with «Check again» and «Fix» — the same repair as
-  `mimshel doctor --fix`, without a terminal. The checks run when the page is first
-  shown.
-- `mimshel doctor --json` prints the same checks for other programs to read.
+- **Status page in System Settings** (`mimshel settings health`): every check of
+  `mimshel doctor` that failed, by part, in the window's language, with what to do about
+  it, and «Check again» and «Fix» — the same repair as `mimshel doctor --fix`, without a
+  terminal. The checks run when the page is first shown.
+- `mimshel doctor --json` prints the same checks for other programs to read; each has a
+  `key` that names it whatever the language.
+- **Wayland, in the works:** inside our own compositor the whole service now starts —
+  menu bar, dock and desktop with wallpaper and file names — and knows other programs'
+  windows (the list, the active one; activate, minimize, close). Not there yet: drag and
+  drop, keyboard layouts, screen capture, the lock screen. The compositor restarts the
+  shell if it ends.
 
 ### Fixed
 
