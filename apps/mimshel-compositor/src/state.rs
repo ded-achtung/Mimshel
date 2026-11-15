@@ -98,6 +98,10 @@ pub struct State {
     pub seat: Seat<Self>,
     /// Persistent keyboard handle.
     pub keyboard: smithay::input::keyboard::KeyboardHandle<Self>,
+    /// The codes of the keyboard's layouts in the order of their numbers
+    /// ("us,ru"), as the settings name them: the shell's indicator shows
+    /// them, and the keymap does not carry them.
+    pub keyboard_layouts: String,
     /// Persistent pointer handle.
     pub pointer_handle: smithay::input::pointer::PointerHandle<Self>,
     /// Current logical pointer position.
@@ -134,14 +138,17 @@ impl State {
         let settings = crate::keyboard::Settings::read();
         // Layout names come from the user's settings; one xkbcommon cannot
         // compile must not keep the session from starting: plain `us` then.
-        let keyboard = match seat.add_keyboard(settings.config(), 600, 25) {
-            Ok(keyboard) => keyboard,
+        let (keyboard, keyboard_layouts) = match seat.add_keyboard(settings.config(), 600, 25) {
+            Ok(keyboard) => (keyboard, settings.layout.clone()),
             Err(error) => {
                 eprintln!(
                     "keyboard layout «{}» not usable ({error}); falling back to us",
                     settings.layout
                 );
-                seat.add_keyboard(Default::default(), 600, 25)?
+                (
+                    seat.add_keyboard(Default::default(), 600, 25)?,
+                    "us".to_string(),
+                )
             }
         };
         let pointer_handle = seat.add_pointer();
@@ -181,6 +188,7 @@ impl State {
             popups: PopupManager::default(),
             seat,
             keyboard,
+            keyboard_layouts,
             pointer_handle,
             pointer: (0.0, 0.0).into(),
             pointer_inside: false,

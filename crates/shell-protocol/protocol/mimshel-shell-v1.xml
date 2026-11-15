@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mimshel_shell_v1">
+  <copyright>
+    Mimshel — a desktop shell for Linux.
+    SPDX-License-Identifier: GPL-3.0-or-later
+  </copyright>
+
+  <interface name="mimshel_keyboard_v1" version="1">
+    <description summary="the active keyboard layout, for the shell">
+      What the shell's layout indicator needs and a client is otherwise not
+      told: a panel never has the keyboard, so wl_keyboard.modifiers, which
+      carries the layout, never comes to it.
+
+      The compositor offers this global to the shell only. Binding it
+      brings a layouts event and a group event with what holds now; each
+      comes again when it changes. The keymap every wl_keyboard gets has the
+      layouts' descriptions ("English (US)") but not their codes, which the
+      indicator shows.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop listening"/>
+    </request>
+
+    <request name="set_group">
+      <description summary="make a layout the active one">
+        Ask for the layout with this number (from 0, in the keymap's order)
+        to become active for the whole seat, as the user's switching key
+        does. A number the keymap does not have is ignored.
+      </description>
+      <arg name="group" type="uint"/>
+    </request>
+
+    <event name="layouts">
+      <description summary="the layouts there are">
+        The codes of the layouts as the user's settings name them, in the
+        order of their numbers, separated by commas: "us,ru". A new list is
+        followed by a group event if the active layout's number changed.
+      </description>
+      <arg name="codes" type="string"/>
+    </event>
+
+    <event name="group">
+      <description summary="the active layout">
+        The layout with this number (from 0) is the active one.
+      </description>
+      <arg name="group" type="uint"/>
+    </event>
+  </interface>
+</protocol>

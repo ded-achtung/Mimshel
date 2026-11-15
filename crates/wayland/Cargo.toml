@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 mimshel-core = { path = "../core" }
 mimshel-platform = { path = "../platform" }
+mimshel-shell-protocol = { path = "../shell-protocol", features = ["client"] }
 mimshel-render = { path = "../render" }
 rustix = { version = "0.38", default-features = false, features = ["event", "std"] }
 smithay-client-toolkit = { version = "0.19.2", default-features = false, features = ["xkbcommon"] }

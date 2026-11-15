@@ -28,8 +28,8 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 - **Wayland, in the works:** inside our own compositor the whole service now starts —
   menu bar, dock and desktop with wallpaper and file names — and knows other programs'
   windows (the list, the active one; activate, minimize, close), and files can be dragged
-  between programs and on the desktop. Not there yet: keyboard layouts, screen capture,
-  the lock screen. The compositor restarts the
+  between programs and on the desktop, and the menu bar shows and switches the keyboard
+  layout. Not there yet: screen capture, the lock screen. The compositor restarts the
   shell if it ends.
 
 ### Fixed

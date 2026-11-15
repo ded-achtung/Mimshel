@@ -1409,6 +1409,7 @@ dependencies = [
  "calloop 0.14.5",
  "mimshel-core",
  "mimshel-platform",
+ "mimshel-shell-protocol",
  "mimshel-text",
  "mimshel-wayland",
  "smithay",
@@ -1572,6 +1573,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimshel-shell-protocol"
+version = "0.0.6-alpha"
+dependencies = [
+ "wayland-backend",
+ "wayland-client",
+ "wayland-scanner",
+ "wayland-server",
+]
+
+[[package]]
 name = "mimshel-terminal"
 version = "0.0.6-alpha"
 dependencies = [
@@ -1605,6 +1616,7 @@ dependencies = [
  "mimshel-core",
  "mimshel-platform",
  "mimshel-render",
+ "mimshel-shell-protocol",
  "rustix 0.38.44",
  "smithay-client-toolkit",
  "tiny-skia",

@@ -1,6 +1,7 @@
 //! Shell protocols and the policy shared by rendering and input.
 
 mod foreign;
+mod layout;
 mod lock;
 
 use crate::{model::Rect, state::State};
@@ -36,6 +37,7 @@ pub struct Protocols {
     foreign: ForeignToplevelListState,
     toplevels: Vec<(crate::model::WindowId, ForeignToplevelHandle)>,
     management: foreign::Management,
+    layouts: layout::Layouts,
     pub(crate) toplevels_dirty: bool,
     activation: XdgActivationState,
     idle: IdleNotifierState<State>,
@@ -59,6 +61,7 @@ impl Protocols {
             ),
             toplevels: Vec::new(),
             management: foreign::Management::new(dh),
+            layouts: layout::Layouts::new(dh),
             toplevels_dirty: true,
             activation: XdgActivationState::new::<State>(dh),
             idle: IdleNotifierState::new(dh, handle),
@@ -81,6 +84,7 @@ impl State {
         self.refresh_lock();
         self.arrange_layers();
         self.publish_toplevels();
+        self.publish_keyboard_layout();
     }
 
     pub(crate) fn commit_layers(&mut self, surface: &WlSurface) {

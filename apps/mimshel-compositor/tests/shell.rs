@@ -1466,3 +1466,112 @@ fn the_shells_door_draws_the_desktop_and_knows_the_work_area() {
         "the pointer goes through the drag picture"
     );
 }
+
+/// Keyboard layouts through the shell's door: which there are (from the
+/// keymap), which one is active (told by the compositor on the shell's own
+/// channel — a panel never has the keyboard), and switching from the shell.
+#[test]
+fn the_shells_door_knows_and_switches_the_keyboard_layout() {
+    use mimshel_platform::Event;
+    use smithay::input::keyboard::{Layout, XkbConfig};
+    let h = Harness::new();
+    let two_layouts = |h: &Harness, layout: &'static str| {
+        h.inspect(move |s| {
+            s.set_keyboard_layouts(XkbConfig {
+                layout,
+                options: Some("grp:alt_shift_toggle".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        });
+    };
+    two_layouts(&h, "us,ru");
+    let (server_socket, shell_socket) = UnixStream::pair().unwrap();
+    h.inspect(move |s| {
+        s.dh.insert_client(
+            server_socket,
+            std::sync::Arc::new(mimshel_compositor::state::ClientState::privileged()),
+        )
+        .unwrap();
+    });
+    let door = std::sync::Arc::new(mimshel_wayland::Display::connect_socket(shell_socket).unwrap());
+    let (events, heard) = mpsc::channel();
+    {
+        let door = door.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = door.next_event() {
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let hear = |wanted: Event| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match heard.recv_timeout(left) {
+                Ok(event) if event == wanted => return,
+                Ok(_) => {}
+                Err(_) => panic!("never heard {wanted:?}"),
+            }
+        }
+    };
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "waited for: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let active = || {
+        h.inspect(|s| {
+            s.keyboard
+                .clone()
+                .with_xkb_state(s, |context| context.xkb().lock().unwrap().active_layout().0)
+        })
+    };
+
+    // The shell has no window with the keyboard, and still knows.
+    wait("the layouts", &|| door.keyboard_layouts() == ["us", "ru"]);
+    assert_eq!(door.keyboard_group(), 0);
+
+    // The user's switching key (here: the compositor's keyboard itself).
+    h.inspect(|s| {
+        s.keyboard
+            .clone()
+            .with_xkb_state(s, |mut context| context.set_layout(Layout(1)));
+    });
+    hear(Event::KeyboardGroup(1));
+    assert_eq!(door.keyboard_group(), 1);
+
+    // A click on the indicator: the shell asks, the whole seat switches.
+    door.set_keyboard_group(0).unwrap();
+    hear(Event::KeyboardGroup(0));
+    assert_eq!(active(), 0);
+    assert_eq!(door.keyboard_group(), 0);
+    // A layout the keymap does not have is not switched to.
+    door.set_keyboard_group(7).unwrap();
+    door.set_keyboard_group(1).unwrap();
+    hear(Event::KeyboardGroup(1));
+    assert_eq!(active(), 1);
+
+    // Other layouts set (the settings window): the list follows.
+    two_layouts(&h, "us,de,ru");
+    hear(Event::KeyboardLayouts);
+    wait("three layouts", &|| {
+        door.keyboard_layouts() == ["us", "de", "ru"]
+    });
+
+    // Another program is not given the channel: it is told no layouts and
+    // cannot switch them.
+    let ordinary = mimshel_wayland::Display::connect_socket(
+        UnixStream::connect(h.runtime.path().join("shell")).unwrap(),
+    )
+    .unwrap();
+    assert!(ordinary.keyboard_layouts().is_empty());
+    let before = active();
+    ordinary.set_keyboard_group((before as u8 + 1) % 3).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(active(), before);
+}

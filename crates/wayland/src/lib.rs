@@ -11,6 +11,7 @@
 //! holds it while it waits.
 
 mod dnd;
+mod layouts;
 mod toplevels;
 
 pub use toplevels::SCREEN;
@@ -175,6 +176,8 @@ struct State {
     toplevels: toplevels::Toplevels,
     /// Files dragged out of our windows and into them.
     dnd: dnd::Dnd,
+    /// The keyboard's layouts and which one is active.
+    layouts: layouts::Layouts,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -222,6 +225,8 @@ impl Display {
             // Offered to the shell's own connection only; any other program
             // of ours (the terminal, the settings window) does not get it.
             toplevels: toplevels::Toplevels::new(globals.bind(&qh, 1..=3, ()).ok()),
+            // Offered to the shell's own connection only.
+            layouts: layouts::Layouts::new(globals.bind(&qh, 1..=1, ()).ok()),
             dnd: dnd::Dnd::new(
                 smithay_client_toolkit::data_device_manager::DataDeviceManagerState::bind(
                     &globals, &qh,
@@ -1322,9 +1327,12 @@ impl KeyboardHandler for State {
         _: &wl_keyboard::WlKeyboard,
         _: u32,
         modifiers: Modifiers,
-        _: u32,
+        layout: u32,
     ) {
         self.modifiers = modifiers;
+        if let Some(event) = self.layouts.typing_in(layout) {
+            self.events.push_back(event);
+        }
     }
 
     fn update_repeat_info(

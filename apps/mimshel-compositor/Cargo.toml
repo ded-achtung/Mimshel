@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 mimshel-core = { path = "../../crates/core" }
+mimshel-shell-protocol = { path = "../../crates/shell-protocol", features = ["server"] }
 mimshel-text = { path = "../../crates/text" }
 tiny-skia = "0.12"
 

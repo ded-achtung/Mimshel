@@ -41,7 +41,6 @@ const NOT_ON_WAYLAND: &str = "not available on Wayland yet";
 const WAYLAND_LACKS: &[Capability] = &[
     Capability::ScreenLock,
     Capability::WindowProperties,
-    Capability::KeyboardLayouts,
     Capability::PointerPosition,
     Capability::ScreenCapture,
 ];
@@ -451,24 +450,34 @@ impl Display {
 
     /// Watch layout/group changes. Wayland: the compositor's xkb keymap.
     pub fn watch_keyboard(&self) -> Result<()> {
-        x11_or!(self, KeyboardLayouts, Ok(()), |xd| xd.watch_keyboard())
+        match &self.backend {
+            Backend::X11(x) => x.watch_keyboard(),
+            Backend::Wayland(_) => Ok(()),
+        }
     }
 
     /// Layout names. Wayland: the compositor's xkb keymap.
     pub fn keyboard_layouts(&self) -> Vec<String> {
-        x11_or!(self, KeyboardLayouts, Vec::new(), |xd| xd
-            .keyboard_layouts())
+        match &self.backend {
+            Backend::X11(x) => x.keyboard_layouts(),
+            Backend::Wayland(w) => w.keyboard_layouts(),
+        }
     }
 
     /// Current layout group. Wayland: the compositor's xkb keymap.
     pub fn keyboard_group(&self) -> u8 {
-        x11_or!(self, KeyboardLayouts, 0, |xd| xd.keyboard_group())
+        match &self.backend {
+            Backend::X11(x) => x.keyboard_group(),
+            Backend::Wayland(w) => w.keyboard_group(),
+        }
     }
 
     /// Select a layout group. Wayland: the compositor's xkb keymap.
     pub fn set_keyboard_group(&self, group: u8) -> Result<()> {
-        x11_or!(self, KeyboardLayouts, Ok(()), |xd| xd
-            .set_keyboard_group(group))
+        match &self.backend {
+            Backend::X11(x) => x.set_keyboard_group(group),
+            Backend::Wayland(w) => w.set_keyboard_group(group),
+        }
     }
 
     /// Pointer position on screen, in points.

@@ -91,8 +91,17 @@ notification history (50) and the icon caches are full: no leak.
 While the Wayland side is being built, a door call without its Wayland side
 answers "nothing" there (or an error, for calls that create something). Each
 such call names what is missing — a `mimshel_platform::Capability`:
-`WindowProperties`, `KeyboardLayouts`, `PointerPosition`, `ScreenCapture`,
-`ScreenLock`.
+`WindowProperties`, `PointerPosition`, `ScreenCapture`, `ScreenLock`.
+
+`KeyboardLayouts` has its Wayland side since 2026-11-15. A Wayland client is
+told little here: the keymap has the layouts' descriptions but not their
+codes, and the active layout comes only to the window that has the keyboard,
+which a panel never has. So the compositor tells the shell on a protocol of
+our own, `mimshel_keyboard_v1` (`crates/shell-protocol`, the XML is in its
+`protocol/` folder; client and server code are generated from it): the
+layouts' codes, the active one's number at every change, and a request to
+switch. Only the shell's connection is offered it; another program of ours
+knows the active layout's number while it is typed in, and nothing else.
 
 `DragAndDrop` has its Wayland side since 2026-11-15
 (`crates/wayland/src/dnd.rs`, `wl_data_device`). The compositor takes the
@@ -121,9 +130,7 @@ output less what our own panels reserve — a client is not told about other
 programs' panels, and our compositor gives layers to the shell alone. A
 change of the screen comes as `Event::Configure` for `SCREEN`, also when the
 compositor has sized the background, which is when the desktop can first be
-drawn. Keyboard layouts are not done: a panel never has the keyboard, so the
-compositor does not tell it when the layout changes — that needs a channel
-of its own from the compositor to the shell.
+drawn.
 
 `OtherWindows` has its Wayland side since 2026-11-15
 (`crates/wayland/src/toplevels.rs`, `wlr-foreign-toplevel-management`): the

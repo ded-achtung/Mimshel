@@ -92,7 +92,7 @@ Layers — dependencies only go downwards:
 | Layer | Crates |
 |---|---|
 | Model and settings | `core` (config, search, i18n, crash report text, names) |
-| Platform | `platform` (events and keys, no protocol), `x11` (x11rb), `render` (tiny-skia), `text` (cosmic-text), `icons` (resvg, PNG/JPEG), `apps` (Desktop Entry), `dbus` (zbus 5, blocking) |
+| Platform | `platform` (events and keys, no protocol), `shell-protocol` (our own Wayland protocol between compositor and shell, generated from `protocol/*.xml`), `wayland` (the shell's Wayland side), `x11` (x11rb), `render` (tiny-skia), `text` (cosmic-text), `icons` (resvg, PNG/JPEG), `apps` (Desktop Entry), `dbus` (zbus 5, blocking) |
 | Shell parts | `launcher`, `dock`, `menubar`, `notify`, `desktop`, `folder`, `terminal`, `lock`, `wallpaper`, `widgets` |
 | Setup and diagnostics | `setup` (`set`, `apply`, `doctor`, `backup`/`restore`, greeter, lock guard) |
 | The program | `apps/mimshel` (the `*_ui.rs` files glue parts to windows; `platform.rs` is their door to the screen) |
