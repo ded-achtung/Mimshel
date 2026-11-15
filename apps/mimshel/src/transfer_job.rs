@@ -1,6 +1,6 @@
 //! Background transfer tracking and cancellation. No X11 calls live here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -74,6 +74,9 @@ impl Handle {
 pub struct Job {
     pub handle: Handle,
     manifests: Vec<Option<Manifest>>,
+    /// Destination folders already cleared of dead transfers' leftovers:
+    /// once per folder, not a listing of the folder for every file.
+    cleaned: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl Job {
@@ -170,6 +173,7 @@ impl Job {
         Self {
             handle,
             manifests: Vec::new(),
+            cleaned: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -251,6 +255,15 @@ impl Job {
         let staging = if direct {
             None
         } else {
+            if let Some(parent) = dest.parent()
+                && self
+                    .cleaned
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(parent.to_path_buf())
+            {
+                cleanup_stale(parent);
+            }
             Some(Staging::new(dest)?)
         };
         let partial = staging
@@ -262,7 +275,13 @@ impl Job {
             .unwrap_or_else(|p| p.into_inner())
             .active = Some(partial.clone());
         cmd.arg("--").arg(src).arg(&partial);
-        if !run_child(cmd, &self.handle)? || fs::symlink_metadata(&partial).is_err() {
+        let mut copy = dying_with_us(cmd);
+        if let Some(staging) = &staging {
+            // The copy holds the staging folder's lock for as long as it
+            // runs, also after this process is gone (see `Staging`).
+            copy.stdin(staging.lock.try_clone()?);
+        }
+        if !run_child(&mut copy, &self.handle)? || fs::symlink_metadata(&partial).is_err() {
             return Ok(false);
         }
         let expected = self.manifests.get(index).and_then(Option::as_ref);
@@ -331,6 +350,47 @@ impl Drop for Job {
     }
 }
 
+/// Whether `setpriv --pdeathsig` works here (util-linux 2.33 and later).
+fn has_pdeathsig() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        Command::new("setpriv")
+            .args(["--pdeathsig", "KILL", "--", "true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// The same command, started so that the kernel kills it when this process
+/// dies. The service restarts on every `mimshel apply`, and a copy left
+/// running then wrote on into a folder nobody would ever publish. The
+/// signal follows the thread that starts the child: that thread waits for
+/// the child, so it outlives it. Without `setpriv` the command runs as it is.
+fn dying_with_us(cmd: &Command) -> Command {
+    let mut out = if has_pdeathsig() {
+        let mut out = Command::new("setpriv");
+        out.args(["--pdeathsig", "KILL", "--"])
+            .arg(cmd.get_program());
+        out
+    } else {
+        Command::new(cmd.get_program())
+    };
+    out.args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => out.env(key, value),
+            None => out.env_remove(key),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        out.current_dir(dir);
+    }
+    out
+}
+
 fn run_child(cmd: &mut Command, control: &Handle) -> io::Result<bool> {
     let mut child = cmd.spawn()?;
     loop {
@@ -359,6 +419,11 @@ fn run_child(cmd: &mut Command, control: &Handle) -> io::Result<bool> {
     }
 }
 
+/// The destinations direct copies are writing to right now. Two drops of
+/// the same name into one folder both found the name free; the one that
+/// failed or was stopped then removed the tree the other one was writing.
+static DIRECT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 struct DirectCopy {
     path: PathBuf,
     keep: bool,
@@ -376,9 +441,20 @@ impl DirectCopy {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        // The destination was checked free before copying, so the partial item
-        // created here is ours. On cancellation clean only this path, never its
-        // parent, existing siblings or the source. MTP needs no staging rename.
+        // The destination was checked free before copying and no other copy
+        // of ours is writing to it, so the partial item created here is ours.
+        // On cancellation clean only this path, never its parent, existing
+        // siblings or the source. MTP needs no staging rename.
+        if !DIRECT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(dest.to_path_buf())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another copy is writing to the destination",
+            ));
+        }
         Ok(Self {
             path: dest.to_path_buf(),
             keep: false,
@@ -388,18 +464,22 @@ impl DirectCopy {
 
 impl Drop for DirectCopy {
     fn drop(&mut self) {
-        if self.keep {
-            return;
+        if !self.keep {
+            let result = match fs::symlink_metadata(&self.path) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.path),
+                Ok(_) => fs::remove_file(&self.path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                eprintln!("Не удалить неполную копию {}: {e}", self.path.display());
+            }
         }
-        let result = match fs::symlink_metadata(&self.path) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.path),
-            Ok(_) => fs::remove_file(&self.path),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            eprintln!("Не удалить неполную копию {}: {e}", self.path.display());
-        }
+        // Only now is the name free for another copy: after the cleanup.
+        DIRECT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.path);
     }
 }
 
@@ -447,17 +527,32 @@ fn cleanup_stale_owned(parent: &Path, uid: u32) {
         {
             continue;
         }
+        // The process that made the folder is gone, but the copy it started
+        // may still be writing here: that copy holds the folder's lock.
+        let Ok(lock) = fs::File::open(&path) else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
         let stale = Staging {
             path,
             identity: (meta.dev(), meta.ino()),
+            lock,
         };
         drop(stale);
     }
 }
 
+/// A private folder next to the destination that one item is copied into
+/// before it is published by a rename. The folder is locked while in use:
+/// the copy command gets the lock as its standard input, so the lock holds
+/// for as long as that command runs — also after this process has died,
+/// when the process number in the folder's name says nothing any more.
 struct Staging {
     path: PathBuf,
     identity: (u64, u64),
+    lock: fs::File,
 }
 
 impl Staging {
@@ -465,16 +560,19 @@ impl Staging {
         let parent = dest
             .parent()
             .ok_or_else(|| io::Error::other("no destination parent"))?;
-        cleanup_stale(parent);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".mimshel-transfer-{}-{id}", std::process::id()));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => {
                     let meta = fs::symlink_metadata(&path)?;
+                    let lock = fs::File::open(&path)?;
+                    lock.try_lock()
+                        .map_err(|_| io::Error::other("the new staging folder is locked"))?;
                     return Ok(Self {
                         path,
                         identity: (meta.dev(), meta.ino()),
+                        lock,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1103,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn new_staging_cleans_only_dead_owned_directories_with_exact_names() {
+    fn cleanup_removes_only_dead_owned_directories_with_exact_names() {
         let temp = Temp::new();
         let dead_pid = u32::MAX;
         assert!(!Path::new(&format!("/proc/{dead_pid}")).exists());
@@ -1127,6 +1225,7 @@ mod tests {
         // Force the ownership mismatch without requiring chown privileges.
         cleanup_stale_owned(&temp.0, uid.checked_add(1).unwrap());
         assert!(stale.exists());
+        cleanup_stale(&temp.0);
         let new = Staging::new(&temp.join("destination")).unwrap();
         assert!(!stale.exists());
         assert!(new.path.is_dir());
@@ -1137,5 +1236,101 @@ mod tests {
         assert_eq!(fs::read_to_string(external.join("keep")).unwrap(), "keep");
         drop(new);
         assert!(live.exists());
+    }
+
+    #[test]
+    fn a_dead_transfers_folder_is_left_while_its_copy_still_writes() {
+        let temp = Temp::new();
+        let dead_pid = u32::MAX;
+        let orphan = temp.join(&format!(".mimshel-transfer-{dead_pid}-7"));
+        fs::create_dir(&orphan).unwrap();
+        fs::write(orphan.join("item"), "being written").unwrap();
+        // The copy the dead service started: it holds the folder's lock.
+        let held = fs::File::open(&orphan).unwrap();
+        held.try_lock().unwrap();
+        cleanup_stale(&temp.0);
+        assert_eq!(
+            fs::read_to_string(orphan.join("item")).unwrap(),
+            "being written"
+        );
+        // The copy has ended: the leftovers go.
+        drop(held);
+        cleanup_stale(&temp.0);
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn the_copy_gets_the_staging_lock_and_leftovers_are_cleared_once_per_folder() {
+        let temp = Temp::new();
+        let dead_pid = u32::MAX;
+        let pairs: Vec<(PathBuf, PathBuf)> = ["a", "b"]
+            .iter()
+            .map(|name| {
+                let src = temp.join(&format!("src-{name}"));
+                fs::write(&src, name).unwrap();
+                (src, temp.join(&format!("dest-{name}")))
+            })
+            .collect();
+        let mut job = Job::new(&pairs, false);
+        job.count(&pairs);
+        let stale = temp.join(&format!(".mimshel-transfer-{dead_pid}-1"));
+        fs::create_dir(&stale).unwrap();
+        // The command's standard input must be its own staging folder.
+        let checked = || {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "test \"$(readlink /proc/$$/fd/0)\" = \"$(dirname -- \"$2\")\" || exit 1; \
+                 exec cp --no-clobber -T -a -- \"$1\" \"$2\"",
+            ]);
+            cmd
+        };
+        let (src, dest) = &pairs[0];
+        assert!(job.copy_item(&mut checked(), src, dest, 0, false).unwrap());
+        assert_eq!(fs::read_to_string(dest).unwrap(), "a");
+        assert!(!stale.exists(), "leftovers go before the first item");
+        // A folder that turns up later is not looked for again by this job.
+        fs::create_dir(&stale).unwrap();
+        let (src, dest) = &pairs[1];
+        assert!(job.copy_item(&mut checked(), src, dest, 1, false).unwrap());
+        assert!(stale.exists());
+        fs::remove_dir(&stale).unwrap();
+        assert!(temp.staging().is_empty());
+    }
+
+    #[test]
+    fn a_second_direct_copy_to_the_same_name_does_not_touch_the_first() {
+        let temp = Temp::new();
+        let dest = temp.join("destination");
+        let first = DirectCopy::new(&dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("photo"), "first copy").unwrap();
+        // The second drop found the name free too, a moment before.
+        assert_eq!(
+            DirectCopy::new(&dest).err().map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("photo")).unwrap(),
+            "first copy"
+        );
+        // A stopped copy removes its own tree and frees the name.
+        drop(first);
+        assert!(!dest.exists());
+        let again = DirectCopy::new(&dest).unwrap();
+        drop(again);
+    }
+
+    #[test]
+    fn the_wrapped_command_keeps_arguments_and_environment() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "test \"$1\" = 'two words' && test \"$MARK\" = set",
+            "sh",
+        ])
+        .arg("two words")
+        .env("MARK", "set");
+        assert!(dying_with_us(&cmd).status().unwrap().success());
     }
 }
