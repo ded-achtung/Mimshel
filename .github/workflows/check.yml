@@ -7,7 +7,11 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: 26.04 ships another `timeout` (uutils, not GNU),
+    # which leaves a command's children running, and the status code relies
+    # on GNU's (as on Arch, the system Mimshel is for) to end them — see
+    # `bounded_command` and its test.
+    runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
     steps:
