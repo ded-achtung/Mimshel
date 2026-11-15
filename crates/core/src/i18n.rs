@@ -622,6 +622,12 @@ pub fn t(lang: Language, key: &str) -> &str {
             "“{new}”已存在于此文件夹中。",
             "「{new}」已存在於此資料夾中。",
         ),
+        "desktop.disk_silent" => (
+            "The disk does not answer.",
+            "Диск не отвечает.",
+            "磁盘没有响应。",
+            "磁碟沒有回應。",
+        ),
         "desktop.rename_check_failed" => (
             "Could not check destination name: {e}",
             "Не проверить имя назначения: {e}",
@@ -1276,6 +1282,7 @@ pub const KEYS: &[&str] = &[
     "desktop.rename_invalid",
     "desktop.rename_no_dir",
     "desktop.rename_exists",
+    "desktop.disk_silent",
     "desktop.rename_check_failed",
     "desktop.rename_failed",
     "desktop.rename_not_done",

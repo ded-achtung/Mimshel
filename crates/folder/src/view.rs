@@ -746,8 +746,13 @@ impl FolderView {
                     Some(rest) => self.home.join(rest.trim_start_matches('/')),
                     None => PathBuf::from(&text),
                 };
-                if path.is_dir() {
-                    let path = path.canonicalize().unwrap_or(path);
+                // With a limit: a typed path on a share that does not
+                // answer must not freeze the window (and the shell).
+                let folder = crate::disk::within(crate::disk::QUICK, move || {
+                    path.is_dir().then(|| path.canonicalize().unwrap_or(path))
+                })
+                .flatten();
+                if let Some(path) = folder {
                     match self.navigate(path) {
                         Action::Nothing => Action::Redraw,
                         a => a,

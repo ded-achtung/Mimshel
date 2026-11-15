@@ -3,6 +3,7 @@
 //! состояние и картинка окна без X; окно на экране, слежение за папкой и
 //! действия с файлами — в службе (`apps/mimshel/src/folder_ui.rs`).
 
+pub mod disk;
 pub mod places;
 pub mod view;
 

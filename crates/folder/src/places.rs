@@ -88,7 +88,16 @@ pub fn places() -> Vec<Place> {
 pub fn places_lang(lang: mimshel_core::i18n::Language) -> Vec<Place> {
     let home = home();
     let mut list = from_user_dirs(&user_dirs_text(&home), &home);
-    list.retain(|p| p.path.is_dir());
+    // One question to the disk for all of them, with a limit: this runs on
+    // the thread that draws. A folder on a share that does not answer stays
+    // in the list — it is not known to be gone.
+    let paths: Vec<PathBuf> = list.iter().map(|p| p.path.clone()).collect();
+    if let Some(found) = crate::disk::within(crate::disk::QUICK, move || {
+        paths.iter().map(|p| p.is_dir()).collect::<Vec<bool>>()
+    }) {
+        let mut found = found.into_iter();
+        list.retain(|_| found.next().unwrap_or(true));
+    }
     // Корзина — после Рабочего стола, как в Thunar.
     let at = list.iter().position(|p| p.icon == "user-desktop-symbolic");
     list.insert(

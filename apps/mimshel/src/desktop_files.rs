@@ -174,8 +174,15 @@ pub fn same_device(path: &Path, into: &Path) -> bool {
 /// one of them is on the same disk. From another disk (a USB stick, a
 /// phone, a camera) a drop copies, as in Finder — a move would delete the
 /// originals from the device.
+///
+/// Asked on the thread that draws, so with a limit: a disk that does not
+/// answer is taken for another disk — a copy never removes the originals.
 pub fn drop_moves(paths: &[PathBuf], into: &Path) -> bool {
-    paths.iter().all(|p| same_device(p, into))
+    let (paths, into) = (paths.to_vec(), into.to_path_buf());
+    mimshel_folder::disk::within(mimshel_folder::disk::QUICK, move || {
+        paths.iter().all(|p| same_device(p, &into))
+    })
+    .unwrap_or(false)
 }
 
 /// To the trash (the one the dock's Trash shows). One `gio trash` per batch
@@ -275,6 +282,24 @@ pub fn rename(path: &Path, new: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
+    // The disk work has a limit: this is called on the thread that draws,
+    // and a share whose server is gone would hold it for ever.
+    let path = path.to_path_buf();
+    let new = new.to_string();
+    mimshel_folder::disk::within(RENAME_LIMIT, move || rename_on_disk(&path, target, &new))
+        .unwrap_or_else(|| {
+            Err(mimshel_core::i18n::t(
+                mimshel_core::i18n::language_from_config(),
+                "desktop.disk_silent",
+            )
+            .into())
+        })
+}
+
+/// How long a rename may take before the window says the disk is silent.
+const RENAME_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn rename_on_disk(path: &Path, target: PathBuf, new: &str) -> Result<PathBuf, String> {
     match std::fs::symlink_metadata(&target) {
         Ok(_) => {
             return Err(mimshel_core::i18n::t(

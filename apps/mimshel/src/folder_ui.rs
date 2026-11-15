@@ -571,7 +571,7 @@ impl FolderUi {
             trash(&items);
             return Ok(());
         }
-        let copy = d.modifiers().0 || !items.iter().all(|p| desktop_files::same_device(p, &folder));
+        let copy = d.modifiers().0 || !desktop_files::drop_moves(&items, &folder);
         let pairs = pairs_into(items.into_iter(), &folder, !copy);
         desktop_files::transfer_async(pairs, !copy);
         Ok(())
