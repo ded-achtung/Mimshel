@@ -27,8 +27,9 @@ Kept since the first public alpha. **Mimshel** became the project name after the
   `key` that names it whatever the language.
 - **Wayland, in the works:** inside our own compositor the whole service now starts —
   menu bar, dock and desktop with wallpaper and file names — and knows other programs'
-  windows (the list, the active one; activate, minimize, close). Not there yet: drag and
-  drop, keyboard layouts, screen capture, the lock screen. The compositor restarts the
+  windows (the list, the active one; activate, minimize, close), and files can be dragged
+  between programs and on the desktop. Not there yet: keyboard layouts, screen capture,
+  the lock screen. The compositor restarts the
   shell if it ends.
 
 ### Fixed

@@ -91,8 +91,22 @@ notification history (50) and the icon caches are full: no leak.
 While the Wayland side is being built, a door call without its Wayland side
 answers "nothing" there (or an error, for calls that create something). Each
 such call names what is missing — a `mimshel_platform::Capability`:
-`DragAndDrop`, `WindowProperties`, `KeyboardLayouts`, `PointerPosition`,
-`ScreenCapture`, `ScreenLock`.
+`WindowProperties`, `KeyboardLayouts`, `PointerPosition`, `ScreenCapture`,
+`ScreenLock`.
+
+`DragAndDrop` has its Wayland side since 2026-11-15
+(`crates/wayland/src/dnd.rs`, `wl_data_device`). The compositor takes the
+pointer for the whole drag, so a part is told the same things as on X11 in
+other words: motions while the drag is over the window it started from, one
+motion off the window (`-1, -1`) when it leaves, one release when the button
+goes up — wherever. The window a drag started from never takes the offer: a
+release there is the part's own business. A drop is read on a thread of its
+own and comes as `Event::Dropped` once the list of files is whole. Whether
+the target takes the files is read from the kind of drop the compositor
+matches (`wl_data_source.action`), not from `target`, which our compositor
+does not pass on. Not carried over: Ctrl for "copy only" (the kinds of drop
+are fixed when the drag starts) and a picture of the files for the
+compositor to carry outside our own windows.
 
 With these the whole service — menu bar, dock, desktop — starts inside the
 nested compositor and draws (seen on a private X server, 2026-11-15, debug

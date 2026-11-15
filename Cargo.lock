@@ -1602,6 +1602,7 @@ dependencies = [
 name = "mimshel-wayland"
 version = "0.0.6-alpha"
 dependencies = [
+ "mimshel-core",
  "mimshel-platform",
  "mimshel-render",
  "rustix 0.38.44",

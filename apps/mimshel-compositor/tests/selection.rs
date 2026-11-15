@@ -1139,3 +1139,184 @@ fn xdnd_uri_list_both_directions() {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+/// Files dragged from one program's window into another's, both through the
+/// shell's own Wayland side (`mimshel_wayland`): the source's part hears the
+/// drag the way it does on X11 — motions while over its own window, one
+/// motion off it, one release — and the target's part gets the files.
+#[test]
+fn the_shells_door_drags_files_between_programs() {
+    use mimshel_platform::{DragTarget, Event};
+    use std::path::PathBuf;
+    let runtime = tempfile::tempdir().unwrap();
+    let path = runtime.path().join("selection");
+    let server = Harness::new(path.clone());
+    // A program: its connection and what its part hears.
+    let program = || {
+        let door = std::sync::Arc::new(
+            mimshel_wayland::Display::connect_socket(UnixStream::connect(&path).unwrap()).unwrap(),
+        );
+        let (events, heard) = mpsc::channel();
+        let reader = door.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = reader.next_event() {
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        (door, heard)
+    };
+    let hear = |heard: &mpsc::Receiver<Event>, what: &str, wanted: &dyn Fn(&Event) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match heard.recv_timeout(left) {
+                Ok(event) if wanted(&event) => return event,
+                Ok(_) => {}
+                Err(_) => panic!("never heard: {what}"),
+            }
+        }
+    };
+    let window =
+        |door: &mimshel_wayland::Display, heard: &mpsc::Receiver<Event>, name: &str, count: u32| {
+            let window = door
+                .create_app_window(&format!("test.{name}"), name, (200, 150), (50, 50))
+                .unwrap();
+            let id = window.id();
+            hear(heard, "the window may draw", &|e| {
+                *e == Event::Expose { window: id }
+            });
+            window
+                .present(door, &tiny_skia::Pixmap::new(200, 150).unwrap())
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while server.action(Action::Count) != count {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "window {name} is not on the screen"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            window
+        };
+    let (from, from_heard) = program();
+    let (to, to_heard) = program();
+    let source = window(&from, &from_heard, "from", 1);
+    let target = window(&to, &to_heard, "to", 2);
+    target.accept_drops(&to).unwrap();
+    // A third program whose window takes no files.
+    let (other, other_heard) = program();
+    let _plain = window(&other, &other_heard, "plain", 3);
+    let files = [
+        PathBuf::from("/tmp/a b.txt"),
+        PathBuf::from("/tmp/Рабочий стол/заметки"),
+    ];
+    let press_and_drag = || {
+        server.action(Action::DragStart);
+        hear(
+            &from_heard,
+            "the press",
+            &|e| matches!(e, Event::Button { window, button: 1, .. } if *window == source.id()),
+        );
+        from.drag_begin(source.id(), &files);
+        // One turn of the compositor's loop, so that it has taken the drag
+        // before the pointer moves; with that move it says that the drag is
+        // over its own window.
+        server.action(Action::Count);
+        server.action(Action::Target(0));
+        hear(
+            &from_heard,
+            "the drag over its own window",
+            &|e| matches!(e, Event::Motion { window, x: 10, y: 10 } if *window == source.id()),
+        );
+        assert_eq!(from.drag_motion(0, 0, false), DragTarget::Own);
+    };
+
+    // Over to the other program and dropped there.
+    press_and_drag();
+    server.action(Action::DragTarget);
+    hear(
+        &to_heard,
+        "files over the target",
+        &|e| matches!(e, Event::DropHover { window, x: 10, y: 10 } if *window == target.id()),
+    );
+    hear(
+        &from_heard,
+        "the drag has left its window",
+        &|e| matches!(e, Event::Motion { window, x: -1, y: -1 } if *window == source.id()),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while from.drag_motion(0, 0, false) != (DragTarget::App { accepts: true }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the target never took the files"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server.action(Action::Release);
+    let dropped = hear(
+        &to_heard,
+        "the drop",
+        &|e| matches!(e, Event::Dropped { window, .. } if *window == target.id()),
+    );
+    let Event::Dropped { x, y, ticket, .. } = dropped else {
+        unreachable!()
+    };
+    assert_eq!((x, y), (10, 10));
+    assert_eq!(
+        to.take_drop(ticket),
+        files,
+        "the paths, also with spaces and Cyrillic"
+    );
+    assert!(to.take_drop(ticket).is_empty(), "given once");
+    hear(
+        &from_heard,
+        "the button is up",
+        &|e| matches!(e, Event::Release { window, x: -1, y: -1, button: 1 } if *window == source.id()),
+    );
+    assert_eq!(from.drag_end(), DragTarget::App { accepts: true });
+    to.finish_drop(ticket, true);
+
+    // Dragged about inside its own window and released there: the part's
+    // own business, nothing is sent anywhere.
+    press_and_drag();
+    server.action(Action::Release);
+    hear(
+        &from_heard,
+        "the button is up at home",
+        &|e| matches!(e, Event::Release { window, x: 10, y: 10, button: 1 } if *window == source.id()),
+    );
+    assert_eq!(from.drag_end(), DragTarget::Own);
+    assert_eq!(
+        from.drag_motion(0, 0, false),
+        DragTarget::Own,
+        "no drag any more"
+    );
+
+    // Released over a window that takes no files: nothing happens to them.
+    press_and_drag();
+    server.action(Action::Target(2));
+    hear(
+        &from_heard,
+        "the drag has left its window again",
+        &|e| matches!(e, Event::Motion { window, x: -1, y: -1 } if *window == source.id()),
+    );
+    assert_eq!(
+        from.drag_motion(0, 0, false),
+        DragTarget::App { accepts: false }
+    );
+    server.action(Action::Release);
+    hear(
+        &from_heard,
+        "the button is up over nothing",
+        &|e| matches!(e, Event::Release { window, button: 1, .. } if *window == source.id()),
+    );
+    assert_eq!(from.drag_end(), DragTarget::Nothing);
+    assert!(
+        other_heard
+            .try_iter()
+            .all(|e| !matches!(e, Event::DropHover { .. } | Event::Dropped { .. })),
+        "a window that did not ask for drops hears of none"
+    );
+}

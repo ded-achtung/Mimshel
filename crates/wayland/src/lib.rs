@@ -10,6 +10,7 @@
 //! set a title). Both sides share the state behind a mutex; the reader never
 //! holds it while it waits.
 
+mod dnd;
 mod toplevels;
 
 pub use toplevels::SCREEN;
@@ -49,6 +50,9 @@ use smithay_client_toolkit::{
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, EventQueue, QueueHandle};
+
+/// How often to look whether a drop has been read, while one is being read.
+const DROP_LOOK: Duration = Duration::from_millis(20);
 
 /// Linux input codes of the mouse buttons (`linux/input-event-codes.h`).
 const BTN_LEFT: u32 = 0x110;
@@ -110,6 +114,8 @@ struct Win {
     /// Points this panel keeps for itself at the top and at the bottom of
     /// the screen.
     reserve: (u32, u32),
+    /// Files may be dropped on it.
+    drops: bool,
 }
 
 impl Win {
@@ -167,6 +173,8 @@ struct State {
     buffer_scale: i32,
     /// Other programs' windows.
     toplevels: toplevels::Toplevels,
+    /// Files dragged out of our windows and into them.
+    dnd: dnd::Dnd,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -214,6 +222,12 @@ impl Display {
             // Offered to the shell's own connection only; any other program
             // of ours (the terminal, the settings window) does not get it.
             toplevels: toplevels::Toplevels::new(globals.bind(&qh, 1..=3, ()).ok()),
+            dnd: dnd::Dnd::new(
+                smithay_client_toolkit::data_device_manager::DataDeviceManagerState::bind(
+                    &globals, &qh,
+                )
+                .ok(),
+            ),
         };
         // Seats and outputs announce themselves in the first roundtrips.
         queue.roundtrip(&mut state)?;
@@ -241,12 +255,22 @@ impl Display {
         loop {
             let timeout = {
                 let mut state = lock(&self.state);
+                // Drops that have been read on their own threads.
+                let dropped = state.dnd.arrived();
+                state.events.extend(dropped);
                 if let Some(ev) = state.events.pop_front() {
                     return Ok(ev);
                 }
-                match state.repeat_due(Instant::now()) {
+                let wait = match state.repeat_due(Instant::now()) {
                     Ok(ev) => return Ok(ev),
                     Err(wait) => wait,
+                };
+                // Nothing on the connection says when a drop has been read:
+                // look in again soon while one is.
+                if state.dnd.busy() {
+                    Some(wait.map_or(DROP_LOOK, |w| w.min(DROP_LOOK)))
+                } else {
+                    wait
                 }
             };
             self.conn.flush()?;
@@ -398,6 +422,7 @@ impl Display {
             buffer: None,
             desktop: false,
             reserve: (0, 0),
+            drops: false,
         });
         drop(state);
         self.conn.flush()?;
@@ -424,6 +449,8 @@ impl Display {
         )?;
         if let Some(win) = lock(&self.state).window(id) {
             win.desktop = true;
+            // Files are dropped on the desktop, as on X11.
+            win.drops = true;
         }
         self.layer_change(id, |layer, _| {
             layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
@@ -486,6 +513,7 @@ impl Display {
             buffer: None,
             desktop: false,
             reserve: (0, 0),
+            drops: false,
         });
         Ok(id)
     }
@@ -537,6 +565,14 @@ impl Display {
 impl AppWindow {
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// Let files be dropped on this window.
+    pub fn accept_drops(&self, d: &Display) -> Result<()> {
+        if let Some(win) = lock(&d.state).window(self.id) {
+            win.drops = true;
+        }
+        Ok(())
     }
 
     /// Nothing to do: a Wayland window maps with its first picture.
@@ -1186,6 +1222,7 @@ impl SeatHandler for State {
         if capability == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
+        self.dnd.attach(qh, &seat);
     }
 
     fn remove_capability(
@@ -1329,12 +1366,17 @@ impl PointerHandler for State {
                     self.events.push_back(Event::Enter { window, x, y });
                 }
                 PointerEventKind::Leave { .. } => {
-                    self.events.push_back(Event::Leave { window });
+                    // A drag of ours takes the pointer away from its window;
+                    // to the part the pointer is still there, dragging.
+                    if !self.dnd.dragging() {
+                        self.events.push_back(Event::Leave { window });
+                    }
                 }
                 PointerEventKind::Motion { .. } => {
                     self.events.push_back(Event::Motion { window, x, y });
                 }
-                PointerEventKind::Press { button, .. } => {
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.dnd.press = Some(serial);
                     if let Some(button) = x11_button(button) {
                         self.events.push_back(Event::Button {
                             window,

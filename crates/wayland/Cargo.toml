@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mimshel-core = { path = "../core" }
 mimshel-platform = { path = "../platform" }
 mimshel-render = { path = "../render" }
 rustix = { version = "0.38", default-features = false, features = ["event", "std"] }

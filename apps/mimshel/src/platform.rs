@@ -23,6 +23,9 @@ pub struct Display {
     backend: Backend,
 }
 
+// One per process and never moved about: boxing the bigger side would
+// put a pointer between every door call and its backend for nothing.
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     X11(mimshel_x11::Display),
     Wayland(mimshel_wayland::Display),
@@ -36,7 +39,6 @@ const NOT_ON_WAYLAND: &str = "not available on Wayland yet";
 /// the calls the same. A capability leaves the list when the last of its
 /// calls has its Wayland side.
 const WAYLAND_LACKS: &[Capability] = &[
-    Capability::DragAndDrop,
     Capability::ScreenLock,
     Capability::WindowProperties,
     Capability::KeyboardLayouts,
@@ -158,35 +160,52 @@ impl Display {
 
     /// Begin offering files. Wayland: `wl_data_device` / `wl_data_source`.
     pub fn drag_begin(&self, source: u32, paths: &[std::path::PathBuf]) {
-        x11_or!(self, DragAndDrop, (), |xd| xd.drag_begin(source, paths));
+        match &self.backend {
+            Backend::X11(x) => x.drag_begin(source, paths),
+            Backend::Wayland(w) => w.drag_begin(source, paths),
+        }
     }
 
     /// Update a file drag. Wayland: `wl_data_device` / `wl_data_source`.
     pub fn drag_motion(&self, x: i16, y: i16, copy: bool) -> DragTarget {
-        x11_or!(self, DragAndDrop, DragTarget::Nothing, |xd| xd
-            .drag_motion(x, y, copy))
+        match &self.backend {
+            Backend::X11(xd) => xd.drag_motion(x, y, copy),
+            Backend::Wayland(w) => w.drag_motion(x, y, copy),
+        }
     }
 
     /// End a file drag. Wayland: `wl_data_device` / `wl_data_source`.
     pub fn drag_end(&self) -> DragTarget {
-        x11_or!(self, DragAndDrop, DragTarget::Nothing, |xd| xd.drag_end())
+        match &self.backend {
+            Backend::X11(x) => x.drag_end(),
+            Backend::Wayland(w) => w.drag_end(),
+        }
     }
 
     /// Take received file paths. Wayland: read the `wl_data_device` offer.
     pub fn take_drop(&self, ticket: u64) -> Vec<std::path::PathBuf> {
-        x11_or!(self, DragAndDrop, Vec::new(), |xd| xd.take_drop(ticket))
+        match &self.backend {
+            Backend::X11(x) => x.take_drop(ticket),
+            Backend::Wayland(w) => w.take_drop(ticket),
+        }
     }
 
     /// A drop agreed as a move is carried out as a copy (another disk).
     /// Wayland: the same, `wl_data_offer.set_actions` before `finish`.
     pub fn drop_copied(&self, ticket: u64) {
-        x11_or!(self, DragAndDrop, (), |xd| xd.drop_copied(ticket));
+        match &self.backend {
+            Backend::X11(x) => x.drop_copied(ticket),
+            Backend::Wayland(w) => w.drop_copied(ticket),
+        }
     }
 
     /// Report completion after the file operation. Wayland: finish the
     /// `wl_data_offer` with the accepted result.
     pub fn finish_drop(&self, ticket: u64, success: bool) {
-        x11_or!(self, DragAndDrop, (), |xd| xd.finish_drop(ticket, success));
+        match &self.backend {
+            Backend::X11(x) => x.finish_drop(ticket, success),
+            Backend::Wayland(w) => w.finish_drop(ticket, success),
+        }
     }
 
     /// Wait for the next event (blocks).
@@ -461,13 +480,20 @@ impl Display {
     /// Keep pointer events during an icon drag. Wayland: an implicit grab
     /// during the press or an xdg_popup grab.
     pub fn grab_pointer_for_drag(&self, window: u32) -> Result<bool> {
-        x11_or!(self, DragAndDrop, Ok(false), |xd| xd
-            .grab_pointer_for_drag(window))
+        match &self.backend {
+            Backend::X11(x) => x.grab_pointer_for_drag(window),
+            // The press itself keeps the pointer with the window until the
+            // button is released.
+            Backend::Wayland(_) => Ok(true),
+        }
     }
 
     /// Release the drag's pointer grab. Wayland: finish the implicit or popup grab.
     pub fn ungrab_pointer(&self) -> Result<()> {
-        x11_or!(self, DragAndDrop, Ok(()), |xd| xd.ungrab_pointer())
+        match &self.backend {
+            Backend::X11(x) => x.ungrab_pointer(),
+            Backend::Wayland(_) => Ok(()),
+        }
     }
 
     /// Hear about any window appearing or being restacked, and the screen
@@ -632,6 +658,7 @@ impl AppWindow {
     pub fn accept_drops(&self, d: &Display) -> Result<()> {
         match (self, &d.backend) {
             (AppWindow::X11(w), Backend::X11(x)) => x.enable_drop(w.id()),
+            (AppWindow::Wayland(w), Backend::Wayland(x)) => w.accept_drops(x),
             _ => Ok(()),
         }
     }

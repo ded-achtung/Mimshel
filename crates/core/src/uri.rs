@@ -23,9 +23,71 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A path as the path part of a `file://` address: everything but letters,
+/// digits and `/-._~` becomes `%XX`.
+pub fn percent_encode(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Files as a `text/uri-list`: one `file://` address per line, lines ended
+/// by CR LF.
+pub fn uri_list(paths: &[std::path::PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("file://{}\r\n", percent_encode(&p.to_string_lossy())))
+        .collect()
+}
+
+/// The local files of a `text/uri-list`: `file:///path` and
+/// `file://localhost/path`; comments (`#`), other schemes and other hosts'
+/// files are left out.
+pub fn paths_of_uri_list(text: &str) -> Vec<std::path::PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let rest = line.strip_prefix("file://")?;
+            let path = rest
+                .strip_prefix("localhost")
+                .filter(|p| p.starts_with('/'))
+                .unwrap_or(rest);
+            path.starts_with('/')
+                .then(|| std::path::PathBuf::from(percent_decode(path)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
+
+    #[test]
+    fn a_uri_list_and_back() {
+        use std::path::PathBuf;
+        let paths = [
+            PathBuf::from("/home/ded/Рабочий стол/a b.txt"),
+            PathBuf::from("/tmp/100%"),
+        ];
+        let list = super::uri_list(&paths);
+        assert!(list.starts_with("file:///home/ded/%D0%A0"));
+        assert!(list.ends_with("/tmp/100%25\r\n"));
+        assert_eq!(super::paths_of_uri_list(&list), paths);
+        assert_eq!(
+            super::paths_of_uri_list(
+                "# a comment\r\nfile://localhost/tmp/x\r\nfile://other.host/tmp/y\r\n\
+                 https://example.org/z\r\nfile:relative\r\n\r\n"
+            ),
+            [PathBuf::from("/tmp/x")]
+        );
+    }
 
     #[test]
     fn file_uri_bytes() {
