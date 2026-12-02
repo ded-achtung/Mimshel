@@ -193,13 +193,19 @@ pub fn snapshot(file: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::transfer_job::Job;
+    use std::process::Command;
+
+    fn with_xvfb() -> Command {
+        let mut command = Command::new("bash");
+        command.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/with-xvfb.sh"));
+        command
+    }
 
     #[test]
     fn isolated_window_lifecycle_and_stop() -> Result<()> {
         // Always start a private server; never draw on the user's display.
         if std::env::var_os("MIMSHEL_TEST_PRIVATE_TRANSFER_X11").is_none() {
-            let status = std::process::Command::new("xvfb-run")
-                .args(["-a", "-s", "-screen 0 1024x768x24"])
+            let status = with_xvfb()
                 .arg(std::env::current_exe()?)
                 .args([
                     "--exact",
@@ -225,10 +231,9 @@ mod tests {
         let screenshot = display
             .capture_window(window)
             .ok_or("no transfer window image")?;
-        screenshot.save_png(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/transfer-window.png"),
-        )?;
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target)?;
+        screenshot.save_png(target.join("transfer-window.png"))?;
         row.moving = true;
         row.phase = Phase::Removing;
         let second = Job::preview(row);
@@ -272,34 +277,28 @@ mod tests {
     #[test]
     fn isolated_real_click_stops() -> Result<()> {
         if std::env::var_os("MIMSHEL_TEST_PRIVATE_TRANSFER_CLICK").is_none() {
-            if std::process::Command::new("xdotool")
-                .arg("version")
-                .output()
-                .is_err()
-            {
+            if Command::new("xdotool").arg("version").output().is_err() {
                 eprintln!("xdotool is not installed: skipped");
                 return Ok(());
             }
-            let wm = std::env::var("MIMSHEL_TEST_WM").unwrap_or_default();
-            let test = format!(
-                "{wm} & sleep 2; MIMSHEL_TEST_PRIVATE_TRANSFER_CLICK=1 '{}' --exact \
-                 transfer_ui::tests::isolated_real_click_stops --nocapture",
-                std::env::current_exe()?.display()
-            );
-            let status = std::process::Command::new("xvfb-run")
-                .args([
-                    "-a",
-                    "-s",
-                    "-screen 0 1024x768x24",
-                    "dbus-run-session",
+            let mut command = with_xvfb();
+            command.args(["dbus-run-session", "--"]);
+            if std::env::var_os("MIMSHEL_TEST_WM").is_some_and(|wm| !wm.is_empty()) {
+                command.args([
                     "sh",
                     "-c",
+                    r#"sh -c "$MIMSHEL_TEST_WM" & sleep 2; exec "$@""#,
+                    "transfer-test",
+                ]);
+            }
+            let status = command
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "transfer_ui::tests::isolated_real_click_stops",
+                    "--nocapture",
                 ])
-                .arg(if wm.is_empty() {
-                    test.replacen(" & sleep 2;", "", 1)
-                } else {
-                    test
-                })
+                .env("MIMSHEL_TEST_PRIVATE_TRANSFER_CLICK", "1")
                 .status()?;
             assert!(status.success());
             return Ok(());
@@ -321,7 +320,7 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
         let (x, y) = transfer::stop_center(0, transfer::WIDTH);
-        let status = std::process::Command::new("xdotool")
+        let status = Command::new("xdotool")
             .args(["mousemove", "--window", &window.to_string()])
             .args([(x as i32).to_string(), (y as i32).to_string()])
             .args(["click", "1"])
