@@ -160,7 +160,7 @@ fn optional(args: &[&str]) -> String {
 }
 
 fn system(cfg: &Config) -> String {
-    let mut text = format!("Mimshel: {}\n", env!("CARGO_PKG_VERSION"));
+    let mut text = format!("Mimshel: {}\n", mimshel_core::VERSION);
     let os = fs::read_to_string("/etc/os-release").unwrap_or_default();
     for line in os.lines().filter(|l| {
         l.split_once('=')

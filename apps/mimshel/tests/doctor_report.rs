@@ -122,6 +122,16 @@ fn private_report_from_fake_home() {
     assert!(readme.contains("lock.log: missing"));
     assert!(readme.contains("uses the UI language (currently Russian)"));
     let system = fs::read_to_string(extracted.join("system.txt")).unwrap();
+    let version = Command::new(env!("CARGO_BIN_EXE_mimshel"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let version = std::str::from_utf8(&version.stdout).unwrap().trim();
+    assert_eq!(
+        system.lines().next().unwrap().strip_prefix("Mimshel: "),
+        version.strip_prefix("mimshel ")
+    );
     assert!(system.contains("Kernel:"));
     assert!(system.contains("[look] scale (effective): 1.5"));
 }
