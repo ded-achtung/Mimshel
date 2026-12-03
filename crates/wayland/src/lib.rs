@@ -18,12 +18,14 @@ pub use toplevels::SCREEN;
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
+use std::os::fd::OwnedFd;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use mimshel_platform::{Event, Key, KeyPress, Property, Result, WindowInfo};
 use mimshel_render::Image;
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::io::{read, retry_on_intr, write};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
@@ -69,6 +71,8 @@ pub struct Display {
     /// Only the thread in [`Display::next_event`] takes this (and at start).
     queue: Mutex<EventQueue<State>>,
     state: Mutex<State>,
+    /// Local UI events can arrive while the reader is waiting on the Wayland socket.
+    wake: OwnedFd,
     /// `MIMSHEL_DEBUG_WAYLAND=1`: print every event handed to the program.
     debug: bool,
 }
@@ -241,6 +245,7 @@ impl Display {
             conn,
             qh,
             queue: Mutex::new(queue),
+            wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
             state: Mutex::new(state),
             debug: std::env::var_os("MIMSHEL_DEBUG_WAYLAND").is_some_and(|v| v == "1"),
         })
@@ -286,10 +291,18 @@ impl Display {
             if let Some(guard) = queue.prepare_read() {
                 let ready = {
                     let fd = guard.connection_fd();
-                    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+                    let mut fds = [
+                        PollFd::new(&fd, PollFlags::IN),
+                        PollFd::new(&self.wake, PollFlags::IN),
+                    ];
                     let ms = timeout.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i32);
                     match poll(&mut fds, ms) {
-                        Ok(n) => n > 0,
+                        Ok(_) => {
+                            if fds[1].revents().contains(PollFlags::IN) {
+                                retry_on_intr(|| read(&self.wake, &mut [0; 8]))?;
+                            }
+                            !fds[0].revents().is_empty()
+                        }
                         Err(rustix::io::Errno::INTR) => false,
                         Err(e) => return Err(e.into()),
                     }
@@ -544,11 +557,19 @@ impl Display {
     }
 
     /// Tell the parts that the area our panels leave free has changed.
-    fn work_area_changed(&self) {
+    fn work_area_changed(&self) -> Result<()> {
         lock(&self.state).events.push_back(Event::Property {
             window: SCREEN,
             what: Property::WorkArea,
         });
+        self.wake_reader()
+    }
+
+    fn wake_reader(&self) -> Result<()> {
+        match retry_on_intr(|| write(&self.wake, &1u64.to_ne_bytes())) {
+            Ok(_) | Err(rustix::io::Errno::AGAIN) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Send a layer surface's new state: commit without a picture, which the
@@ -604,7 +625,8 @@ impl AppWindow {
             w.size = size;
         }
         state.events.push_back(Event::Configure { window: self.id });
-        Ok(())
+        drop(state);
+        d.wake_reader()
     }
 
     /// The size in points.
@@ -681,8 +703,7 @@ impl Panel {
             layer.set_exclusive_zone(zone(height));
             win.reserve.0 = height;
         })?;
-        d.work_area_changed();
-        Ok(())
+        d.work_area_changed()
     }
 
     /// The same at the bottom; 0 reserves nothing.
@@ -691,8 +712,7 @@ impl Panel {
             layer.set_exclusive_zone(zone(height));
             win.reserve.1 = height;
         })?;
-        d.work_area_changed();
-        Ok(())
+        d.work_area_changed()
     }
 
     pub fn present(&self, d: &Display, image: &impl Image) -> Result<()> {
