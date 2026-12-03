@@ -26,24 +26,29 @@ use crate::places::{Place, Section};
 pub const DEFAULT_SIZE: (u32, u32) = (900, 560);
 pub const MIN_SIZE: (u32, u32) = (560, 320);
 
-const TOOLBAR_H: f32 = 48.0;
-const SIDEBAR_W: f32 = 172.0;
-const STATUS_H: f32 = 26.0;
+const TOOLBAR_H: f32 = 52.0;
+const SIDEBAR_W: f32 = 184.0;
+const STATUS_H: f32 = 30.0;
 /// Клетка значка (ширина растягивается, чтобы строка заполняла окно).
 const CELL_W: f32 = 132.0;
 const CELL_H: f32 = 112.0;
+const LIST_ROW_H: f32 = 34.0;
+const LIST_HEADER_H: f32 = 30.0;
+const LIST_ICON: u32 = 20;
+const LIST_NAME_X: f32 = 38.0;
+const SIZE_COLUMN: f32 = 92.0;
 /// Картинка значка файла.
 pub const ICON: u32 = 56;
 const PAD: f32 = 10.0;
 const ICON_TOP: f32 = 8.0;
 const LABEL_TOP: f32 = ICON_TOP + ICON as f32 + 6.0;
 /// Боковая панель: строка места и заголовок раздела.
-const ROW_H: f32 = 26.0;
-const HEADING_H: f32 = 26.0;
+const ROW_H: f32 = 30.0;
+const HEADING_H: f32 = 30.0;
 const SIDE_TOP: f32 = TOOLBAR_H + 4.0;
 /// Кнопки ‹ › ↑ ⌂ и поиск на панели.
 const BUTTON: f32 = 28.0;
-const BUTTONS_X: f32 = 8.0;
+const BUTTONS_X: f32 = 15.0;
 const BUTTON_GAP: f32 = 4.0;
 const BUTTONS: usize = 4;
 const SIDE_ICON: u32 = 16;
@@ -53,14 +58,16 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const DRAG_START: f32 = 5.0;
 const TYPE_AGAIN: Duration = Duration::from_millis(1000);
 
-// Цвета — как у Thunar с темой Colloid-Dark.
-const BG: [u8; 4] = [0x2c, 0x2c, 0x2c, 0xff];
-const TOOLBAR_BG: [u8; 4] = [0x24, 0x24, 0x24, 0xff];
-const FIELD_BG: [u8; 4] = [0x38, 0x38, 0x38, 0xff];
-const LINE: [u8; 4] = [0x00, 0x00, 0x00, 0x60];
+// Cool graphite surfaces keep the icon theme and active selection prominent.
+const BG: [u8; 4] = [31, 33, 38, 255];
+const TOOLBAR_BG: [u8; 4] = [39, 42, 49, 255];
+const FIELD_BG: [u8; 4] = [30, 32, 38, 255];
+const LINE: [u8; 4] = [255, 255, 255, 23];
 const HOVER: [u8; 4] = [0xff, 0xff, 0xff, 0x12];
-const CURRENT: [u8; 4] = [0xff, 0xff, 0xff, 0x1c];
-const SELECTED: [u8; 4] = [0x5b, 0x9b, 0xf8, 0xff];
+const CURRENT: [u8; 4] = [53, 69, 92, 255];
+const SELECTED: [u8; 4] = [48, 77, 120, 255];
+const SIDE_BG: [u8; 4] = [36, 39, 46, 255];
+const ACCENT: [u8; 4] = [148, 193, 255, 255];
 const TEXT_SELECTION: [u8; 4] = [0x5b, 0x9b, 0xf8, 0x90];
 const SCROLLBAR: [u8; 4] = [0xff, 0xff, 0xff, 0x50];
 const SCROLLBAR_ACTIVE: [u8; 4] = [0xff, 0xff, 0xff, 0x90];
@@ -86,9 +93,9 @@ const SIDE: Style = Style {
     weight: 400,
 };
 const HEADING: Style = Style {
-    size: 13.0,
-    color: [0xff, 0xff, 0xff, 0xff],
-    weight: 700,
+    size: 12.0,
+    color: [174, 181, 194, 255],
+    weight: 600,
 };
 const PATH: Style = Style {
     size: 13.0,
@@ -106,14 +113,20 @@ const STATUS: Style = Style {
 };
 const EMPTY: Style = Style {
     size: 14.0,
-    color: [0xff, 0xff, 0xff, 0x60],
-    weight: 400,
+    color: [178, 185, 197, 255],
+    weight: 500,
 };
 
 /// Прямоугольник в точках окна: (x, y, ширина, высота).
 pub type Rect = (f32, f32, f32, f32);
 
-/// Что под указателем.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Grid,
+    List,
+}
+
+/// What is under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     Back,
@@ -122,6 +135,7 @@ pub enum Hit {
     Home,
     /// Строка пути (щелчок — ввести путь).
     PathField,
+    Layout(Layout),
     Search,
     Place(usize),
     /// Кнопка ⏏ у подключённого диска.
@@ -137,6 +151,7 @@ pub enum Hit {
 pub enum Action {
     Nothing,
     Redraw,
+    LayoutChanged(Layout),
     /// Перешли в другую папку: прочитать её и следить за ней.
     Load,
     /// Открыть программами (ярлык — запустить).
@@ -213,6 +228,8 @@ pub struct FolderView {
     forward: Vec<PathBuf>,
     size: (f32, f32),
     scroll: f32,
+    layout: Layout,
+    side_scroll: f32,
     /// Выделенные (по возрастанию) и с какого начинать выделение с Shift.
     selected: Vec<usize>,
     anchor: Option<usize>,
@@ -261,6 +278,8 @@ impl FolderView {
             forward: Vec::new(),
             size: (w as f32, h as f32),
             scroll: 0.0,
+            layout: Layout::Grid,
+            side_scroll: 0.0,
             selected: Vec::new(),
             anchor: None,
             hover: Hit::Nothing,
@@ -317,6 +336,7 @@ impl FolderView {
             return false;
         }
         self.places = places;
+        self.side_scroll = self.side_scroll.min(self.max_side_scroll());
         true
     }
 
@@ -407,6 +427,7 @@ impl FolderView {
             return false;
         }
         self.size = size;
+        self.side_scroll = self.side_scroll.min(self.max_side_scroll());
         self.scroll = self.scroll.min(self.max_scroll());
         true
     }
@@ -476,17 +497,52 @@ impl FolderView {
     /// Где значки: (x, y, ширина, высота).
     fn content(&self) -> Rect {
         let (w, h) = self.size;
+        let top = TOOLBAR_H
+            + if self.layout == Layout::List {
+                LIST_HEADER_H
+            } else {
+                0.0
+            };
         (
             SIDEBAR_W,
-            TOOLBAR_H,
+            top,
             (w - SIDEBAR_W).max(1.0),
-            (h - TOOLBAR_H - STATUS_H).max(1.0),
+            (h - top - STATUS_H).max(1.0),
         )
     }
 
     fn columns(&self) -> usize {
+        if self.layout == Layout::List {
+            return 1;
+        }
         let (_, _, cw, _) = self.content();
         (((cw - 2.0 * PAD) / CELL_W).floor() as usize).max(1)
+    }
+
+    fn cell_h(&self) -> f32 {
+        match self.layout {
+            Layout::Grid => CELL_H,
+            Layout::List => LIST_ROW_H,
+        }
+    }
+
+    pub fn change_layout(&mut self, layout: Layout) -> Action {
+        if layout == self.layout {
+            return Action::Redraw;
+        }
+        let first = ((self.scroll / self.cell_h()).floor() as usize) * self.columns();
+        self.layout = layout;
+        self.scroll = ((first / self.columns()) as f32 * self.cell_h()).min(self.max_scroll());
+        if let Some(i) = self.selected.last().copied() {
+            self.ensure_visible(i);
+        }
+        self.press = None;
+        self.band = None;
+        self.sb_drag = None;
+        self.sb_hover = false;
+        self.hover = Hit::Nothing;
+        self.last_click = None;
+        Action::LayoutChanged(layout)
     }
 
     fn cell_w(&self) -> f32 {
@@ -497,7 +553,7 @@ impl FolderView {
     fn max_scroll(&self) -> f32 {
         let rows = self.items.len().div_ceil(self.columns());
         let (_, _, _, ch) = self.content();
-        (2.0 * PAD + rows as f32 * CELL_H - ch).max(0.0)
+        (2.0 * PAD + rows as f32 * self.cell_h() - ch).max(0.0)
     }
 
     /// Клетка значка `i` в точках окна (с учётом прокрутки).
@@ -508,21 +564,30 @@ impl FolderView {
         let (col, row) = (i % cols, i / cols);
         (
             cx + PAD + col as f32 * cw,
-            cy + PAD + row as f32 * CELL_H - self.scroll,
+            cy + PAD + row as f32 * self.cell_h() - self.scroll,
             cw,
-            CELL_H,
+            self.cell_h(),
         )
     }
 
-    /// Где подпись значка `i` (для поля переименования).
-    pub fn label_rect(&self, i: usize) -> Rect {
+    /// Place the rename editor over the centered grid label or the list's name column.
+    pub fn rename_origin(&self, i: usize, editor_width: f32) -> (f32, f32) {
         let (x, y, w, _) = self.cell(i);
-        (x, y + LABEL_TOP, w, LABEL.line_height())
+        match self.layout {
+            Layout::Grid => (x + (w - editor_width) / 2.0, y + LABEL_TOP - 3.0),
+            Layout::List => (
+                (x + LIST_NAME_X - 4.0).min(self.size.0 - editor_width),
+                y + (LIST_ROW_H - LABEL.line_height()) / 2.0 - 3.0,
+            ),
+        }
     }
 
     /// Где значок виден: картинка и две строки подписи.
     fn item_rect(&self, i: usize) -> Rect {
-        let (x, y, w, _) = self.cell(i);
+        let (x, y, w, h) = self.cell(i);
+        if self.layout == Layout::List {
+            return (x, y, w, h);
+        }
         (
             x + 4.0,
             y + ICON_TOP - 4.0,
@@ -543,7 +608,7 @@ impl FolderView {
         }
         let (cx, cy, _, _) = self.content();
         let col = ((x - cx - PAD) / self.cell_w()).floor();
-        let row = ((y - cy - PAD + self.scroll) / CELL_H).floor();
+        let row = ((y - cy - PAD + self.scroll) / self.cell_h()).floor();
         if col < 0.0 || row < 0.0 || col as usize >= self.columns() {
             return None;
         }
@@ -566,9 +631,25 @@ impl FolderView {
 
     /// Строка пути и кнопка поиска справа от неё.
     fn field_rect(&self) -> Rect {
-        let (bx, by, bw, bh) = Self::button_rect(BUTTONS - 1);
-        let x = bx + bw + 8.0;
-        (x, by, (self.size.0 - x - BUTTON - 16.0).max(40.0), bh)
+        let (_, y, _, h) = Self::button_rect(0);
+        let x = SIDEBAR_W + PAD;
+        (
+            x,
+            y,
+            (self.layout_rect(Layout::Grid).0 - x - PAD).max(1.0),
+            h,
+        )
+    }
+
+    fn layout_rect(&self, layout: Layout) -> Rect {
+        let (sx, y, _, h) = self.search_rect();
+        let start = sx - 8.0 - 2.0 * BUTTON;
+        (
+            start + if layout == Layout::List { BUTTON } else { 0.0 },
+            y,
+            BUTTON,
+            h,
+        )
     }
 
     fn search_rect(&self) -> Rect {
@@ -579,10 +660,13 @@ impl FolderView {
     /// Строки боковой панели и где каждая начинается.
     fn side_rows(&self) -> Vec<(f32, SideRow)> {
         let mut rows = Vec::new();
-        let mut y = SIDE_TOP;
+        let mut y = SIDE_TOP - self.side_scroll;
         let mut section = None;
         for (n, place) in self.places.iter().enumerate() {
             if section != Some(place.section) {
+                if section.is_some() {
+                    y += 6.0;
+                }
                 section = Some(place.section);
                 rows.push((y, SideRow::Heading(place.section)));
                 y += HEADING_H;
@@ -591,6 +675,12 @@ impl FolderView {
             y += ROW_H;
         }
         rows
+    }
+
+    fn max_side_scroll(&self) -> f32 {
+        self.side_rows().last().map_or(0.0, |(y, _)| {
+            (y + self.side_scroll + ROW_H + 6.0 - self.size.1).max(0.0)
+        })
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Hit {
@@ -602,6 +692,11 @@ impl FolderView {
             }
             if inside(self.field_rect()) {
                 return Hit::PathField;
+            }
+            for layout in [Layout::Grid, Layout::List] {
+                if inside(self.layout_rect(layout)) {
+                    return Hit::Layout(layout);
+                }
             }
             if inside(self.search_rect()) {
                 return Hit::Search;
@@ -780,6 +875,15 @@ impl FolderView {
 
     /// Нажали кнопку мыши в точке окна (Ctrl, Shift — зажаты ли).
     pub fn press(&mut self, x: f32, y: f32, button: u8, ctrl: bool, shift: bool) -> Action {
+        if matches!(button, 4 | 5) && x < SIDEBAR_W && y >= TOOLBAR_H {
+            let delta = if button == 4 {
+                -SCROLL_STEP
+            } else {
+                SCROLL_STEP
+            };
+            let next = (self.side_scroll + delta).clamp(0.0, self.max_side_scroll());
+            return redraw_if(std::mem::replace(&mut self.side_scroll, next) != next);
+        }
         match button {
             4 => return redraw_if(self.scroll_by(-SCROLL_STEP)),
             5 => return redraw_if(self.scroll_by(SCROLL_STEP)),
@@ -833,6 +937,7 @@ impl FolderView {
             };
         }
         match hit {
+            Hit::Layout(layout) => self.change_layout(layout),
             Hit::Back => self.go_back(),
             Hit::Forward => self.go_forward(),
             Hit::Up => self.go_up(),
@@ -1014,6 +1119,8 @@ impl FolderView {
                 return Action::Nothing;
             };
             return match latin(c) {
+                '1' => self.change_layout(Layout::Grid),
+                '2' => self.change_layout(Layout::List),
                 'a' => {
                     self.select_all();
                     Action::Redraw
@@ -1120,26 +1227,29 @@ impl FolderView {
 
     // ---- Рисование ----
 
-    /// Строка состояния, как у Thunar: «30 папок | 24 файла: 73,1 КиБ
-    /// (74 846 байт) | Свободно: 42,8 ГиБ»; с выделением — что выделено.
-    fn status(&self) -> String {
-        let free = self.free.map(|f| {
+    fn free_text(&self) -> Option<String> {
+        self.free.map(|f| {
             format!(
-                "  |  {}: {}",
+                "{}: {}",
                 mimshel_core::i18n::t(self.language, "status.free"),
                 human_size(self.language, f)
             )
-        });
+        })
+    }
+
+    /// The contents of the folder or the current selection.
+    fn status(&self) -> String {
         let items = self.selected_items();
-        let line = match &items[..] {
+        match &items[..] {
             [] => {
                 let folders = self.items.iter().filter(|i| i.kind == Kind::Folder).count();
-                let files: Vec<&Item> = self
+                let files = self.items.len() - folders;
+                let size: u64 = self
                     .items
                     .iter()
                     .filter(|i| i.kind != Kind::Folder)
-                    .collect();
-                let size: u64 = files.iter().map(|i| i.size).sum();
+                    .map(|i| i.size)
+                    .sum();
                 let mut parts = Vec::new();
                 if folders > 0 {
                     parts.push(format!(
@@ -1147,8 +1257,8 @@ impl FolderView {
                         count_word(self.language, folders, "folder")
                     ));
                 }
-                if !files.is_empty() || folders == 0 {
-                    let n = files.len();
+                if files > 0 || folders == 0 {
+                    let n = files;
                     parts.push(format!(
                         "{n} {}: {}",
                         count_word(self.language, n, "file"),
@@ -1196,8 +1306,7 @@ impl FolderView {
                     ),
                 }
             }
-        };
-        line + free.as_deref().unwrap_or("")
+        }
     }
 
     /// Окно целиком.
@@ -1213,20 +1322,29 @@ impl FolderView {
             stroke(&mut pm, (x, y, bw, bh), BAND_EDGE);
         }
         self.draw_scrollbar(&mut pm);
+        if self.layout == Layout::List {
+            self.draw_list_header(&mut pm, fonts);
+        }
         self.draw_sidebar(&mut pm, fonts, icons);
         self.draw_toolbar(&mut pm, fonts, icons);
         // Строка состояния.
         let (cx, _, cw, _) = self.content();
         fill(&mut pm, (cx, hf - STATUS_H, cw, STATUS_H), BG);
         fill(&mut pm, (cx, hf - STATUS_H, cw, 1.0), LINE);
-        let text = self.status();
+        let y = hf - STATUS_H + (STATUS_H - STATUS.line_height()) / 2.0;
+        let mut room = cw - 2.0 * PAD;
+        if let Some(free) = self.free_text() {
+            let width = fonts.measure(&free, &STATUS);
+            fonts.draw(&mut pm, &free, &STATUS, cx + cw - PAD - width, y, None);
+            room -= width + 16.0;
+        }
         fonts.draw(
             &mut pm,
-            &text,
+            &self.status(),
             &STATUS,
-            cx + 8.0,
-            hf - STATUS_H + (STATUS_H - STATUS.line_height()) / 2.0,
-            Some(cw - 16.0),
+            cx + PAD,
+            y,
+            Some(room.max(1.0)),
         );
         pm
     }
@@ -1249,21 +1367,38 @@ impl FolderView {
                     _ => "Ничего не найдено",
                 }
             };
+            let middle = cy + ch / 2.0;
+            let name = if self.search.is_empty() {
+                "folder-symbolic"
+            } else {
+                "system-search-symbolic"
+            };
+            let mut label_y = middle - EMPTY.line_height() / 2.0;
+            if let Some(img) = icons.get(name, 28) {
+                draw_pixmap(
+                    pm,
+                    &tint(img, [144, 157, 177, 255]),
+                    cx + (cw - 28.0) / 2.0,
+                    middle - 27.0,
+                    28.0,
+                );
+                label_y = middle + 9.0;
+            }
             let tw = fonts.measure(text, &EMPTY);
             fonts.draw(
                 pm,
                 text,
                 &EMPTY,
                 (cx + (cw - tw) / 2.0).round(),
-                cy + ch / 2.0 - 10.0,
+                label_y,
                 None,
             );
             return;
         }
         // Только видимые строки: в большой папке — тысячи файлов.
         let cols = self.columns();
-        let first_row = ((self.scroll - PAD) / CELL_H).floor().max(0.0) as usize;
-        let rows = (ch / CELL_H).ceil() as usize + 2;
+        let first_row = ((self.scroll - PAD) / self.cell_h()).floor().max(0.0) as usize;
+        let rows = (ch / self.cell_h()).ceil() as usize + 2;
         let from = first_row * cols;
         let to = ((first_row + rows) * cols).min(self.items.len());
         for i in from..to {
@@ -1288,6 +1423,51 @@ impl FolderView {
         let (x, y) = (x - origin.0, y - origin.1);
         let selected = self.selected.contains(&i) || self.drop_target == Some(i);
         let renaming = self.renaming.as_ref() == Some(&item.path);
+        if self.layout == Layout::List {
+            let row = (x, y + 1.0, cw, LIST_ROW_H - 2.0);
+            if selected || self.hover == Hit::Item(i) {
+                fill_rounded(pm, row, 6.0, if selected { SELECTED } else { HOVER });
+            } else if i % 2 == 1 {
+                fill_rounded(pm, row, 6.0, [255, 255, 255, 6]);
+            }
+            for name in &item.icons {
+                if let Some(img) = icons.get(name, LIST_ICON) {
+                    draw_pixmap(
+                        pm,
+                        img,
+                        x + 8.0,
+                        y + (LIST_ROW_H - LIST_ICON as f32) / 2.0,
+                        LIST_ICON as f32,
+                    );
+                    break;
+                }
+            }
+            if !renaming {
+                fonts.draw(
+                    pm,
+                    &item.name,
+                    &LABEL,
+                    x + LIST_NAME_X,
+                    y + (LIST_ROW_H - LABEL.line_height()) / 2.0,
+                    Some(cw - LIST_NAME_X - SIZE_COLUMN),
+                );
+            }
+            let size = if item.kind == Kind::Folder {
+                "—".into()
+            } else {
+                human_size(self.language, item.size)
+            };
+            let left = x + cw - 12.0 - fonts.measure(&size, &STATUS);
+            fonts.draw(
+                pm,
+                &size,
+                &STATUS,
+                left,
+                y + (LIST_ROW_H - STATUS.line_height()) / 2.0,
+                None,
+            );
+            return;
+        }
         let width = cw - 12.0;
         let lines = if renaming {
             Vec::new()
@@ -1376,46 +1556,115 @@ impl FolderView {
         fill_rounded(pm, (right - w, y, w, bar_h), w / 2.0, color);
     }
 
+    fn draw_list_header(&self, pm: &mut Canvas, fonts: &mut Fonts) {
+        use mimshel_core::i18n::t;
+        let (x, bottom, w, _) = self.content();
+        fill(pm, (x, TOOLBAR_H, w, LIST_HEADER_H), BG);
+        fill(pm, (x + PAD, bottom - 1.0, w - 2.0 * PAD, 1.0), LINE);
+        let y = TOOLBAR_H + (LIST_HEADER_H - HEADING.line_height()) / 2.0;
+        fonts.draw(
+            pm,
+            t(self.language, "folder.name"),
+            &HEADING,
+            x + PAD + LIST_NAME_X,
+            y,
+            None,
+        );
+        let size = t(self.language, "folder.size");
+        let left = x + w - PAD - 12.0 - fonts.measure(size, &HEADING);
+        fonts.draw(pm, size, &HEADING, left, y, None);
+    }
+
+    fn current_place(&self) -> Option<usize> {
+        self.places
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| place.path.is_absolute() && self.dir.starts_with(&place.path))
+            .max_by_key(|(_, place)| place.path.as_os_str().len())
+            .map(|(index, _)| index)
+    }
+
     fn draw_sidebar(&self, pm: &mut Canvas, fonts: &mut Fonts, icons: &mut Icons) {
         let (_, hf) = self.size;
-        fill(pm, (0.0, TOOLBAR_H, SIDEBAR_W, hf - TOOLBAR_H), BG);
+        fill(pm, (0.0, TOOLBAR_H, SIDEBAR_W, hf - TOOLBAR_H), SIDE_BG);
         fill(pm, (SIDEBAR_W - 1.0, TOOLBAR_H, 1.0, hf - TOOLBAR_H), LINE);
+        let current = self.current_place();
         for (y, row) in self.side_rows() {
             match row {
                 SideRow::Heading(section) => fonts.draw(
                     pm,
                     section.title_lang(self.language),
                     &HEADING,
-                    10.0,
+                    15.0,
                     y + (HEADING_H - HEADING.line_height()) / 2.0 + 2.0,
                     None,
                 ),
                 SideRow::Place(n) => {
                     let place = &self.places[n];
-                    let row = (0.0, y, SIDEBAR_W - 1.0, ROW_H);
-                    if self.dir == place.path {
-                        fill(pm, row, CURRENT);
+                    let row = (7.0, y + 1.0, SIDEBAR_W - 15.0, ROW_H - 2.0);
+                    if current == Some(n) {
+                        fill_rounded(pm, row, 7.0, CURRENT);
                     } else if matches!(self.hover, Hit::Place(h) | Hit::Eject(h) if h == n) {
-                        fill(pm, row, HOVER);
+                        fill_rounded(pm, row, 7.0, HOVER);
                     }
                     let s = SIDE_ICON as f32;
                     if let Some(img) = icons.get(place.icon, SIDE_ICON) {
-                        draw_pixmap(pm, &tint(img, ICON_COLOR), 12.0, y + (ROW_H - s) / 2.0, s);
+                        let color = if current == Some(n) {
+                            ACCENT
+                        } else {
+                            ICON_COLOR
+                        };
+                        draw_pixmap(pm, &tint(img, color), 16.0, y + (ROW_H - s) / 2.0, s);
                     }
                     let right = if place.removable { 34.0 } else { 8.0 };
                     fonts.draw(
                         pm,
                         &place.name,
                         &SIDE,
-                        36.0,
+                        42.0,
                         y + (ROW_H - SIDE.line_height()) / 2.0,
-                        Some(SIDEBAR_W - 36.0 - right),
+                        Some(SIDEBAR_W - 42.0 - right),
                     );
                     if place.removable
                         && let Some(img) = icons.get("media-eject-symbolic", SIDE_ICON)
                     {
                         let ex = SIDEBAR_W - 26.0;
                         draw_pixmap(pm, &tint(img, ICON_COLOR), ex, y + (ROW_H - s) / 2.0, s);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_layout_switch(&self, pm: &mut Canvas) {
+        let (gx, gy, _, gh) = self.layout_rect(Layout::Grid);
+        fill_rounded(
+            pm,
+            (gx - 2.0, gy - 2.0, BUTTON * 2.0 + 4.0, gh + 4.0),
+            8.0,
+            FIELD_BG,
+        );
+        for layout in [Layout::Grid, Layout::List] {
+            let rect = self.layout_rect(layout);
+            let active = layout == self.layout;
+            if active || self.hover == Hit::Layout(layout) {
+                fill_rounded(pm, rect, 6.0, if active { CURRENT } else { HOVER });
+            }
+            let (x, y, w, h) = rect;
+            let (x, y) = (x + w / 2.0 - 6.0, y + h / 2.0 - 6.0);
+            let color = if active { ACCENT } else { ICON_COLOR };
+            match layout {
+                Layout::Grid => {
+                    for dx in [0.0, 7.0] {
+                        for dy in [0.0, 7.0] {
+                            fill_rounded(pm, (x + dx, y + dy, 5.0, 5.0), 1.0, color);
+                        }
+                    }
+                }
+                Layout::List => {
+                    for dy in [0.0, 5.0, 10.0] {
+                        fill(pm, (x, y + dy, 2.0, 2.0), color);
+                        fill(pm, (x + 4.0, y + dy, 9.0, 2.0), color);
                     }
                 }
             }
@@ -1435,7 +1684,12 @@ impl FolderView {
         for (n, (hit, icon, enabled)) in buttons.into_iter().enumerate() {
             self.draw_button(pm, icons, Self::button_rect(n), hit, icon, enabled);
         }
+        self.draw_layout_switch(pm);
         let search_on = !self.search.is_empty() || self.input.is_some_and_search();
+        if search_on {
+            let (x, y, w, h) = self.search_rect();
+            fill_rounded(pm, (x, y, w, h), 6.0, CURRENT);
+        }
         self.draw_button(
             pm,
             icons,
@@ -1444,10 +1698,6 @@ impl FolderView {
             "system-search-symbolic",
             true,
         );
-        if search_on {
-            let (x, y, w, h) = self.search_rect();
-            fill_rounded(pm, (x, y, w, h), 6.0, CURRENT);
-        }
         // Строка пути (или поиска).
         let (fx, fy, fw, fh) = self.field_rect();
         fill_rounded(pm, (fx, fy, fw, fh), 6.0, FIELD_BG);
@@ -1475,7 +1725,22 @@ impl FolderView {
             None if searching => {
                 fonts.draw(pm, &self.search, &PATH, tx, ty, Some(room));
             }
-            None => fonts.draw(pm, &self.path_text(), &PATH, tx, ty, Some(room)),
+            None => {
+                let display = self
+                    .dir
+                    .strip_prefix(&self.home)
+                    .ok()
+                    .filter(|_| self.home.is_absolute())
+                    .map(|suffix| Path::new("~").join(suffix));
+                let path = display.as_deref().unwrap_or(&self.dir);
+                let full = path.to_string_lossy();
+                if fonts.measure(&full, &PATH) <= room {
+                    fonts.draw(pm, &full, &PATH, tx, ty, Some(room));
+                } else {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    fonts.draw(pm, &format!("…/{name}"), &PATH, tx, ty, Some(room));
+                }
+            }
         }
         if self.input.is_some()
             && self
@@ -1531,20 +1796,31 @@ fn draw_field(pm: &mut Canvas, fonts: &mut Fonts, field: &TextField, x: f32, y: 
     let text_w = fonts.measure(field.text(), &PATH);
     let cursor_x = fonts.measure(field.before_cursor(), &PATH);
     let shift = (cursor_x - room + 2.0).clamp(0.0, (text_w - room).max(0.0));
-    let x = x - shift;
+    let Some(mut line) = Canvas::with_scale(
+        room.ceil() as u32,
+        PATH.line_height().ceil() as u32,
+        pm.scale(),
+    ) else {
+        return;
+    };
     let selection = field.selection();
     if !selection.is_empty() {
         let sw = fonts.measure(selection, &PATH);
-        fill(pm, (x, y, sw, PATH.line_height()), TEXT_SELECTION);
+        fill(
+            &mut line,
+            (-shift, 0.0, sw, PATH.line_height()),
+            TEXT_SELECTION,
+        );
     }
-    fonts.draw(pm, field.text(), &PATH, x, y, None);
+    fonts.draw(&mut line, field.text(), &PATH, -shift, 0.0, None);
     if selection.is_empty() {
         fill(
-            pm,
-            (x + cursor_x, y + 1.0, 1.2, PATH.line_height() - 2.0),
+            &mut line,
+            (cursor_x - shift, 1.0, 1.2, PATH.line_height() - 2.0),
             CURSOR,
         );
     }
+    pm.draw_canvas(x, y, &line, &PixmapPaint::default());
 }
 
 fn redraw_if(changed: bool) -> Action {
@@ -1849,6 +2125,63 @@ mod tests {
     }
 
     #[test]
+    fn list_switch_keeps_selection_geometry_and_keyboard_navigation() {
+        let mut v = view(120);
+        v.set_size(MIN_SIZE);
+        v.key(KeyPress::plain(Key::End));
+        let button = v.layout_rect(Layout::List);
+        assert_eq!(
+            v.press(button.0 + 8.0, button.1 + 8.0, 1, false, false),
+            Action::LayoutChanged(Layout::List)
+        );
+        assert_eq!(v.selected, [119]);
+        let (x, y, w, h) = v.cell(119);
+        assert_eq!(v.hit(x + w - 24.0, y + h / 2.0), Hit::Item(119));
+        assert_eq!(v.hit(x + 40.0, TOOLBAR_H + 4.0), Hit::Nothing);
+        assert!(matches!(v.key(KeyPress::plain(Key::F2)), Action::Rename(_)));
+        v.key(KeyPress::plain(Key::Up));
+        assert_eq!(v.selected, [118]);
+        let ctrl = |c| KeyPress {
+            ctrl: true,
+            ..KeyPress::plain(Key::Char(c))
+        };
+        assert_eq!(v.key(ctrl('1')), Action::LayoutChanged(Layout::Grid));
+        assert_eq!(v.selected, [118]);
+        assert_eq!(v.key(ctrl('2')), Action::LayoutChanged(Layout::List));
+        let (x, y, _, h) = v.cell(118);
+        assert_eq!(v.hit(x + 40.0, y + h / 2.0), Hit::Item(118));
+    }
+
+    #[test]
+    fn sidebar_scrolls_without_moving_files_and_tracks_the_nearest_place() {
+        let mut v = view(120);
+        let mut places: Vec<_> = (0..20)
+            .map(|i| Place {
+                path: PathBuf::from(format!("/disk{i}")),
+                name: format!("Disk {i}"),
+                icon: "folder-symbolic",
+                section: Section::Devices,
+                removable: true,
+                remote: None,
+            })
+            .collect();
+        places[1].path = PathBuf::from("/disk0/projects");
+        v.dir = PathBuf::from("/disk0/projects/demo");
+        v.set_places(places);
+        assert_eq!(v.current_place(), Some(1));
+        v.set_size(MIN_SIZE);
+        for _ in 0..20 {
+            v.press(50.0, 150.0, 5, false, false);
+        }
+        assert_eq!(v.scroll, 0.0);
+        let (last_y, _) = *v.side_rows().last().unwrap();
+        assert!(last_y + ROW_H <= v.size.1);
+        assert_eq!(v.hit(50.0, last_y + 12.0), Hit::Place(19));
+        v.set_places(vec![]);
+        assert_eq!(v.side_scroll, 0.0);
+    }
+
+    #[test]
     fn grid_rows_left_to_right_and_hit() {
         let v = view(20);
         let cols = v.columns();
@@ -1873,10 +2206,8 @@ mod tests {
     fn status_like_thunar() {
         let mut v = view(4);
         v.set_free(Some(45_964_327_731));
-        assert_eq!(
-            v.status(),
-            "1 папка  |  3 файла: 2,9 КиБ (3\u{a0}000 байт)  |  Свободно: 42,8 ГиБ"
-        );
+        assert_eq!(v.free_text().as_deref(), Some("Свободно: 42,8 ГиБ"));
+        assert_eq!(v.status(), "1 папка  |  3 файла: 2,9 КиБ (3\u{a0}000 байт)");
         v.selected = vec![1];
         assert!(v.status().starts_with("«файл1.txt»  |  1000 байт"));
         v.selected = vec![1, 2];
@@ -1907,10 +2238,7 @@ mod tests {
         );
         v.set_language(mimshel_core::i18n::Language::En);
         v.selected = vec![];
-        assert_eq!(
-            v.status(),
-            "1 folder  |  3 files: 2.9 KiB (3,000 bytes)  |  Free: 42.8 GiB"
-        );
+        assert_eq!(v.status(), "1 folder  |  3 files: 2.9 KiB (3,000 bytes)");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use inotify::{Inotify, WatchMask};
 use mimshel_core::config::Config;
 use mimshel_desktop::files::{Item, MimeDb, scan, scan_with};
 use mimshel_desktop::rename_box::{RenameBox, RenameResult};
+use mimshel_folder::view::Layout;
 use mimshel_folder::view::{DEFAULT_SIZE, MIN_SIZE};
 use mimshel_folder::{Action, FolderView, Place};
 use mimshel_icons::Icons;
@@ -92,6 +93,7 @@ struct Drag {
 }
 
 pub struct FolderUi {
+    last_layout: Layout,
     windows: Vec<FolderWindow>,
     /// Places and disks plus `phones` — what the sidebars show.
     places: Vec<Place>,
@@ -125,6 +127,7 @@ impl FolderUi {
         // Картинка, которую тащат, не заслоняет окно под указателем.
         drag_popup.pass_through(d)?;
         Ok(FolderUi {
+            last_layout: Layout::Grid,
             windows: Vec::new(),
             places: mimshel_folder::places_lang(config.language.resolve()),
             phones: Vec::new(),
@@ -187,6 +190,7 @@ impl FolderUi {
         // A phone may have been plugged in while no window was watching.
         scan_phones(self.tx.clone());
         let mut view = FolderView::new(dir.clone(), self.places.clone(), DEFAULT_SIZE);
+        view.change_layout(self.last_layout);
         view.set_language(self.language);
         view.set_special(self.special.clone());
         let win = d.create_app_window(WINDOW_CLASS, &view.title(), DEFAULT_SIZE, MIN_SIZE)?;
@@ -398,6 +402,10 @@ impl FolderUi {
         match action {
             Action::Nothing => {}
             Action::Redraw => w.dirty = true,
+            Action::LayoutChanged(layout) => {
+                w.dirty = true;
+                self.last_layout = layout;
+            }
             // Новая папка или показ скрытых: прежнее слежение — остановить,
             // новое — начать.
             Action::Load | Action::ToggleHidden => {
@@ -1001,14 +1009,11 @@ pub fn folder_args(args: &[String]) -> Vec<PathBuf> {
     out
 }
 
-/// Где поле переименования (в точках экрана): по середине подписи.
+/// Position the rename editor in screen coordinates for either layout.
 fn rename_pos(d: &Display, w: &FolderWindow, i: usize, width: u32) -> (i16, i16) {
     let (ox, oy) = w.win.origin(d).unwrap_or((0, 0));
-    let (lx, ly, lw, _) = w.view.label_rect(i);
-    (
-        ox + (lx + (lw - width as f32) / 2.0).round() as i16,
-        oy + (ly - 3.0).round() as i16,
-    )
+    let (x, y) = w.view.rename_origin(i, width as f32);
+    (ox + x.round() as i16, oy + y.round() as i16)
 }
 
 /// Whether `folder` is the Trash place of the side bar. Files dropped on
