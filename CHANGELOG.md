@@ -4,7 +4,17 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 
 ## [Unreleased]
 
+## [v0.0.7-alpha] — 2026-12-03
+
+The seventh alpha includes a compact file list, live updates to the desktop during file transfers,
+and clearer diagnostics for Xfce sessions. The X11 shell is the packaged desktop. The experimental
+Wayland compositor can be built from source.
+
 ### New
+
+- Folder windows can switch between the icon grid (Ctrl+1) and a compact list with file sizes
+  (Ctrl+2). The selection follows the same files when switching views.
+- `mimshel --version` and diagnostic reports include the source revision when available.
 
 - **Desktop icons over a video wallpaper.** With another program's wallpaper running
   (such as Wallpaper Animator from Steam), its window used to cover the desktop icons.
@@ -33,6 +43,17 @@ Kept since the first public alpha. **Mimshel** became the project name after the
   shell if it ends.
 
 ### Fixed
+
+- Desktop icons, open folders and the application list refresh during sustained writes. Starting
+  the shell with the built-in file manager enabled no longer scans the home directory to warm
+  the font cache.
+- Interrupted direct transfers to phones and other GVfs destinations preserve the shared
+  destination and report its path for inspection.
+- Wallpaper diagnostics check active outputs and recognize external wallpaper providers.
+- Nested Wayland sessions accept a missing configuration and preserve unrelated settings
+  when preparing their private copy.
+- The Wayland event reader wakes when the shell changes the work area or resizes an
+  application window, including while the compositor is idle.
 
 - **Files from an older build are no longer taken for current ones.** `mimshel doctor`
   compared several installed files only by their presence: the menu logo, the logo in
