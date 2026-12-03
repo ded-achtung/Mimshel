@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use inotify::{Inotify, WatchMask};
 use mimshel_core::config::Config;
-use mimshel_desktop::files::{Item, MimeDb, scan, scan_with};
+use mimshel_desktop::files::{Item, Kind, MimeDb, scan, scan_with};
 use mimshel_desktop::rename_box::{RenameBox, RenameResult};
+use mimshel_folder::view::Layout;
 use mimshel_folder::view::{DEFAULT_SIZE, MIN_SIZE};
 use mimshel_folder::{Action, FolderView, Place};
 use mimshel_icons::Icons;
@@ -92,6 +92,7 @@ struct Drag {
 }
 
 pub struct FolderUi {
+    last_layout: Layout,
     windows: Vec<FolderWindow>,
     /// Places and disks plus `phones` — what the sidebars show.
     places: Vec<Place>,
@@ -125,6 +126,7 @@ impl FolderUi {
         // Картинка, которую тащат, не заслоняет окно под указателем.
         drag_popup.pass_through(d)?;
         Ok(FolderUi {
+            last_layout: Layout::Grid,
             windows: Vec::new(),
             places: mimshel_folder::places_lang(config.language.resolve()),
             phones: Vec::new(),
@@ -168,15 +170,25 @@ impl FolderUi {
         mimshel_folder::view::preload(icons, &self.places);
     }
 
-    /// Нарисовать окно папки невидимо (буквы всех размеров окна попадут в
-    /// кеш шрифтов).
+    /// Warm the font cache using the known folder labels. This runs on the
+    /// event loop, so it must not enumerate the user's home directory.
     pub fn warm_up(&self, fonts: &mut Fonts, icons: &mut Icons) {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let mut view = FolderView::new(home, self.places.clone(), DEFAULT_SIZE);
         view.set_language(self.language);
-        let locale = mimshel_apps::Locale::from_env();
-        let mut items = scan(view.dir(), &self.mime, locale.as_ref());
-        items.truncate(40);
+        let items = self
+            .special
+            .iter()
+            .filter_map(|(path, icon)| {
+                Some(Item {
+                    name: path.file_name()?.to_string_lossy().into_owned(),
+                    path: path.clone(),
+                    kind: Kind::Folder,
+                    icons: vec![(*icon).into()],
+                    size: 0,
+                })
+            })
+            .collect();
         view.set_items(items);
         view.render(fonts, icons);
     }
@@ -187,6 +199,7 @@ impl FolderUi {
         // A phone may have been plugged in while no window was watching.
         scan_phones(self.tx.clone());
         let mut view = FolderView::new(dir.clone(), self.places.clone(), DEFAULT_SIZE);
+        view.change_layout(self.last_layout);
         view.set_language(self.language);
         view.set_special(self.special.clone());
         let win = d.create_app_window(WINDOW_CLASS, &view.title(), DEFAULT_SIZE, MIN_SIZE)?;
@@ -398,6 +411,10 @@ impl FolderUi {
         match action {
             Action::Nothing => {}
             Action::Redraw => w.dirty = true,
+            Action::LayoutChanged(layout) => {
+                w.dirty = true;
+                self.last_layout = layout;
+            }
             // Новая папка или показ скрытых: прежнее слежение — остановить,
             // новое — начать.
             Action::Load | Action::ToggleHidden => {
@@ -1001,14 +1018,11 @@ pub fn folder_args(args: &[String]) -> Vec<PathBuf> {
     out
 }
 
-/// Где поле переименования (в точках экрана): по середине подписи.
+/// Position the rename editor in screen coordinates for either layout.
 fn rename_pos(d: &Display, w: &FolderWindow, i: usize, width: u32) -> (i16, i16) {
     let (ox, oy) = w.win.origin(d).unwrap_or((0, 0));
-    let (lx, ly, lw, _) = w.view.label_rect(i);
-    (
-        ox + (lx + (lw - width as f32) / 2.0).round() as i16,
-        oy + (ly - 3.0).round() as i16,
-    )
+    let (x, y) = w.view.rename_origin(i, width as f32);
+    (ox + x.round() as i16, oy + y.round() as i16)
 }
 
 /// Whether `folder` is the Trash place of the side bar. Files dropped on
@@ -1322,55 +1336,31 @@ fn watch(
             };
             tx.send(Msg::Folder(Box::new(msg))).is_ok()
         };
+        let watcher = desktop_files::DirectoryWatch::new(&dir);
         if !send(&tx) {
             return;
         }
-        let Ok(mut inotify) = Inotify::init() else {
+        let Ok(mut watcher) = watcher else {
             return;
         };
-        let mask = WatchMask::CREATE
-            | WatchMask::DELETE
-            | WatchMask::MOVED_FROM
-            | WatchMask::MOVED_TO
-            | WatchMask::CLOSE_WRITE
-            | WatchMask::ATTRIB;
-        if inotify.watches().add(&dir, mask).is_err() {
-            return;
-        }
-        let mut buffer = vec![0; 4096];
-        let mut changed = |inotify: &mut Inotify| {
-            inotify
-                .read_events(&mut buffer)
-                .is_ok_and(|mut events| events.next().is_some())
-        };
-        // Подключённые диски: раз в ~2 с сверить — вставили флешку, и она
-        // появится в боковой панели.
-        let mounts = devices_state;
-        let mut known = mounts();
-        let mut polls = 0u32;
+        let mut known = devices_state();
+        let mut last_device_check = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            if !changed(&mut inotify) {
+            if watcher.changed() {
+                watcher.settle(QUIET);
+                if stop.load(Ordering::Relaxed) || !send(&tx) {
+                    return;
+                }
+            } else {
                 std::thread::sleep(POLL);
-                polls += 1;
-                if polls.is_multiple_of(8) {
-                    let now = mounts();
-                    if now != known {
-                        known = now;
-                        let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Places)));
-                    }
-                }
-                continue;
             }
-            // Ждём тишины: пока идут события (копируется пачка файлов),
-            // перечитывать рано.
-            loop {
-                std::thread::sleep(QUIET);
-                if !changed(&mut inotify) {
-                    break;
+            if last_device_check.elapsed() >= Duration::from_secs(2) {
+                last_device_check = Instant::now();
+                let now = devices_state();
+                if now != known {
+                    known = now;
+                    let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Places)));
                 }
-            }
-            if stop.load(Ordering::Relaxed) || !send(&tx) {
-                return;
             }
         }
     });
@@ -1379,6 +1369,60 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_and_folder_refresh_while_files_are_changing() {
+        use crate::desktop_ui::DesktopMsg;
+        use std::{fs, sync::mpsc, time::Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("mimshel-watch-refresh-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        desktop_files::watch(dir.clone(), tx.clone());
+        watch(
+            1,
+            dir.clone(),
+            false,
+            Arc::new(MimeDb::load()),
+            stop.clone(),
+            tx,
+        );
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        let file = dir.join("copy-in-progress");
+        let (mut desktop, mut folder) = (false, false);
+        let start = Instant::now();
+        while !(desktop && folder) && start.elapsed() < Duration::from_secs(3) {
+            fs::write(&file, b"data").unwrap();
+            for msg in rx.try_iter() {
+                match msg {
+                    Msg::Desktop(msg) => {
+                        if let DesktopMsg::Files(items) = *msg {
+                            desktop |= items.iter().any(|i| i.path == file);
+                        }
+                    }
+                    Msg::Folder(msg) => {
+                        if let FolderMsg::Files { items, .. } = *msg {
+                            folder |= items.iter().any(|i| i.path == file);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            desktop && folder,
+            "desktop refreshed: {desktop}, folder refreshed: {folder}"
+        );
+    }
 
     #[test]
     fn udisks_errors_shortened() {

@@ -49,6 +49,7 @@ CPU when idle.
 - **Desktop** — wallpapers drawn by the program, file icons, drag and drop to and
   from the file manager, keyboard shortcuts like in Finder and Windows Explorer.
 - **File manager** — opens in about 0.1 s: places and devices, path bar, search,
+  icon grid (Ctrl+1) and a compact list with file sizes (Ctrl+2),
   hidden files, copy/cut/paste, drag and drop.
 - **Terminal** (`mimshel terminal`) — tabs, an app menu in the menu bar, colour
   emoji, mouse support for programs like htop and mc, OSC 52 clipboard (copy from

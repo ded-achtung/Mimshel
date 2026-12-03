@@ -428,6 +428,8 @@ pub fn t(lang: Language, key: &str) -> &str {
             "使用獨立顯示卡執行",
         ),
         // --- Folder / file-manager windows ---
+        "folder.name" => ("Name", "Имя", "名称", "名稱"),
+        "folder.size" => ("Size", "Размер", "大小", "大小"),
         "folder.places" => ("Places", "Места", "位置", "位置"),
         "folder.devices" => ("Devices", "Устройства", "设备", "裝置"),
         "folder.filesystem" => ("File System", "Файловая система", "文件系统", "檔案系統"),
@@ -1226,6 +1228,8 @@ pub const KEYS: &[&str] = &[
     "dock.quit",
     "dock.empty_trash",
     "dock.run_on_dgpu",
+    "folder.name",
+    "folder.size",
     "folder.places",
     "folder.devices",
     "folder.filesystem",
