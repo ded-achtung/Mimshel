@@ -11,3 +11,6 @@ pub mod names;
 pub mod search;
 pub mod uri;
 pub mod windows;
+
+/// Package version and source revision, when available at build time.
+pub const VERSION: &str = env!("MIMSHEL_BUILD_VERSION");

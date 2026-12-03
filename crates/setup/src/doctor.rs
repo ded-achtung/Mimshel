@@ -113,6 +113,55 @@ pub struct Check {
     pub hint_text: Text,
 }
 
+// A desktop-type window also used by the shell for video wallpapers. Xfdesktop
+// itself uses the Xfce setting that we are checking.
+fn backdrop_class(properties: &str) -> Option<&str> {
+    let mut desktop = false;
+    let mut class = None;
+    for line in properties.lines() {
+        let Some((property, value)) = line.split_once(" = ") else {
+            continue;
+        };
+        match property {
+            "_NET_WM_WINDOW_TYPE(ATOM)" => {
+                desktop = value
+                    .split(", ")
+                    .any(|kind| kind == "_NET_WM_WINDOW_TYPE_DESKTOP");
+            }
+            "WM_CLASS(STRING)" => class = value.rsplit(", ").next().map(|s| s.trim_matches('"')),
+            _ => {}
+        }
+    }
+    class.filter(|name| {
+        desktop
+            && !name.is_empty()
+            && ![
+                mimshel_core::names::CLASS,
+                mimshel_core::names::OLD_CLASS,
+                "xfdesktop",
+            ]
+            .iter()
+            .any(|own| name.eq_ignore_ascii_case(own))
+    })
+}
+
+fn external_backdrop() -> Option<String> {
+    let list = output_any(&[
+        "xprop",
+        "-root",
+        "_NET_CLIENT_LIST_STACKING",
+        "_NET_CLIENT_LIST",
+    ]);
+    let windows = list.lines().find(|line| line.contains("0x"))?;
+    windows
+        .split([' ', ','])
+        .filter(|id| id.starts_with("0x"))
+        .find_map(|id| {
+            let properties = output_any(&["xprop", "-id", id, "_NET_WM_WINDOW_TYPE", "WM_CLASS"]);
+            backdrop_class(&properties).map(str::to_owned)
+        })
+}
+
 /// Все проверки. `cfg` — настройки Mimshel, `config` — их файл.
 pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
     let mut out = Vec::new();
@@ -199,16 +248,25 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
     );
     // Own wallpapers: drawn, and by this program's revision of the drawing
     // (a picture that merely exists may be an older build's).
+    let provider = external_backdrop();
     let own_wallpaper = mimshel_wallpaper::Style::parse(&cfg.wallpaper).is_some();
     add(
-        "wallpaper",
+        if provider.is_some() {
+            "config"
+        } else {
+            "wallpaper"
+        },
         msg("doctor.wallpaper_drawn", &[&cfg.wallpaper]),
         if own_wallpaper {
             crate::parts::wallpaper_drawn(&wallpaper)
         } else {
             wallpaper.exists()
         },
-        Text::plain("mimshel apply wallpaper"),
+        if provider.is_some() {
+            Text::none()
+        } else {
+            Text::plain("mimshel apply wallpaper")
+        },
     );
     add(
         "install",
@@ -301,27 +359,39 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
         Text::plain("mimshel apply look"),
     );
 
-    // Обои на каждом мониторе, где они заданы.
     let image = wallpaper.to_string_lossy();
-    let last_image = |m: &str| {
-        xget(
+    let outputs = crate::displays::parse(&output_any(&["xrandr", "--query"]));
+    let mut active = outputs.iter().filter(|o| o.active).peekable();
+    if active.peek().is_none() {
+        add(
+            "env",
+            msg("doctor.wallpaper_no_monitor", &[]),
+            false,
+            Text::none(),
+        );
+    }
+    for output in active {
+        let name = &output.name;
+        let actual = xget(
             "xfce4-desktop",
-            &format!("/backdrop/screen0/{m}/workspace0/last-image"),
-        )
-    };
-    let mons: Vec<String> = crate::sys::monitors()
-        .into_iter()
-        .filter(|m| last_image(m).is_some())
-        .collect();
-    add(
-        "wallpaper",
-        msg("doctor.wallpaper_monitors", &[&cfg.wallpaper]),
-        !mons.is_empty()
-            && mons
-                .iter()
-                .all(|m| last_image(m).as_deref() == Some(&*image)),
-        Text::none(),
-    );
+            &format!("/backdrop/screen0/monitor{name}/workspace0/last-image"),
+        );
+        let value = actual.as_deref().unwrap_or("—");
+        let (what, ok) = match &provider {
+            Some(provider) => (
+                msg(
+                    "doctor.wallpaper_external",
+                    &[name, provider, &image, value],
+                ),
+                true,
+            ),
+            None => (
+                msg("doctor.wallpaper_monitor", &[name, &image, value]),
+                actual.as_deref() == Some(&*image),
+            ),
+        };
+        add("wallpaper", what, ok, Text::none());
+    }
 
     // Экран входа (LightDM): информационно, не ошибка ни в одном случае.
     let greeter_styled = crate::greeter::is_ours(&read(Path::new(crate::greeter::CONF)));
@@ -951,6 +1021,25 @@ mod tests {
             ok,
             hint: String::new(),
             ..Check::default()
+        }
+    }
+
+    #[test]
+    fn only_a_third_party_desktop_window_supplies_external_wallpaper() {
+        for (kind, class, provider) in [
+            (
+                "DESKTOP",
+                "Wallpaper-gtk-helper",
+                Some("Wallpaper-gtk-helper"),
+            ),
+            ("NORMAL", "Wallpaper-gtk-helper", None),
+            ("DESKTOP", "Mimshel", None),
+            ("DESKTOP", "Xfdesktop", None),
+        ] {
+            let props = format!(
+                "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_{kind}\nWM_CLASS(STRING) = \"desktop\", \"{class}\""
+            );
+            assert_eq!(backdrop_class(&props), provider);
         }
     }
 

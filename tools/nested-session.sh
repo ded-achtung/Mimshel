@@ -20,9 +20,19 @@ R=$(cd "$R" && pwd)
 N=$(mktemp -d "${TMPDIR:-/tmp}/mimshel-nested.XXXXXX")
 mkdir -p "$N/rt" "$N/state" "$N/cache"
 chmod 700 "$N/rt"
-CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/mimshel/config.toml
-sed -E 's/^(desktop|notify) = .*/\1 = "xfce"/; s/^dock = .*/dock = "plank"/; s/^folders = .*/folders = "thunar"/' \
-    "$CONFIG" > "$N/config.toml"
+iso() {
+    env XDG_RUNTIME_DIR="$N/rt" XDG_STATE_HOME="$N/state" XDG_CACHE_HOME="$N/cache" \
+        MIMSHEL_CONFIG="$N/config.toml" "$@"
+}
+CONFIG=${MIMSHEL_CONFIG:-${SHELL_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/mimshel/config.toml}}
+if [ -f "$CONFIG" ]; then
+    cp -- "$CONFIG" "$N/config.toml"
+fi
+# The normal settings writer fills missing defaults and understands TOML.
+iso "$R/mimshel" set --no-apply parts.desktop xfce
+iso "$R/mimshel" set --no-apply parts.notify xfce
+iso "$R/mimshel" set --no-apply parts.dock plank
+iso "$R/mimshel" set --no-apply parts.folders thunar
 # Hybrid laptops: only Mesa's EGL, so NVIDIA's driver is not loaded (and the
 # dGPU not woken) for a compositor drawing on the integrated GPU.
 MESA=/usr/share/glvnd/egl_vendor.d/50_mesa.json
@@ -48,10 +58,6 @@ WD=$(sed -n 's/^WAYLAND_DISPLAY=\([^ ]*\).*/\1/p' "$N/compositor.log")
 XD=$(sed -n 's/.* DISPLAY=\(:[0-9]*\).*/\1/p' "$N/compositor.log")
 RUNTIME=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 echo "inside: WAYLAND_DISPLAY=$WD DISPLAY=$XD; logs in $N"
-iso() {
-    env XDG_RUNTIME_DIR="$N/rt" XDG_STATE_HOME="$N/state" XDG_CACHE_HOME="$N/cache" \
-        MIMSHEL_CONFIG="$N/config.toml" "$@"
-}
 sleep 2
 iso env -u DISPLAY WAYLAND_DISPLAY="$RUNTIME/$WD" setsid "$R/mimshel" terminal \
     > "$N/term-wayland.log" 2>&1 &

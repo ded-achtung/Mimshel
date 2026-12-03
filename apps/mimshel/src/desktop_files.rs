@@ -453,10 +453,10 @@ fn transfer_tracked(pairs: &[(PathBuf, PathBuf)], moving: bool) -> (Vec<String>,
         let rename = moving && rename_transfer(src, dest);
         let mut cmd = Command::new(if rename { "mv" } else { "cp" });
         cmd.args(["--no-clobber", "-T"]);
+        let phone = !rename && dest.starts_with(mimshel_folder::gvfs_dir());
         if !rename {
             // Phones (MTP over gvfs) do not keep owners and permissions:
             // `cp -a` would copy the file and still report a failure.
-            let phone = dest.starts_with(mimshel_folder::gvfs_dir());
             cmd.arg(if phone { "-r" } else { "-a" });
         }
         let ok = if !rename {
@@ -471,6 +471,19 @@ fn transfer_tracked(pairs: &[(PathBuf, PathBuf)], moving: bool) -> (Vec<String>,
                 .status()
                 .is_ok_and(|s| s.success())
         };
+        if !ok && phone && std::fs::symlink_metadata(dest).is_ok() {
+            errors.push(
+                mimshel_core::i18n::t(
+                    mimshel_core::i18n::language_from_config(),
+                    "desktop.transfer_partial",
+                )
+                .replace("{dest}", &dest.display().to_string()),
+            );
+            if job.as_ref().is_some_and(|j| j.stopped()) {
+                break;
+            }
+            continue;
+        }
         if job.as_ref().is_some_and(|j| j.stopped()) {
             break;
         }
