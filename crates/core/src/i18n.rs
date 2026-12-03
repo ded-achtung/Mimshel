@@ -736,6 +736,12 @@ pub fn t(lang: Language, key: &str) -> &str {
             "无法读取 {src}：{e}",
             "無法讀取 {src}：{e}",
         ),
+        "desktop.transfer_partial" => (
+            "Transfer incomplete. Check {dest} before retrying.",
+            "Передача не завершена. Проверьте {dest} перед повторной попыткой.",
+            "传输未完成。请在重试前检查 {dest}。",
+            "傳輸未完成。請在重試前檢查 {dest}。",
+        ),
         "desktop.transfer_failed" => (
             "Could not move «{name}»: destination is taken or unavailable.",
             "Не удалось перенести «{name}»: файл назначения занят или недоступен.",
@@ -1282,6 +1288,7 @@ pub const KEYS: &[&str] = &[
     "desktop.transfer_check_failed",
     "desktop.transfer_read_failed",
     "desktop.transfer_failed",
+    "desktop.transfer_partial",
     "wallpaper.pick_title",
     "wallpaper.pick_filter",
     "status.folders",

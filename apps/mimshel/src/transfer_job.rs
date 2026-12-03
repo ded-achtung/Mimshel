@@ -247,7 +247,7 @@ impl Job {
         if self.stopped() {
             return Ok(false);
         }
-        let mut direct_copy = if direct {
+        let _reservation = if direct {
             Some(DirectCopy::new(dest)?)
         } else {
             None
@@ -314,9 +314,6 @@ impl Job {
             {
                 return Ok(false);
             }
-        }
-        if let Some(direct_copy) = &mut direct_copy {
-            direct_copy.keep = true;
         }
         if moving {
             // Stop is disabled before publishing and throughout source removal.
@@ -426,7 +423,6 @@ static DIRECT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 struct DirectCopy {
     path: PathBuf,
-    keep: bool,
 }
 
 impl DirectCopy {
@@ -441,10 +437,8 @@ impl DirectCopy {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        // The destination was checked free before copying and no other copy
-        // of ours is writing to it, so the partial item created here is ours.
-        // On cancellation clean only this path, never its parent, existing
-        // siblings or the source. MTP needs no staging rename.
+        // Reserve the name among our jobs. Other clients on a GVfs mount
+        // can still write there, so the reservation never owns its contents.
         if !DIRECT
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -457,25 +451,12 @@ impl DirectCopy {
         }
         Ok(Self {
             path: dest.to_path_buf(),
-            keep: false,
         })
     }
 }
 
 impl Drop for DirectCopy {
     fn drop(&mut self) {
-        if !self.keep {
-            let result = match fs::symlink_metadata(&self.path) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&self.path),
-                Ok(_) => fs::remove_file(&self.path),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = result {
-                eprintln!("Не удалить неполную копию {}: {e}", self.path.display());
-            }
-        }
-        // Only now is the name free for another copy: after the cleanup.
         DIRECT
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -880,7 +861,8 @@ mod tests {
         assert_eq!(manifest(&temp.join("DCIM"), &|| false).unwrap(), before);
         assert_eq!(fs::read_to_string(existing).unwrap(), "do not touch");
         assert_eq!(fs::read_to_string(finished).unwrap(), "finished item");
-        assert!(!temp.join("destination").exists());
+        assert_eq!(temp.join("destination/incomplete").exists(), direct);
+        assert_eq!(temp.join("destination").exists(), direct);
         assert!(temp.staging().is_empty());
         assert_eq!(first_src.exists(), !moving);
     }
@@ -1065,7 +1047,7 @@ mod tests {
         assert!(!src.join("copied").exists());
     }
     #[test]
-    fn direct_copy_stop_removes_only_current_final_path() {
+    fn direct_copy_stop_leaves_the_partial_item_for_review() {
         stopped_transfer(false, true);
     }
 
@@ -1128,7 +1110,7 @@ mod tests {
                 assert!(!result.unwrap());
             }
             assert_eq!(fs::read_to_string(src).unwrap(), "original");
-            assert!(!dest.exists());
+            assert_eq!(fs::read(dest).unwrap(), b"x");
             assert!(temp.staging().is_empty());
         }
     }
@@ -1303,20 +1285,17 @@ mod tests {
         let temp = Temp::new();
         let dest = temp.join("destination");
         let first = DirectCopy::new(&dest).unwrap();
-        fs::create_dir(&dest).unwrap();
-        fs::write(dest.join("photo"), "first copy").unwrap();
-        // The second drop found the name free too, a moment before.
         assert_eq!(
             DirectCopy::new(&dest).err().map(|e| e.kind()),
             Some(io::ErrorKind::AlreadyExists)
         );
-        assert_eq!(
-            fs::read_to_string(dest.join("photo")).unwrap(),
-            "first copy"
-        );
-        // A stopped copy removes its own tree and frees the name.
+        // An independent file manager publishes its own directory after our
+        // reservation. Releasing the reservation must preserve that directory.
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("photo"), "other client").unwrap();
         drop(first);
-        assert!(!dest.exists());
+        assert_eq!(fs::read(dest.join("photo")).unwrap(), b"other client");
+        fs::rename(&dest, temp.join("saved")).unwrap();
         let again = DirectCopy::new(&dest).unwrap();
         drop(again);
     }

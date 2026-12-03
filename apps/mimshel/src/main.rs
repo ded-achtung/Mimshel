@@ -212,7 +212,7 @@ fn main() {
         Some("backups") => std::process::exit(setup::backups()),
         Some("restore") => std::process::exit(setup::restore(&args[1..])),
         Some("--version" | "-V" | "version") => {
-            println!("mimshel {}", env!("CARGO_PKG_VERSION"));
+            println!("mimshel {}", mimshel_core::VERSION);
         }
         Some("settings") if args.len() <= 2 => {
             std::process::exit(settings_ui::run(args.get(1).map(String::as_str)))
