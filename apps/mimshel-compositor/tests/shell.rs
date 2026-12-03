@@ -1414,13 +1414,25 @@ fn the_shells_door_draws_the_desktop_and_knows_the_work_area() {
     // The menu bar keeps its height at the top for itself.
     let bar = door.create_panel("menubar").unwrap();
     bar.set_geometry(&door, 0, 0, 1280, 28).unwrap();
+    hear(Event::Expose { window: bar.id() });
+    // WorkArea is produced by the shell. It must reach the reader even if
+    // the compositor sends nothing after the initial panel configure.
+    let (paused, waiting) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    h.commands
+        .send(Some(Box::new(move |_| {
+            paused.send(()).unwrap();
+            let _ = resumed.recv();
+        })))
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
     bar.reserve_top(&door, 28, 0, 1280).unwrap();
     hear(Event::Property {
         window: screen,
         what: Property::WorkArea,
     });
     assert_eq!(door.workarea(), Some((0, 28, 1280, 772)));
-    hear(Event::Expose { window: bar.id() });
+    drop(resume);
     let strip = tiny_skia::Pixmap::new(1280, 28).unwrap();
     bar.present(&door, &strip).unwrap();
     wait("the compositor's work area", &|| {

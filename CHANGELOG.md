@@ -52,6 +52,8 @@ Wayland compositor can be built from source.
 - Wallpaper diagnostics check active outputs and recognize external wallpaper providers.
 - Nested Wayland sessions accept a missing configuration and preserve unrelated settings
   when preparing their private copy.
+- The Wayland event reader wakes when the shell changes the work area or resizes an
+  application window, including while the compositor is idle.
 
 - **Files from an older build are no longer taken for current ones.** `mimshel doctor`
   compared several installed files only by their presence: the menu logo, the logo in
