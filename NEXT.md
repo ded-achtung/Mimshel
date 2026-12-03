@@ -1,7 +1,8 @@
 # NEXT — ближайшие шаги
 
-**Обновлено:** 2026-10-25  
-**Текущая точка:** `v0.0.6-alpha` (31.10.2026), рабочая ветка `master`; работа по Wayland — в ветке `platform/boundary`.
+Updated on 2026-12-03.
+
+The current milestone is `v0.0.7-alpha`, prepared from `platform/boundary` on `release/v0.0.7-alpha`.
 **Название проекта:** Mimshel (Мимшел); команда `mimshel` (прежняя `shell` — ссылка).
 
 Этот файл — живой список следующей работы. Пункты здесь не означают, что они уже реализованы или подтверждены тестированием.
@@ -64,5 +65,7 @@
 **v0.0.5-alpha (2026-10-29):** own System Settings window (with Displays and Keyboard pages), the copy window, the terminal and Dock made lighter, folder windows answering clicks again (a 0.0.4 bug), one lock screen before sleep.
 
 **v0.0.6-alpha (2026-10-31):** unmounted external disks in Devices with a read-only fallback and notifications (an NTFS disk Windows did not close); Alt left to programs (xfwm4 easy_click → Super); Houdini maximizes (borderless_maximize off).
+
+**v0.0.7-alpha (2026-12-03)** adds the folder list view, refreshes the desktop during long file operations and avoids a home-directory scan at startup. The laptop checks covered X11 file updates and startup with 1,000 home-directory entries.
 
 **Wayland phase 1 started (2026-10-31):** the platform boundary — `crates/platform`, the door `apps/mimshel/src/platform.rs`, parts moved one at a time (`docs/platform.md`; the copy window first, the rest by Codex).
