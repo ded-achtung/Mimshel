@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use inotify::{Inotify, WatchMask};
 use std::collections::HashMap;
@@ -19,6 +19,46 @@ use crate::ui::Msg;
 /// После события в папке — подождать, пока перемены затихнут (копирование
 /// пачки файлов), и тогда перечитать.
 const QUIET: Duration = Duration::from_millis(200);
+
+/// Start watching before the initial scan so changes during that scan are queued.
+pub(crate) struct DirectoryWatch {
+    inotify: Inotify,
+    buffer: [u8; 4096],
+}
+
+impl DirectoryWatch {
+    pub(crate) fn new(dir: &Path) -> std::io::Result<Self> {
+        let inotify = Inotify::init()?;
+        let mask = WatchMask::CREATE
+            | WatchMask::DELETE
+            | WatchMask::MOVED_FROM
+            | WatchMask::MOVED_TO
+            | WatchMask::CLOSE_WRITE
+            | WatchMask::ATTRIB;
+        inotify.watches().add(dir, mask)?;
+        Ok(Self {
+            inotify,
+            buffer: [0; 4096],
+        })
+    }
+
+    pub(crate) fn changed(&mut self) -> bool {
+        self.inotify
+            .read_events(&mut self.buffer)
+            .is_ok_and(|mut events| events.next().is_some())
+    }
+
+    /// Coalesce short bursts but still publish intermediate snapshots on long copies.
+    pub(crate) fn settle(&mut self, quiet: Duration) {
+        let start = Instant::now();
+        loop {
+            std::thread::sleep(quiet);
+            if !self.changed() || start.elapsed() >= Duration::from_secs(1) {
+                return;
+            }
+        }
+    }
+}
 
 /// Папка «Рабочий стол» (по `xdg-user-dir DESKTOP`, иначе `~/Desktop`).
 pub fn desktop_dir() -> PathBuf {
@@ -52,38 +92,23 @@ pub fn watch(dir: PathBuf, tx: Sender<Msg>) {
                 .is_ok()
         };
         let _ = std::fs::create_dir_all(&dir);
+        let watcher = DirectoryWatch::new(&dir);
         if !send(&tx) {
             return;
         }
-        let Ok(mut inotify) = Inotify::init() else {
-            eprintln!("Стол: не следить за {} (inotify)", dir.display());
-            return;
-        };
-        let mask = WatchMask::CREATE
-            | WatchMask::DELETE
-            | WatchMask::MOVED_FROM
-            | WatchMask::MOVED_TO
-            | WatchMask::CLOSE_WRITE
-            | WatchMask::ATTRIB;
-        if inotify.watches().add(&dir, mask).is_err() {
+        let Ok(mut watcher) = watcher else {
             eprintln!("Стол: не следить за {}", dir.display());
             return;
-        }
-        let mut buffer = vec![0; 4096];
+        };
         loop {
-            if inotify.read_events_blocking(&mut buffer).is_err() {
+            if watcher
+                .inotify
+                .read_events_blocking(&mut watcher.buffer)
+                .is_err()
+            {
                 return;
             }
-            // Ждём тишины: пока приходят события, перечитывать рано.
-            loop {
-                std::thread::sleep(QUIET);
-                let more = inotify
-                    .read_events(&mut buffer)
-                    .is_ok_and(|mut events| events.next().is_some());
-                if !more {
-                    break;
-                }
-            }
+            watcher.settle(QUIET);
             if !send(&tx) {
                 return;
             }

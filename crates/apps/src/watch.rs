@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 
@@ -46,12 +46,13 @@ impl Watcher {
         Ok(w)
     }
 
-    /// Ждёт, пока в ярлыках что-то изменится и всё затихнет. Когда функция
-    /// вернулась — список программ пора перечитать.
+    /// Wait for launcher changes. Coalesce short bursts, but publish updates
+    /// during long installations too.
     pub fn wait(&mut self) -> io::Result<()> {
         while !self.read(true)? {}
+        let start = Instant::now();
         let mut quiet = Duration::ZERO;
-        while quiet < QUIET {
+        while quiet < QUIET && start.elapsed() < Duration::from_secs(1) {
             std::thread::sleep(TICK);
             if self.read(false)? {
                 quiet = Duration::ZERO;
@@ -173,6 +174,20 @@ mod tests {
 
     const SOON: Duration = Duration::from_secs(3);
     const NOT_YET: Duration = Duration::from_millis(700);
+
+    #[test]
+    fn refreshes_during_continuous_changes() {
+        let dir = TempDir::new("watch-continuous");
+        let rx = start(vec![dir.0.clone()]);
+        let start = std::time::Instant::now();
+        while start.elapsed() < SOON {
+            dir.write("installing.desktop", "[Desktop Entry]\n");
+            if rx.recv_timeout(Duration::from_millis(25)).is_ok() {
+                return;
+            }
+        }
+        panic!("no refresh during a continuous stream of changes");
+    }
 
     #[test]
     fn new_desktop_file() {
