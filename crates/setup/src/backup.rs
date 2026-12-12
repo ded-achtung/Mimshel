@@ -445,10 +445,11 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
         spawn(&["xfwm4", "--replace"]);
         match &with_shell {
             Some(config) => {
-                if let Err(e) = crate::parts::apply(config, &[]) {
-                    println!("⚠ Настройки из копии применены не полностью: {e}");
-                    println!("  Повторить: mimshel apply");
-                }
+                crate::parts::apply(config, &[]).map_err(|e| {
+                    io::Error::other(format!(
+                        "Настройки из копии применены не полностью. Повторите mimshel apply. {e}"
+                    ))
+                })?;
             }
             None => {
                 spawn(&["xfdesktop", "--reload"]);

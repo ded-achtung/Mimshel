@@ -164,8 +164,8 @@ impl Plan<'_> {
     }
 
     fn menubar(&mut self) {
-        tray_apps(&self.paths);
-        install_logo();
+        tray_apps(&self.paths, &mut self.failed);
+        install_logo(&mut self.failed);
         if self.config.menubar {
             println!("▶ Строка меню (своя, Mimshel)");
             panel_at_login(false);
@@ -335,7 +335,7 @@ impl Plan<'_> {
                 desktop.display()
             );
             if let Err(e) = std::fs::write(launchers.join(&name), text) {
-                println!("✘ Не записать значок {name}: {e}");
+                self.failed.push(format!("Не записать значок {name}: {e}"));
                 continue;
             }
             items.push(format!("'{name}'"));
@@ -373,6 +373,7 @@ impl Plan<'_> {
             run(&["dconf", "write", &format!("{PLANK_DCONF}{key}"), &value]);
         }
         write(
+            &mut self.failed,
             &plank_autostart,
             "[Desktop Entry]\nType=Application\nName=Plank\nExec=plank\n\
              X-GNOME-Autostart-enabled=true\nHidden=false\n",
@@ -388,6 +389,7 @@ impl Plan<'_> {
             // требованию через D-Bus — закрываем оба пути, иначе он успеет
             // занять имя раньше службы.
             write(
+                &mut self.failed,
                 &autostart,
                 &format!(
                     "[Desktop Entry]\nType=Application\nName=xfce4-notifyd\nHidden=true\n\
@@ -453,6 +455,7 @@ impl Plan<'_> {
         if self.config.folders {
             println!("▶ Окна папок — свой Проводник");
             write(
+                &mut self.failed,
                 &file,
                 &desktop_entry(
                     "Проводник",
@@ -507,22 +510,35 @@ impl Plan<'_> {
     /// если Mimshel ничего не делает — остановить.
     fn service(&mut self) {
         let autostart = self.paths.autostart.join(DAEMON_AUTOSTART);
+        let needed = self.config.shell_needed();
+        if needed {
+            println!("▶ Служба Mimshel");
+            if !write(
+                &mut self.failed,
+                &autostart,
+                &daemon_autostart_text(&self.paths),
+            ) {
+                return;
+            }
+        } else if let Err(e) = std::fs::remove_file(&autostart)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.failed
+                .push(format!("Не удалить {}: {e}", autostart.display()));
+            return;
+        }
+        // Keep the existing service and its login entry if the new entry fails.
         let old = self.paths.autostart.join(OLD_DAEMON_AUTOSTART);
         if is_managed(&read(&old)) {
             remove(&old);
         }
         compat_link(&self.paths.shell_bin);
-        if !self.config.shell_needed() {
-            println!("▶ Служба Mimshel не нужна — останавливаю");
-            remove(&autostart);
-            crate::sys::kill_daemon();
-            return;
-        }
-        println!("▶ Служба Mimshel");
-        write(&autostart, &daemon_autostart_text(&self.paths));
-        // Новая служба не займёт сокет, пока старая не вышла.
         crate::sys::kill_daemon();
-        spawn(&[&self.paths.shell_bin.display().to_string(), "daemon"]);
+        if needed {
+            spawn(&[&self.paths.shell_bin.display().to_string(), "daemon"]);
+        } else {
+            println!("▶ Служба Mimshel остановлена");
+        }
     }
 
     /// Экран блокировки: `mimshel lock` по команде Xfce (меню, перед сном) и
@@ -594,7 +610,8 @@ impl Plan<'_> {
             "xss-lock --transfer-sleep-lock -- {} lock --nofork",
             exec_word(&self.paths.shell_bin)
         );
-        write(
+        if !write(
+            &mut self.failed,
             &self.paths.autostart.join(LOCK_AUTOSTART),
             &desktop_entry(
                 "Блокировка экрана",
@@ -602,7 +619,9 @@ impl Plan<'_> {
                 "",
                 &format!("NoDisplay=true\n{MANAGED_MARK}\n"),
             ),
-        );
+        ) {
+            return;
+        }
         for name in OLD_LOCK_AUTOSTARTS {
             let old = self.paths.autostart.join(name);
             if is_managed(&read(&old)) {
@@ -611,11 +630,13 @@ impl Plan<'_> {
         }
         // Штатная заставка Xfce не нужна: она рисовала старое окно пароля.
         write(
+            &mut self.failed,
             &self.paths.autostart.join("xfce4-screensaver.desktop"),
             &screensaver_off_text(),
         );
         // …и по требованию через D-Bus (как xfce4-notifyd) — тоже закрыть.
         write(
+            &mut self.failed,
             &crate::lock::screensaver_service(),
             &crate::lock::screensaver_service_text(),
         );
@@ -642,6 +663,7 @@ impl Plan<'_> {
     fn launchers(&mut self) {
         self.apple_menu();
         write(
+            &mut self.failed,
             &self.paths.applications.join("mimshel-settings.desktop"),
             &desktop_entry(
                 "Системные настройки",
@@ -660,6 +682,7 @@ impl Plan<'_> {
         let apps = shortcut_command(&self.paths, &APPS_SHORTCUT, c.apps_panel);
         // Имя файла прежнее: под ним значок закреплён в доке (`[dock] apps`).
         write(
+            &mut self.failed,
             &self
                 .paths
                 .applications
@@ -673,6 +696,7 @@ impl Plan<'_> {
         );
         // Our terminal — a normal app in «Программы», «Поиск» and the dock.
         write(
+            &mut self.failed,
             &self.paths.applications.join("mimshel-terminal.desktop"),
             &desktop_entry(
                 "Терминал Mimshel",
@@ -798,8 +822,8 @@ pub fn main_menu_text(paths: &Paths) -> String {
     )
 }
 
-fn install_logo() {
-    write(&logo_path(), LOGO_SVG);
+fn install_logo(failed: &mut Vec<String>) {
+    write(failed, &logo_path(), LOGO_SVG);
     // Прежний знак (до переименования проекта) — наш, больше не нужен.
     remove(&logo_path().with_file_name(format!("{OLD_LOGO_NAME}.svg")));
 }
@@ -839,7 +863,12 @@ fn old_program(path: &Path) -> bool {
 /// Скопировать в надстройку `overlay` значки темы `src`, имена которых
 /// начинаются с `prefix` (ссылки — их содержимым). Вернуть папки, куда что-то
 /// легло, с описанием из `index.theme` темы-источника (размер, тип).
-fn borrow(src: &Path, prefix: &str, overlay: &Path) -> Vec<(String, String)> {
+fn borrow(
+    src: &Path,
+    prefix: &str,
+    overlay: &Path,
+    failed: &mut Vec<String>,
+) -> Vec<(String, String)> {
     let index = read(&src.join("index.theme"));
     let section = |name: &str| -> Option<String> {
         let mut lines = index
@@ -869,7 +898,7 @@ fn borrow(src: &Path, prefix: &str, overlay: &Path) -> Vec<(String, String)> {
             }
             // read идёт по ссылкам: копируем саму картинку.
             if let Ok(svg) = std::fs::read_to_string(e.path()) {
-                write(&overlay.join(sub).join(&name), &svg);
+                write(failed, &overlay.join(sub).join(&name), &svg);
                 copied = true;
             }
         }
@@ -1036,6 +1065,7 @@ impl Plan<'_> {
         xset("xfwm4", "/general/cycle_draw_frame", "bool", "false");
         // Курсор для X11 и программ не на GTK — тема «default».
         write(
+            &mut self.failed,
             &self.paths.icons.join("default/index.theme"),
             &format!("[Icon Theme]\nInherits={}\n", c.cursor_theme),
         );
@@ -1082,7 +1112,7 @@ impl Plan<'_> {
 
     /// Тема значков для всех программ (xsettings) и, если выбрана наша
     /// надстройка над Colloid, — сама надстройка.
-    fn icons(&self) {
+    fn icons(&mut self) {
         let theme = &self.config.icon_theme;
         println!("▶ Значки: {theme}");
         if theme == OVERLAY_THEME {
@@ -1108,7 +1138,12 @@ impl Plan<'_> {
                  Type=Scalable\n",
             );
             for (theme, prefix) in BORROWED {
-                for (sub, section) in borrow(&self.paths.icons.join(theme), prefix, &dir) {
+                for (sub, section) in borrow(
+                    &self.paths.icons.join(theme),
+                    prefix,
+                    &dir,
+                    &mut self.failed,
+                ) {
                     if !dirs.contains(&sub) {
                         sections.push_str(&format!("\n[{sub}]\n{section}"));
                         dirs.push(sub);
@@ -1116,6 +1151,7 @@ impl Plan<'_> {
                 }
             }
             write(
+                &mut self.failed,
                 &dir.join("index.theme"),
                 &format!(
                     "[Icon Theme]\nName={OVERLAY_THEME}\n\
@@ -1128,7 +1164,7 @@ impl Plan<'_> {
             // Одна залитая фигура: GTK перекрашивает одноцветные значки,
             // заливая все фигуры, — маски и линии при этом ломаются.
             for file in overlay_logos(&self.paths) {
-                write(&file, LOGO_SYMBOLIC_SVG);
+                write(&mut self.failed, &file, LOGO_SYMBOLIC_SVG);
             }
             let png = crate::png_icons::theme_name(OVERLAY_THEME);
             if !self.config.png_icons {
@@ -1174,13 +1210,14 @@ impl Plan<'_> {
 
     /// Меню яблока: ярлыки `mimshel action …` и файл меню freedesktop с их
     /// порядком и разделителями (его читают и своя строка меню, и панель Xfce).
-    fn apple_menu(&self) {
+    fn apple_menu(&mut self) {
         let dir = self.paths.main_menu_items();
         let bin = exec_word(&self.paths.shell_bin);
         let mut wanted = Vec::new();
         for (id, label, _) in crate::paths::APPLE_MENU {
             let file = format!("{}-{id}.desktop", mimshel_core::names::APP);
             write(
+                &mut self.failed,
                 &dir.join(&file),
                 &desktop_entry(label, &format!("{bin} action {id}"), "", ""),
             );
@@ -1195,14 +1232,20 @@ impl Plan<'_> {
                 remove(&old.path());
             }
         }
-        write(&self.paths.main_menu(), &main_menu_text(&self.paths));
+        write(
+            &mut self.failed,
+            &self.paths.main_menu(),
+            &main_menu_text(&self.paths),
+        );
     }
 }
 
-fn write(path: &Path, text: &str) {
+fn write(failed: &mut Vec<String>, path: &Path, text: &str) -> bool {
     if let Err(e) = write_if_changed(path, text) {
-        println!("✘ Не записать {}: {e}", path.display());
+        failed.push(format!("Не записать {}: {e}", path.display()));
+        return false;
     }
+    true
 }
 
 fn desktop_entry(name: &str, exec: &str, icon: &str, extra: &str) -> String {
@@ -1313,7 +1356,7 @@ fn restore_layouts() {
 
 /// Значки трея — современным способом (StatusNotifierItem): его понимают и
 /// своя строка меню, и панель Xfce. nm-applet для этого нужен `--indicator`.
-fn tray_apps(paths: &Paths) {
+fn tray_apps(paths: &Paths, failed: &mut Vec<String>) {
     let system = Path::new("/etc/xdg/autostart/nm-applet.desktop");
     if let Ok(text) = std::fs::read_to_string(system) {
         let mut text: String = text
@@ -1331,7 +1374,7 @@ fn tray_apps(paths: &Paths) {
             text = format!("{}\n{MANAGED_MARK}", text.trim_end_matches('\n'));
         }
         text.push('\n');
-        write(&paths.autostart.join("nm-applet.desktop"), &text);
+        write(failed, &paths.autostart.join("nm-applet.desktop"), &text);
     }
     let running = crate::sys::output(&[
         "pgrep",
@@ -1352,6 +1395,30 @@ fn tray_apps(paths: &Paths) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_autostart_is_reported_before_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let mut paths = Paths::new();
+        paths.autostart = home.path().join("autostart");
+        paths.shell_bin = home.path().join("mimshel");
+        std::fs::write(&paths.autostart, "not a directory").unwrap();
+        let config = Config::from_toml("[parts]\nfolders=\"mimshel\"\n");
+        assert!(config.shell_needed());
+        let mut plan = Plan {
+            config: &config,
+            paths,
+            later: vec![],
+            failed: vec![],
+        };
+        plan.service();
+        assert_eq!(plan.failed.len(), 1);
+        assert!(plan.failed[0].contains(DAEMON_AUTOSTART));
+        assert_eq!(
+            std::fs::read_to_string(plan.paths.autostart).unwrap(),
+            "not a directory"
+        );
+    }
 
     #[test]
     fn a_wallpaper_from_another_revision_is_not_drawn() {

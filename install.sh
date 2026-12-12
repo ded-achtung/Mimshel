@@ -191,11 +191,14 @@ if [ "$FIRST_INSTALL" = yes ]; then
 else
     step "Настройки уже есть — части и оформление остаются как выбраны"
 fi
-# apply now says so when a step failed; the check below shows what is left.
-"$BIN" apply || warn "Не всё применилось — смотрите строки с ✘ выше и проверку ниже"
-
+# Always show diagnostics, but never report a partial installation as complete.
+applied=yes
+"$BIN" apply || applied=no
 step "Проверка"
-"$BIN" doctor || true
+checked=yes
+"$BIN" doctor || checked=no
+[ "$applied" = yes ] || fail "Не все настройки применены. Исправьте указанные ошибки и повторите mimshel apply."
+[ "$checked" = yes ] || fail "Проверка выявила проблемы. Подробности выше и в mimshel doctor."
 
 cat <<'EOF'
 
