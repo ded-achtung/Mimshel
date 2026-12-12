@@ -157,15 +157,7 @@ impl Display {
     /// Начали тащить значки `paths` из окна `source`.
     pub fn drag_begin(&self, source: Window, paths: &[PathBuf]) {
         let a = &self.atoms;
-        let uris: String = paths
-            .iter()
-            .map(|p| {
-                format!(
-                    "file://{}\r\n",
-                    crate::clipboard::percent_encode(&p.to_string_lossy())
-                )
-            })
-            .collect();
+        let uris = mimshel_core::uri::uri_list(paths);
         let _ = self
             .conn
             .set_selection_owner(source, a.XdndSelection, x11rb::CURRENT_TIME);
@@ -495,7 +487,11 @@ impl Display {
             .then(|| crate::clipboard::whole_property(&self.conn, requestor, property))
             .flatten()
             .filter(|(kind, _)| *kind != a.INCR)
-            .and_then(|(_, data)| crate::clipboard::parse(&String::from_utf8_lossy(&data)))
+            .and_then(|(_, data)| {
+                std::str::from_utf8(&data)
+                    .ok()
+                    .and_then(crate::clipboard::parse)
+            })
             .map(|(_, p)| p)
             .unwrap_or_default();
         if paths.is_empty() || st.pending.len() >= MAX_PENDING_DROPS {

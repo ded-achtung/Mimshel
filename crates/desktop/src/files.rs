@@ -290,7 +290,11 @@ fn unescape_octal(s: &str) -> String {
 /// candidate is returned as it is and the file operation itself reports the
 /// real error. Looking further would never end — on the main thread that
 /// froze the whole shell.
-pub fn free_name_reserved(dir: &Path, name: &str, reserved: &HashSet<PathBuf>) -> PathBuf {
+pub fn free_name_reserved(
+    dir: &Path,
+    name: impl AsRef<std::ffi::OsStr>,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
     /// More copies of one name than anyone makes; only a bound for the loop.
     const TRIES: u32 = 10_000;
     enum Name {
@@ -308,16 +312,20 @@ pub fn free_name_reserved(dir: &Path, name: &str, reserved: &HashSet<PathBuf>) -
             Err(_) => Name::Unknown,
         }
     };
+    let name = Path::new(name.as_ref());
     let first = dir.join(name);
     if !matches!(look(&first), Name::Taken) {
         return first;
     }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
+    let stem = name.file_stem().unwrap_or(name.as_os_str());
     for n in 2..TRIES {
-        let next = dir.join(format!("{stem} {n}{ext}"));
+        let mut candidate = stem.to_owned();
+        candidate.push(format!(" {n}"));
+        if let Some(ext) = name.extension() {
+            candidate.push(".");
+            candidate.push(ext);
+        }
+        let next = dir.join(candidate);
         if !matches!(look(&next), Name::Taken) {
             return next;
         }
@@ -325,7 +333,7 @@ pub fn free_name_reserved(dir: &Path, name: &str, reserved: &HashSet<PathBuf>) -
     first
 }
 
-pub fn free_name(dir: &Path, name: &str) -> PathBuf {
+pub fn free_name(dir: &Path, name: impl AsRef<std::ffi::OsStr>) -> PathBuf {
     free_name_reserved(dir, name, &HashSet::new())
 }
 
@@ -450,6 +458,13 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("документ.txt"), "старый").unwrap();
         let mut reserved = HashSet::new();
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let raw = OsStr::from_bytes(b"legacy-\xff.\xfe");
+        std::fs::write(dir.join(raw), b"one").unwrap();
+        assert_eq!(
+            free_name(&dir, raw),
+            dir.join(OsStr::from_bytes(b"legacy-\xff 2.\xfe"))
+        );
         let first = free_name_reserved(&dir, "документ.txt", &reserved);
         assert_eq!(first.file_name().unwrap(), "документ 2.txt");
         reserved.insert(first);

@@ -1,7 +1,14 @@
 //! File URI decoding shared by clipboard and folder input.
 
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
 /// Decode percent-encoded bytes in a file URI as UTF-8.
 pub fn percent_decode(s: &str) -> String {
+    String::from_utf8_lossy(&decode_bytes(s)).into_owned()
+}
+
+fn decode_bytes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -20,14 +27,18 @@ pub fn percent_decode(s: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// A path as the path part of a `file://` address: everything but letters,
 /// digits and `/-._~` becomes `%XX`.
 pub fn percent_encode(path: &str) -> String {
+    encode_bytes(path.as_bytes())
+}
+
+fn encode_bytes(path: &[u8]) -> String {
     let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
+    for &b in path {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
         } else {
@@ -37,12 +48,17 @@ pub fn percent_encode(path: &str) -> String {
     out
 }
 
+/// URI transport preserves Unix paths byte for byte, including non-UTF-8 names.
+pub fn file_uri(path: &Path) -> String {
+    format!("file://{}", encode_bytes(path.as_os_str().as_bytes()))
+}
+
 /// Files as a `text/uri-list`: one `file://` address per line, lines ended
 /// by CR LF.
 pub fn uri_list(paths: &[std::path::PathBuf]) -> String {
     paths
         .iter()
-        .map(|p| format!("file://{}\r\n", percent_encode(&p.to_string_lossy())))
+        .map(|p| format!("{}\r\n", file_uri(p)))
         .collect()
 }
 
@@ -60,7 +76,7 @@ pub fn paths_of_uri_list(text: &str) -> Vec<std::path::PathBuf> {
                 .filter(|p| p.starts_with('/'))
                 .unwrap_or(rest);
             path.starts_with('/')
-                .then(|| std::path::PathBuf::from(percent_decode(path)))
+                .then(|| PathBuf::from(std::ffi::OsString::from_vec(decode_bytes(path))))
         })
         .collect()
 }
@@ -68,6 +84,18 @@ pub fn paths_of_uri_list(text: &str) -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
+
+    #[test]
+    fn file_uris_keep_distinct_unix_names() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+        let files = [
+            PathBuf::from(OsStr::from_bytes(b"/legacy-\xff.txt")),
+            PathBuf::from("/legacy-�.txt"),
+        ];
+        let uris = super::uri_list(&files);
+        assert!(uris.contains("legacy-%FF.txt"));
+        assert_eq!(super::paths_of_uri_list(&uris), files);
+    }
 
     #[test]
     fn a_uri_list_and_back() {

@@ -656,7 +656,7 @@ impl FolderUi {
             return Ok(());
         }
         let copy = d.modifiers().0 || !desktop_files::drop_moves(&items, &folder);
-        let pairs = pairs_into(items.into_iter(), &folder, !copy);
+        let pairs = desktop_files::pairs_into(items.into_iter(), &folder, !copy);
         desktop_files::transfer_async(pairs, !copy);
         Ok(())
     }
@@ -690,7 +690,7 @@ impl FolderUi {
         if !moving {
             d.drop_copied(ticket);
         }
-        let pairs = pairs_into(paths.into_iter(), &into, moving);
+        let pairs = desktop_files::pairs_into(paths.into_iter(), &into, moving);
         desktop_files::bring(pairs, moving, ticket, self.tx.clone());
     }
 
@@ -1127,7 +1127,7 @@ pub fn folder_args(args: &[String]) -> Vec<PathBuf> {
         .iter()
         .filter_map(|a| {
             let path = match a.strip_prefix("file://") {
-                Some(rest) => PathBuf::from(mimshel_core::uri::percent_decode(rest)),
+                Some(_) => mimshel_core::uri::paths_of_uri_list(a).into_iter().next()?,
                 None if a.contains("://") => return None,
                 None => cwd.join(a),
             };
@@ -1163,33 +1163,6 @@ fn is_trash(folder: &Path) -> bool {
 
 fn trash(paths: &[PathBuf]) {
     desktop_files::trash(paths.iter().map(PathBuf::as_path));
-}
-
-/// Пары «откуда → куда» для переноса в папку `into`: имена не повторяются
-/// (занято — «имя 2»), саму папку в себя не кладём, перенос туда, где файл
-/// уже лежит, — пропускаем.
-fn pairs_into(
-    paths: impl Iterator<Item = PathBuf>,
-    into: &Path,
-    moving: bool,
-) -> Vec<(PathBuf, PathBuf)> {
-    let mut reserved = HashSet::new();
-    let mut pairs = Vec::new();
-    for src in paths {
-        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            continue;
-        };
-        if src == into || into.starts_with(&src) {
-            continue;
-        }
-        if moving && src.parent() == Some(into) {
-            continue;
-        }
-        let dest = mimshel_desktop::files::free_name_reserved(into, &name, &reserved);
-        reserved.insert(dest.clone());
-        pairs.push((src, dest));
-    }
-    pairs
 }
 
 /// Свободное место на диске папки (`df`: в стандартной библиотеке Rust
@@ -1571,7 +1544,7 @@ mod tests {
     #[test]
     fn pairs_skip_self_and_same_folder() {
         let into = Path::new("/нет/папка");
-        let pairs = pairs_into(
+        let pairs = desktop_files::pairs_into(
             [
                 PathBuf::from("/нет/папка"),
                 PathBuf::from("/нет/папка/уже.txt"),

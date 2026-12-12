@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use mimshel_core::uri::percent_decode;
+use mimshel_core::uri;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
@@ -70,7 +70,7 @@ pub fn clipboard_files() -> Option<(bool, Vec<PathBuf>)> {
         let Some(data) = read_selection(&conn, window, into, atom("INCR")?) else {
             continue;
         };
-        if let Some(found) = parse(&String::from_utf8_lossy(&data)) {
+        if let Some(found) = std::str::from_utf8(&data).ok().and_then(parse) {
             return Some(found);
         }
     }
@@ -210,15 +210,16 @@ fn serve(paths: &[PathBuf], cut: bool) -> crate::Result<()> {
     if conn.get_selection_owner(clipboard)?.reply()?.owner != window {
         return Err("буфер обмена не удалось занять".into());
     }
-    let uris: Vec<String> = paths
-        .iter()
-        .map(|p| format!("file://{}", percent_encode(&p.to_string_lossy())))
-        .collect();
+    let uris: Vec<String> = paths.iter().map(|p| uri::file_uri(p)).collect();
     let gnome_text = format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n"));
     let uri_text = uris.join("\r\n") + "\r\n";
     let plain_text = paths
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| {
+            p.to_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| uri::file_uri(p))
+        })
         .collect::<Vec<_>>()
         .join("\n");
     loop {
@@ -412,46 +413,18 @@ pub(crate) fn answer(
 
 /// `copy`/`cut` первой строкой (у Thunar) и адреса `file://` по строке.
 pub(crate) fn parse(text: &str) -> Option<(bool, Vec<PathBuf>)> {
-    let mut cut = false;
-    let mut paths = Vec::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match line {
-            "cut" => cut = true,
-            "copy" => {}
-            l if l.starts_with('#') => {}
-            l => {
-                // `file:///path` or `file://localhost/path`. Another host's
-                // file is not ours to take, and without this check
-                // `file://host/home/a` became the relative path `host/home/a`.
-                let path = l
-                    .strip_prefix("file://")
-                    .map(|p| p.strip_prefix("localhost").unwrap_or(p))
-                    .filter(|p| p.starts_with('/'));
-                if let Some(p) = path {
-                    paths.push(PathBuf::from(percent_decode(p)));
-                }
-            }
-        }
-    }
+    let cut = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|s| s.trim() == "cut");
+    let paths = uri::paths_of_uri_list(text);
     (!paths.is_empty()).then_some((cut, paths))
-}
-
-/// Путь → адрес `file://` (всё, кроме букв, цифр и `/-._~`, — `%XX`).
-pub(crate) fn percent_encode(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mimshel_core::uri::{percent_decode, percent_encode};
 
     #[test]
     fn thunar_and_uri_list() {

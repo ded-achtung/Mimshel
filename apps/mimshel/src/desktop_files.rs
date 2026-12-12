@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use inotify::{Inotify, WatchMask};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mimshel_apps::entry::DesktopEntry;
 use mimshel_desktop::files::{Item, Kind, MimeDb, free_name, scan, trusted_launcher};
@@ -373,10 +373,10 @@ fn rename_on_disk(path: &Path, target: PathBuf, new: &str) -> Result<PathBuf, St
 /// «имя 2».
 pub fn move_into(path: PathBuf, folder: PathBuf) {
     std::thread::spawn(move || {
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let Some(name) = path.file_name() else {
             return;
         };
-        let dest = free_name(&folder, &name);
+        let dest = free_name(&folder, name);
         errors_of(transfer(&[(path, dest)], true));
     });
 }
@@ -577,30 +577,40 @@ pub fn save_places(places: &HashMap<String, Slot>) {
     }
 }
 
+/// Пары «откуда → куда» для переноса в папку `into`: имена не повторяются
+/// (занято — «имя 2»), саму папку в себя не кладём, перенос туда, где файл
+/// уже лежит, — пропускаем.
+pub(super) fn pairs_into(
+    paths: impl Iterator<Item = PathBuf>,
+    into: &Path,
+    moving: bool,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut reserved = HashSet::new();
+    let mut pairs = Vec::new();
+    for src in paths {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        if src == into || into.starts_with(&src) {
+            continue;
+        }
+        if moving && src.parent() == Some(into) {
+            continue;
+        }
+        let dest = mimshel_desktop::files::free_name_reserved(into, name, &reserved);
+        reserved.insert(dest.clone());
+        pairs.push((src, dest));
+    }
+    pairs
+}
+
 /// Paste copied or cut files as one transfer, reserving distinct free names.
 pub fn paste(dir: PathBuf) {
     std::thread::spawn(move || {
         let Some((cut, files)) = platform::clipboard_files() else {
             return;
         };
-        let mut pairs = Vec::new();
-        for src in files {
-            let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            // Cutting back into the same folder is a no-op; copying creates
-            // another item beside the original with a free name.
-            if cut && src.parent() == Some(dir.as_path()) {
-                continue;
-            }
-            let mut dest = free_name(&dir, &name);
-            let mut suffix = 2;
-            while pairs.iter().any(|(_, reserved)| reserved == &dest) {
-                dest = free_name(&dir, &format!("{name} {suffix}"));
-                suffix += 1;
-            }
-            pairs.push((src, dest));
-        }
+        let pairs = pairs_into(files.into_iter(), &dir, cut);
         errors_of(transfer(&pairs, cut));
     });
 }

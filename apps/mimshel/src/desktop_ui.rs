@@ -712,7 +712,7 @@ impl DesktopUi {
         let mut reserved = HashSet::new();
         let mut slot = self.grid.slot_at(x, y);
         for src in paths {
-            let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            let Some(name) = src.file_name() else {
                 continue;
             };
             // Папку саму в себя не кладём.
@@ -723,7 +723,7 @@ impl DesktopUi {
                 // Перемещение на свой стол меняет только положение значка.
                 src.clone()
             } else {
-                mimshel_desktop::files::free_name_reserved(&into, &name, &reserved)
+                mimshel_desktop::files::free_name_reserved(&into, name, &reserved)
             };
             reserved.insert(dest.clone());
             if folder.is_none() {
