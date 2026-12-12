@@ -23,8 +23,8 @@ pub struct TextField {
     text: String,
     /// Позиция курсора в символах (не байтах).
     cursor: usize,
-    /// Выделено от начала до этого символа (0 — ничего).
-    selected: usize,
+    /// Неподвижный конец выделения, в символах. Второй конец — курсор.
+    anchor: Option<usize>,
 }
 
 impl TextField {
@@ -39,7 +39,7 @@ impl TextField {
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
-        self.selected = 0;
+        self.anchor = None;
     }
 
     /// Поле с текстом; выделены первые `select` символов, курсор — после них.
@@ -48,21 +48,54 @@ impl TextField {
         TextField {
             text: text.to_string(),
             cursor: select,
-            selected: select,
+            anchor: (select > 0).then_some(0),
         }
     }
 
-    /// Выделенный текст (от начала).
-    pub fn selection(&self) -> &str {
-        &self.text[..self.byte_index(self.selected)]
+    pub fn before_selection(&self) -> &str {
+        let start = self.cursor.min(self.anchor.unwrap_or(self.cursor));
+        &self.text[..self.byte_index(start)]
     }
 
-    /// Стереть выделенное (курсор — на его место).
-    fn delete_selection(&mut self) {
-        let end = self.byte_index(self.selected);
-        self.text.replace_range(..end, "");
-        self.cursor = 0;
-        self.selected = 0;
+    pub fn selection(&self) -> &str {
+        let Some(anchor) = self.anchor else { return "" };
+        let start = self.byte_index(self.cursor.min(anchor));
+        let end = self.byte_index(self.cursor.max(anchor));
+        &self.text[start..end]
+    }
+
+    pub fn select_all(&mut self) {
+        self.cursor = self.text.chars().count();
+        self.anchor = (self.cursor > 0).then_some(0);
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        let anchor = self.anchor.take().unwrap_or(self.cursor);
+        let start = anchor.min(self.cursor);
+        let range = self.byte_index(start)..self.byte_index(anchor.max(self.cursor));
+        self.text.replace_range(range, text);
+        self.cursor = start + text.chars().count();
+    }
+
+    /// Применяется в полях, которые показывают произвольный диапазон выделения.
+    pub fn key_with_selection(&mut self, k: KeyPress) -> Edit {
+        if k.shift && !k.ctrl && !k.alt && !k.logo {
+            let next = match k.key {
+                Key::Left => self.cursor.saturating_sub(1),
+                Key::Right => (self.cursor + 1).min(self.text.chars().count()),
+                Key::Home => 0,
+                Key::End => self.text.chars().count(),
+                _ => return self.key(k),
+            };
+            if next == self.cursor {
+                return Edit::Ignored;
+            }
+            let anchor = self.anchor.unwrap_or(self.cursor);
+            self.anchor = (anchor != next).then_some(anchor);
+            self.cursor = next;
+            return Edit::Moved;
+        }
+        self.key(k)
     }
 
     /// Текст до курсора — чтобы узнать, где рисовать курсор.
@@ -71,21 +104,34 @@ impl TextField {
     }
 
     pub fn key(&mut self, k: KeyPress) -> Edit {
-        if self.selected > 0 {
+        if let Some(anchor) = self.anchor {
             match k.key {
                 Key::BackSpace | Key::Delete => {
-                    self.delete_selection();
+                    self.insert("");
                     return Edit::Changed;
                 }
-                Key::Char(_) if !k.ctrl && !k.alt && !k.logo => self.delete_selection(),
-                // Как в полях Mac: стрелка влево — в начало выделения,
-                // вправо — в его конец; Home/End — как обычно.
+                Key::Char('w') if k.ctrl => {
+                    self.insert("");
+                    return Edit::Changed;
+                }
                 Key::Left | Key::Right => {
-                    self.cursor = if k.key == Key::Left { 0 } else { self.selected };
-                    self.selected = 0;
+                    self.cursor = if k.key == Key::Left {
+                        self.cursor.min(anchor)
+                    } else {
+                        self.cursor.max(anchor)
+                    };
+                    self.anchor = None;
                     return Edit::Moved;
                 }
-                Key::Home | Key::End => self.selected = 0,
+                Key::Home | Key::End => {
+                    self.cursor = if k.key == Key::Home {
+                        0
+                    } else {
+                        self.text.chars().count()
+                    };
+                    self.anchor = None;
+                    return Edit::Moved;
+                }
                 _ => {}
             }
         }
@@ -126,9 +172,7 @@ impl TextField {
                 Edit::Moved
             }
             Key::Char(c) if !k.ctrl && !k.alt && !k.logo => {
-                let at = self.byte_index(self.cursor);
-                self.text.insert(at, c);
-                self.cursor += 1;
+                self.insert(c.encode_utf8(&mut [0; 4]));
                 Edit::Changed
             }
             _ => Edit::Ignored,
@@ -223,6 +267,31 @@ mod tests {
         assert_eq!(f.selection(), "");
         press(&mut f, "2");
         assert_eq!(f.text(), "отчёт2.pdf");
+    }
+
+    #[test]
+    fn editing_a_range_in_both_directions() {
+        let mut f = TextField::with_text("/дом/кот", 0);
+        let shift = |key| KeyPress {
+            shift: true,
+            ..KeyPress::plain(key)
+        };
+        f.key(KeyPress::plain(Key::End));
+        for _ in 0..3 {
+            f.key_with_selection(shift(Key::Left));
+        }
+        assert_eq!((f.before_selection(), f.selection()), ("/дом/", "кот"));
+        f.insert("ёж");
+        assert_eq!((f.text(), f.before_cursor()), ("/дом/ёж", "/дом/ёж"));
+        f.key_with_selection(shift(Key::Home));
+        assert_eq!(f.selection(), "/дом/ёж");
+        f.key(KeyPress::plain(Key::Left));
+        f.key_with_selection(shift(Key::Right));
+        f.key_with_selection(shift(Key::Right));
+        f.key_with_selection(shift(Key::Left));
+        assert_eq!(f.selection(), "/");
+        f.key(KeyPress::plain(Key::Delete));
+        assert_eq!(f.text(), "дом/ёж");
     }
 
     #[test]

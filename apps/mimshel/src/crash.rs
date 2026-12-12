@@ -241,6 +241,7 @@ pub fn announce_restart(
                 urgency: 2,
                 expire_timeout: 0, // never expires on its own: a crash must be seen
                 transient: false,
+                gauge: None,
             }),
         ),
         None => notify_send(&body, lang),

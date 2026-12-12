@@ -62,6 +62,8 @@ pub struct Notification {
     pub expire_timeout: i32,
     /// Не сохранять в истории.
     pub transient: bool,
+    /// Процент, если отправитель прислал индикатор с подсказкой value.
+    pub gauge: Option<u32>,
 }
 
 /// Что сообщает служба.
@@ -271,6 +273,10 @@ impl Server {
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(1),
             expire_timeout,
+            gauge: hint("value")
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|v| (0..=100).contains(v))
+                .map(|v| v as u32),
             transient: hint("transient")
                 .and_then(|v| bool::try_from(v).ok())
                 .unwrap_or(false),

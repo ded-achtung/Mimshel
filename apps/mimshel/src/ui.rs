@@ -26,6 +26,7 @@ use tiny_skia::Pixmap;
 use crate::desktop_ui::DesktopUi;
 use crate::dock_ui::DockUi;
 use crate::folder_ui::FolderUi;
+use crate::level_osd::LevelOsd;
 use crate::menubar_ui::MenubarUi;
 use crate::notify_ui::NotifyUi;
 use crate::platform::{Display, Event, Key, KeyPress, Popup};
@@ -82,6 +83,7 @@ pub(crate) enum Msg {
     Clock(String, crate::menubar_ui::Today),
     /// Звук, батарея, «Не беспокоить» изменились.
     Sound(Option<mimshel_menubar::status::Sound>),
+    Backlight(Option<u32>),
     Control(mimshel_menubar::Network, Option<bool>),
     Battery(Option<mimshel_menubar::status::Battery>),
     Dnd(bool),
@@ -134,7 +136,11 @@ impl Msg {
             Msg::Tick => "кадр".into(),
             Msg::Trash(_) => "корзина".into(),
             Msg::Clock(..) => "часы".into(),
-            Msg::Sound(_) | Msg::Control(..) | Msg::Battery(_) | Msg::Dnd(_) => "состояние".into(),
+            Msg::Sound(_)
+            | Msg::Backlight(_)
+            | Msg::Control(..)
+            | Msg::Battery(_)
+            | Msg::Dnd(_) => "состояние".into(),
             Msg::Tray(_) => "трей".into(),
             Msg::Bluetooth(_) => "bluetooth".into(),
             Msg::Net(_) | Msg::NetDone(..) => "сеть".into(),
@@ -441,6 +447,12 @@ pub fn run(once: Option<Panel>) -> Result<()> {
     } else {
         None
     };
+    let level_osd = if menubar.is_some() {
+        crate::status::watch_backlight(tx.clone());
+        Some(LevelOsd::new(&platform, config.language)?)
+    } else {
+        None
+    };
     step("строка меню");
     // Свои уведомления — вместо xfce4-notifyd (`MIMSHEL_NOTIFY=1` — для проверки).
     let mut notify = if daemon && (config.notify || mimshel_core::names::flag("NOTIFY")) {
@@ -496,6 +508,7 @@ pub fn run(once: Option<Panel>) -> Result<()> {
         desktop,
         folders,
         menubar,
+        level_osd,
         notify,
         about: crate::about_ui::AboutUi::new(config.language),
         transfers: crate::transfer_ui::TransferUi::new(config.language),
@@ -550,7 +563,17 @@ pub fn run(once: Option<Panel>) -> Result<()> {
             eprintln!("Медленно: {what} — {:?}", t.elapsed());
         }
     };
-    while let Ok(msg) = rx.recv() {
+    loop {
+        let msg = if let Some(deadline) = ui.level_osd.as_ref().and_then(LevelOsd::deadline) {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => Msg::Tick,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(msg) = rx.recv() else { break };
+            msg
+        };
         let t = Instant::now();
         let what = if timing { msg.name() } else { String::new() };
         ui.message(msg)?;
@@ -592,6 +615,7 @@ struct Ui<'a> {
     desktop: Option<DesktopUi>,
     folders: Option<FolderUi>,
     menubar: Option<MenubarUi>,
+    level_osd: Option<LevelOsd>,
     notify: Option<NotifyUi>,
     about: crate::about_ui::AboutUi,
     transfers: crate::transfer_ui::TransferUi,
@@ -742,6 +766,9 @@ impl Ui<'_> {
 
     /// Перерисовать строку меню и док, если в них что-то изменилось.
     fn flush(&mut self) -> Result<()> {
+        if let Some(osd) = &mut self.level_osd {
+            osd.expire(self.platform)?;
+        }
         let timing = mimshel_core::names::flag("TIMING");
         let t = Instant::now();
         self.transfers
@@ -795,6 +822,9 @@ impl Ui<'_> {
         let config = load_config();
         let lang = config.language;
         eprintln!("Reloaded language: {}", lang.name());
+        if let Some(osd) = &mut self.level_osd {
+            osd.language = lang;
+        }
         self.search.set_language(lang);
         self.apps_panel.set_language(lang);
         if let Some(dock) = &mut self.dock {
@@ -884,7 +914,7 @@ impl Ui<'_> {
             // пока док и строка меню разберут появление нового окна.
             Msg::Folder(msg) => match &mut self.folders {
                 Some(folders) => {
-                    folders.message(*msg);
+                    folders.message(self.platform, &mut self.fonts, *msg)?;
                     folders.flush(self.platform, &mut self.fonts, &mut self.icons)
                 }
                 None => Ok(()),
@@ -928,7 +958,13 @@ impl Ui<'_> {
             }
             Msg::Notify(e) => {
                 if let Some(notify) = &mut self.notify {
-                    notify.notify_event(&mut self.icons, e);
+                    if let Some(osd) = &mut self.level_osd
+                        && let Some(value) = notify.take_brightness(&e)
+                    {
+                        osd.backlight(self.platform, &mut self.fonts, Some(value), true)?;
+                    } else {
+                        notify.notify_event(&mut self.icons, e);
+                    }
                 }
                 Ok(())
             }
@@ -948,7 +984,20 @@ impl Ui<'_> {
                 }
                 Ok(())
             }
+            Msg::Backlight(value) => {
+                if let Some(osd) = &mut self.level_osd {
+                    osd.backlight(self.platform, &mut self.fonts, value, false)?;
+                }
+                Ok(())
+            }
             Msg::Sound(sound) => {
+                if let Some(osd) = &mut self.level_osd {
+                    osd.sound(
+                        self.platform,
+                        &mut self.fonts,
+                        sound.as_ref().map(|s| (s.volume, s.muted)),
+                    )?;
+                }
                 if let Some(menubar) = &mut self.menubar {
                     menubar.set_sound(sound);
                 }
@@ -1007,6 +1056,12 @@ impl Ui<'_> {
     }
 
     fn event(&mut self, ev: Event) -> Result<()> {
+        if let Event::Expose { window } = ev
+            && let Some(osd) = &self.level_osd
+            && osd.owns(window)
+        {
+            return osd.repaint(self.platform);
+        }
         // Открыто окно «Поиск» или «Программы» — клавиатура его (оно её и
         // захватило). Иначе нажатия забирали стол или окно папки, если они
         // были активны, и в поиске ничего не набиралось.

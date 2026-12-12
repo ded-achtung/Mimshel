@@ -11,6 +11,7 @@ mod dock_ui;
 mod folder_ui;
 mod guard;
 mod ipc;
+mod level_osd;
 mod lock_ui;
 mod menubar_ui;
 mod notify_ui;

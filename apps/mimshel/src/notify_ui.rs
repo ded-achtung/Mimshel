@@ -124,6 +124,25 @@ impl NotifyUi {
         }
     }
 
+    /// Xfce присылает уровень экрана как обычное уведомление. Когда его
+    /// показывает индикатор оболочки, второй баннер и запись в истории не нужны.
+    pub fn take_brightness(&self, event: &NotifyEvent) -> Option<u32> {
+        let NotifyEvent::Show(n) = event else {
+            return None;
+        };
+        if n.app_name != "xfce4-power-manager"
+            || !matches!(
+                n.app_icon.as_str(),
+                "display-brightness" | "display-brightness-symbolic"
+            )
+        {
+            return None;
+        }
+        let percent = n.gauge?;
+        self.server.closed(n.id, CloseReason::Expired);
+        Some(percent)
+    }
+
     pub fn notify_event(&mut self, icons: &mut Icons, e: NotifyEvent) {
         match e {
             NotifyEvent::Show(n) => {

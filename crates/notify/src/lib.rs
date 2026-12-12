@@ -643,6 +643,7 @@ mod tests {
             urgency: 1,
             expire_timeout: -1,
             transient: false,
+            gauge: None,
         }
     }
 

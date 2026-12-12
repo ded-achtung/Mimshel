@@ -51,6 +51,48 @@ fn within_counted<T: Send + 'static>(
     rx.recv_timeout(limit).ok()
 }
 
+/// A file is revealed in its parent; keep the entry name even for symlinks.
+pub struct Address {
+    pub dir: std::path::PathBuf,
+    pub file: Option<std::path::PathBuf>,
+}
+
+pub fn resolve_address(path: std::path::PathBuf) -> Result<Address, std::io::ErrorKind> {
+    use std::{
+        fs,
+        io::{self, ErrorKind},
+    };
+    within(QUICK, move || -> io::Result<Address> {
+        let entry = fs::symlink_metadata(&path)?;
+        let directory = if entry.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(target) => target.is_dir(),
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            }
+        } else {
+            entry.is_dir()
+        };
+        let parent = if directory {
+            path.as_path()
+        } else {
+            path.parent().ok_or(ErrorKind::NotFound)?
+        };
+        let dir = parent.canonicalize()?;
+        // Both listing and traversal must be possible, including on an ACL mount.
+        fs::read_dir(&dir)?;
+        fs::metadata(dir.join("."))?;
+        let file = if directory {
+            None
+        } else {
+            Some(dir.join(path.file_name().ok_or(ErrorKind::NotFound)?))
+        };
+        Ok(Address { dir, file })
+    })
+    .ok_or(ErrorKind::TimedOut)?
+    .map_err(|e| e.kind())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

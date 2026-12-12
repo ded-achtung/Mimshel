@@ -48,7 +48,7 @@ const PANEL_PLUGINS: &[&str] = &[
 ];
 const SESSION: &str = "/sessions/Failsafe";
 /// Наблюдатели службы (см. `apps/mimshel/src/status.rs`).
-const WATCHERS: &str = r"^(pactl subscribe|udevadm monitor --kernel --subsystem-match=power_supply|xfconf-query -c xfce4-notifyd -m)";
+const WATCHERS: &str = r"^(pactl subscribe|udevadm monitor --kernel --subsystem-match=(power_supply|backlight)|xfconf-query -c xfce4-notifyd -m)";
 
 /// A text of a check: a key of the language table and what goes into its
 /// `{0}`, `{1}`… places; or words that are the same in every language (a

@@ -419,6 +419,19 @@ fn watcher_command(program: &str) -> Command {
     }
 }
 
+pub fn watch_backlight(tx: Sender<Msg>) {
+    if read_backlight().is_some() {
+        watch(
+            "udevadm",
+            &["monitor", "--kernel", "--subsystem-match=backlight"],
+            |line| line.starts_with("KERNEL["),
+            || read_backlight().map(|b| b.percent()),
+            Msg::Backlight,
+            tx,
+        );
+    }
+}
+
 pub fn watch_sound(tx: Sender<Msg>) {
     watch(
         "pactl",

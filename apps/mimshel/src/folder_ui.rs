@@ -9,14 +9,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use mimshel_core::config::Config;
 use mimshel_desktop::files::{Item, Kind, MimeDb, scan, scan_with};
 use mimshel_desktop::rename_box::{RenameBox, RenameResult};
-use mimshel_folder::view::Layout;
 use mimshel_folder::view::{DEFAULT_SIZE, MIN_SIZE};
+use mimshel_folder::view::{Hit, Layout};
 use mimshel_folder::{Action, FolderView, Place};
 use mimshel_icons::Icons;
 use mimshel_text::Fonts;
@@ -38,6 +38,11 @@ const POLL: Duration = Duration::from_millis(250);
 
 /// Что приходит окнам папок из потоков.
 pub enum FolderMsg {
+    AddressChecked {
+        window: u32,
+        request: u64,
+        result: std::result::Result<mimshel_folder::disk::Address, std::io::ErrorKind>,
+    },
     /// Список файлов папки `dir` окна `window` (сразу и после перемен).
     Files {
         window: u32,
@@ -65,6 +70,9 @@ enum Command {
     OpenWindow,
     Rename,
     Copy,
+    CopyPath,
+    CopyField,
+    PasteField,
     Cut,
     Trash,
     NewFolder,
@@ -73,9 +81,15 @@ enum Command {
     Terminal,
 }
 
+struct PendingPaste {
+    text: Receiver<Option<String>>,
+    keys: Vec<KeyPress>,
+}
+
 struct FolderWindow {
     win: AppWindow,
     view: FolderView,
+    paste: Option<PendingPaste>,
     /// Остановить поток слежения за нынешней папкой.
     stop: Arc<AtomicBool>,
     dirty: bool,
@@ -223,6 +237,7 @@ impl FolderUi {
             stop,
             dirty: true,
             opened: Some(opened),
+            paste: None,
         });
         Ok(())
     }
@@ -266,8 +281,18 @@ impl FolderUi {
         }
     }
 
-    pub fn message(&mut self, msg: FolderMsg) {
+    pub fn message(&mut self, d: &Display, fonts: &mut Fonts, msg: FolderMsg) -> Result<()> {
         match msg {
+            FolderMsg::AddressChecked {
+                window,
+                request,
+                result,
+            } => {
+                if let Some(w) = self.find(window) {
+                    let action = w.view.address_checked(request, result);
+                    self.act(d, fonts, window, action)?;
+                }
+            }
             FolderMsg::Places => {
                 self.update_places();
                 scan_phones(self.tx.clone());
@@ -309,6 +334,7 @@ impl FolderUi {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn event(&mut self, d: &Display, fonts: &mut Fonts, ev: Event) -> Result<()> {
@@ -350,6 +376,9 @@ impl FolderUi {
             } => {
                 let (ctrl, shift) = d.modifiers();
                 if let Some(w) = self.find(window) {
+                    if matches!(button, 1 | 3) {
+                        w.paste = None;
+                    }
                     let action = w
                         .view
                         .press(f32::from(x), f32::from(y), button, ctrl, shift);
@@ -369,11 +398,8 @@ impl FolderUi {
                 }
             }
             Event::Key(k) => {
-                if let Some(window) = d.active_window().filter(|&w| self.own(w))
-                    && let Some(w) = self.find(window)
-                {
-                    let action = w.view.key(k);
-                    self.act(d, fonts, window, action)?;
+                if let Some(window) = d.active_window().filter(|&w| self.own(w)) {
+                    self.key(d, fonts, window, k)?;
                 }
             }
             Event::DropHover { window, x, y } => {
@@ -404,6 +430,19 @@ impl FolderUi {
     }
 
     /// Выполнить то, что попросил вид окна `window`.
+    fn key(&mut self, d: &Display, fonts: &mut Fonts, window: u32, key: KeyPress) -> Result<()> {
+        let Some(w) = self.find(window) else {
+            return Ok(());
+        };
+        // Preserve the order of Ctrl+V and Enter while the clipboard owner replies.
+        if let Some(paste) = &mut w.paste {
+            paste.keys.push(key);
+            return Ok(());
+        }
+        let action = w.view.key(key);
+        self.act(d, fonts, window, action)
+    }
+
     fn act(&mut self, d: &Display, fonts: &mut Fonts, window: u32, action: Action) -> Result<()> {
         let Some(w) = self.find(window) else {
             return Ok(());
@@ -418,6 +457,7 @@ impl FolderUi {
             // Новая папка или показ скрытых: прежнее слежение — остановить,
             // новое — начать.
             Action::Load | Action::ToggleHidden => {
+                w.paste = None;
                 w.stop.store(true, Ordering::Relaxed);
                 w.stop = Arc::new(AtomicBool::new(false));
                 w.win.set_title(d, &w.view.title())?;
@@ -459,14 +499,14 @@ impl FolderUi {
                     desktop_files::open(item);
                 }
             }
-            Action::Menu { x, y, on_item } => {
+            Action::Menu { x, y, target } => {
                 w.dirty = true;
                 let origin = w.win.origin(d).unwrap_or((0, 0));
                 let at = (
                     origin.0.saturating_add(x as i16),
                     origin.1.saturating_add(y as i16),
                 );
-                self.open_menu(d, fonts, window, at, on_item)?;
+                self.open_menu(d, fonts, window, at, target)?;
             }
             Action::DragStart => {
                 let paths: Vec<PathBuf> = w
@@ -487,6 +527,33 @@ impl FolderUi {
             Action::Drop { x, y } => self.drag_drop(d, window, x, y)?,
             Action::Rename(path) => self.rename_start = Some((window, path)),
             Action::Trash(paths) => trash(&paths),
+            Action::CheckAddress { request, path } => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let result = mimshel_folder::disk::resolve_address(path);
+                    let _ = tx.send(Msg::Folder(Box::new(FolderMsg::AddressChecked {
+                        window,
+                        request,
+                        result,
+                    })));
+                });
+            }
+            Action::CopyText(text) => {
+                platform::copy_text(text, false);
+                w.dirty = true;
+            }
+            Action::PasteText => {
+                let (tx, text) = mpsc::channel();
+                w.paste = Some(PendingPaste {
+                    text,
+                    keys: Vec::new(),
+                });
+                let wake = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(platform::clipboard_text(false));
+                    let _ = wake.send(Msg::Tick);
+                });
+            }
             Action::Copy(paths) => platform::copy_files(paths, false),
             Action::Cut(paths) => platform::copy_files(paths, true),
             Action::Paste => desktop_files::paste(w.view.dir().to_path_buf()),
@@ -635,7 +702,7 @@ impl FolderUi {
         fonts: &mut Fonts,
         window: u32,
         (x, y): (i16, i16),
-        on_item: bool,
+        target: Hit,
     ) -> Result<()> {
         let entry = |label: &str, command, separator_before| MenuEntry {
             label: label.to_string(),
@@ -650,7 +717,25 @@ impl FolderUi {
             .iter()
             .find(|w| w.win.id() == window)
             .is_some_and(|w| w.view.selected_items().len() == 1);
-        let entries = if on_item {
+        let copy_path = entry(
+            mimshel_core::i18n::t(self.language, "folder.copy_path"),
+            Command::CopyPath,
+            false,
+        );
+        let entries = if target == Hit::PathField {
+            vec![
+                entry(
+                    mimshel_core::i18n::t(self.language, "folder.copy"),
+                    Command::CopyField,
+                    false,
+                ),
+                entry(
+                    mimshel_core::i18n::t(self.language, "folder.paste"),
+                    Command::PasteField,
+                    false,
+                ),
+            ]
+        } else if matches!(target, Hit::Item(_)) {
             let mut e = vec![
                 entry(
                     mimshel_core::i18n::t(self.language, "folder.open"),
@@ -675,6 +760,7 @@ impl FolderUi {
                 Command::Copy,
                 true,
             ));
+            e.push(copy_path);
             e.push(entry(
                 mimshel_core::i18n::t(self.language, "folder.cut"),
                 Command::Cut,
@@ -703,6 +789,7 @@ impl FolderUi {
                     Command::Paste,
                     true,
                 ),
+                copy_path,
                 entry(
                     mimshel_core::i18n::t(self.language, "folder.open_terminal_here"),
                     Command::Terminal,
@@ -787,6 +874,26 @@ impl FolderUi {
                 if let [path] = &paths[..] {
                     self.rename_start = Some((window, path.clone()));
                 }
+            }
+            Command::CopyPath => {
+                let action = w.view.copy_paths();
+                self.act(d, fonts, window, action)?;
+            }
+            Command::CopyField | Command::PasteField => {
+                let c = if command == Command::CopyField {
+                    'c'
+                } else {
+                    'v'
+                };
+                self.key(
+                    d,
+                    fonts,
+                    window,
+                    KeyPress {
+                        ctrl: true,
+                        ..KeyPress::plain(Key::Char(c))
+                    },
+                )?;
             }
             Command::Copy => platform::copy_files(paths, false),
             Command::Cut => platform::copy_files(paths, true),
@@ -905,6 +1012,26 @@ impl FolderUi {
     }
 
     pub fn flush(&mut self, d: &Display, fonts: &mut Fonts, icons: &mut Icons) -> Result<()> {
+        let mut replay = Vec::new();
+        for w in &mut self.windows {
+            let Some(paste) = &w.paste else { continue };
+            let text = match paste.text.try_recv() {
+                Ok(text) => text,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            if let Some(text) = text {
+                w.dirty |= w.view.paste_text(&text);
+            }
+            if let Some(done) = w.paste.take() {
+                replay.push((w.win.id(), done.keys));
+            }
+        }
+        for (window, keys) in replay {
+            for key in keys {
+                self.key(d, fonts, window, key)?;
+            }
+        }
         if let Some((window, path)) = self.open_phone.take()
             && let Some(w) = self.find(window)
             && w.view.navigate(path) == Action::Load

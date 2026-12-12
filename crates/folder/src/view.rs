@@ -160,7 +160,7 @@ pub enum Action {
     Menu {
         x: f32,
         y: f32,
-        on_item: bool,
+        target: Hit,
     },
     /// Начали тащить выделенные значки; дальше — где указатель и где
     /// отпустили (в точках окна).
@@ -178,6 +178,12 @@ pub enum Action {
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
     Paste,
+    CopyText(String),
+    PasteText,
+    CheckAddress {
+        request: u64,
+        path: PathBuf,
+    },
     NewFolder,
     NewWindow,
     Close,
@@ -197,6 +203,13 @@ enum Input {
     /// Поиск в папке (Ctrl+F или кнопка поиска): показываются только файлы,
     /// в имени которых есть набранное.
     Search,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressState {
+    Editing,
+    Checking(u64),
+    Error(&'static str),
 }
 
 /// Нажатие кнопки мыши на значке.
@@ -248,6 +261,8 @@ pub struct FolderView {
     show_hidden: bool,
     /// Строка вверху: что вводят и поле; текст поиска остаётся и после ввода.
     input: Option<(Input, TextField)>,
+    address_state: AddressState,
+    next_request: u64,
     search: String,
     last_click: Option<(usize, Instant)>,
     typed: String,
@@ -293,6 +308,8 @@ impl FolderView {
             free: None,
             show_hidden: false,
             input: None,
+            address_state: AddressState::Editing,
+            next_request: 0,
             search: String::new(),
             last_click: None,
             typed: String::new(),
@@ -489,6 +506,7 @@ impl FolderView {
         self.pending_select = None;
         self.hover = Hit::Nothing;
         self.input = None;
+        self.address_state = AddressState::Editing;
         self.search.clear();
     }
 
@@ -806,6 +824,7 @@ impl FolderView {
             }
             Input::Search => TextField::with_text(&self.search, 0),
         };
+        self.address_state = AddressState::Editing;
         self.input = Some((kind, field));
         Action::Redraw
     }
@@ -816,59 +835,169 @@ impl FolderView {
         if s.ends_with('/') { s } else { format!("{s}/") }
     }
 
+    pub fn copy_paths(&self) -> Action {
+        let paths = self.selected_paths();
+        let text = if paths.is_empty() {
+            self.dir.display().to_string()
+        } else {
+            paths
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Action::CopyText(text)
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        let Some((kind, field)) = &mut self.input else {
+            return false;
+        };
+        let text = text.trim_end_matches(['\r', '\n']);
+        if text.is_empty() || text.contains(['\n', '\r', '\0']) {
+            return false;
+        }
+        field.insert(text);
+        self.address_state = AddressState::Editing;
+        if *kind == Input::Search {
+            self.search = field.text().to_owned();
+            self.apply_search();
+        }
+        true
+    }
+
+    /// Перейти в адрес: у файла открыть родительскую папку и выделить его.
+    fn submit_path(&mut self, text: &str) -> Action {
+        let path = if text.starts_with("file://") {
+            mimshel_core::uri::paths_of_uri_list(text)
+                .into_iter()
+                .next()
+        } else if text == "~" {
+            Some(self.home.clone())
+        } else if let Some(suffix) = text.strip_prefix("~/") {
+            Some(self.home.join(suffix))
+        } else {
+            (!text.is_empty()).then(|| self.dir.join(text))
+        };
+        let Some(path) = path else {
+            self.address_state = AddressState::Error("folder.path_invalid");
+            return Action::Redraw;
+        };
+        if matches!(self.address_state, AddressState::Checking(_)) {
+            return Action::Nothing;
+        }
+        self.next_request = self.next_request.wrapping_add(1);
+        self.address_state = AddressState::Checking(self.next_request);
+        Action::CheckAddress {
+            request: self.next_request,
+            path,
+        }
+    }
+
+    pub fn address_checked(
+        &mut self,
+        request: u64,
+        result: Result<crate::disk::Address, std::io::ErrorKind>,
+    ) -> Action {
+        use std::io::ErrorKind;
+        if self.address_state != AddressState::Checking(request) {
+            return Action::Nothing;
+        }
+        let crate::disk::Address { dir, file } = match result {
+            Ok(address) => address,
+            Err(error) => {
+                self.address_state = AddressState::Error(match error {
+                    ErrorKind::NotFound | ErrorKind::NotADirectory => "folder.path_missing",
+                    ErrorKind::PermissionDenied => "folder.path_denied",
+                    ErrorKind::TimedOut => "folder.path_timeout",
+                    _ => "folder.path_failed",
+                });
+                return Action::Redraw;
+            }
+        };
+        self.input = None;
+        self.address_state = AddressState::Editing;
+        let action = self.navigate(dir);
+        if let Some(file) = file {
+            if file
+                .file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
+            {
+                self.show_hidden = true;
+            }
+            self.search.clear();
+            self.select_later(file);
+            return Action::Load;
+        }
+        if action == Action::Nothing {
+            Action::Redraw
+        } else {
+            action
+        }
+    }
+
     /// Клавиша, пока вводят путь или поиск.
     fn input_key(&mut self, k: KeyPress) -> Action {
         let Some((kind, field)) = &mut self.input else {
             return Action::Nothing;
         };
         let kind = *kind;
-        match k.key {
+        let edit = match k.key {
+            Key::Char(c) if k.ctrl && !k.alt && !k.logo => match latin(c) {
+                'l' if kind == Input::Search => return self.start_input(Input::Path),
+                'a' | 'l' => {
+                    field.select_all();
+                    Edit::Moved
+                }
+                'c' if !field.selection().is_empty() => {
+                    return Action::CopyText(field.selection().to_owned());
+                }
+                'x' if !field.selection().is_empty() => {
+                    let text = field.selection().to_owned();
+                    field.insert("");
+                    self.address_state = AddressState::Editing;
+                    if kind == Input::Search {
+                        self.search = field.text().to_owned();
+                        self.apply_search();
+                    }
+                    return Action::CopyText(text);
+                }
+                'v' => {
+                    if matches!(self.address_state, AddressState::Checking(_)) {
+                        self.address_state = AddressState::Editing;
+                    }
+                    return Action::PasteText;
+                }
+                _ => field.key(k),
+            },
             Key::Escape => {
                 self.input = None;
+                self.address_state = AddressState::Editing;
                 if kind == Input::Search && !self.search.is_empty() {
                     self.search.clear();
                     self.apply_search();
                 }
-                Action::Redraw
+                return Action::Redraw;
+            }
+            Key::Return if kind == Input::Path => {
+                let text = field.text().to_owned();
+                return self.submit_path(&text);
             }
             Key::Return => {
-                let text = field.text().trim().to_string();
                 self.input = None;
-                if kind == Input::Search {
-                    return Action::Redraw;
-                }
-                let path = match text.strip_prefix('~') {
-                    Some(rest) => self.home.join(rest.trim_start_matches('/')),
-                    None => PathBuf::from(&text),
-                };
-                // With a limit: a typed path on a share that does not
-                // answer must not freeze the window (and the shell).
-                let folder = crate::disk::within(crate::disk::QUICK, move || {
-                    path.is_dir().then(|| path.canonicalize().unwrap_or(path))
-                })
-                .flatten();
-                if let Some(path) = folder {
-                    match self.navigate(path) {
-                        Action::Nothing => Action::Redraw,
-                        a => a,
-                    }
-                } else {
-                    // Нет такой папки — поле остаётся, путь можно поправить.
-                    let n = text.chars().count();
-                    self.input = Some((kind, TextField::with_text(&text, n)));
-                    Action::Redraw
-                }
+                self.address_state = AddressState::Editing;
+                return Action::Redraw;
             }
-            _ => match field.key(k) {
-                Edit::Changed if kind == Input::Search => {
-                    self.search = field.text().to_string();
-                    self.apply_search();
-                    Action::Redraw
-                }
-                Edit::Changed | Edit::Moved => Action::Redraw,
-                Edit::Ignored => Action::Nothing,
-            },
+            _ => field.key_with_selection(k),
+        };
+        if edit == Edit::Changed {
+            self.address_state = AddressState::Editing;
+            if kind == Input::Search {
+                self.search = field.text().to_owned();
+                self.apply_search();
+            }
         }
+        redraw_if(edit != Edit::Ignored)
     }
 
     // ---- Мышь ----
@@ -912,26 +1041,29 @@ impl FolderView {
         // Щелчок мимо строки ввода: путь — отменить, поиск — оставить.
         if self.input.is_some() && hit != Hit::PathField {
             self.input = None;
+            self.address_state = AddressState::Editing;
         }
         if button == 3 {
             return match hit {
+                Hit::PathField => {
+                    if self.input.is_none() {
+                        self.start_input(if self.search.is_empty() {
+                            Input::Path
+                        } else {
+                            Input::Search
+                        });
+                    }
+                    Action::Menu { x, y, target: hit }
+                }
                 Hit::Item(i) => {
                     if !self.selected.contains(&i) {
                         self.select(Some(i));
                     }
-                    Action::Menu {
-                        x,
-                        y,
-                        on_item: true,
-                    }
+                    Action::Menu { x, y, target: hit }
                 }
                 Hit::Empty => {
                     self.select(None);
-                    Action::Menu {
-                        x,
-                        y,
-                        on_item: false,
-                    }
+                    Action::Menu { x, y, target: hit }
                 }
                 _ => Action::Redraw,
             };
@@ -962,6 +1094,7 @@ impl FolderView {
                     self.start_input(Input::Search)
                 } else {
                     self.input = None;
+                    self.address_state = AddressState::Editing;
                     self.search.clear();
                     self.apply_search();
                     Action::Redraw
@@ -1125,6 +1258,7 @@ impl FolderView {
                     self.select_all();
                     Action::Redraw
                 }
+                'c' if k.shift => self.copy_paths(),
                 'c' if !self.selected.is_empty() => Action::Copy(self.selected_paths()),
                 'x' if !self.selected.is_empty() => Action::Cut(self.selected_paths()),
                 'v' => Action::Paste,
@@ -1332,6 +1466,21 @@ impl FolderView {
         fill(&mut pm, (cx, hf - STATUS_H, cw, STATUS_H), BG);
         fill(&mut pm, (cx, hf - STATUS_H, cw, 1.0), LINE);
         let y = hf - STATUS_H + (STATUS_H - STATUS.line_height()) / 2.0;
+        if let AddressState::Error(key) = self.address_state {
+            let style = Style {
+                color: [255, 174, 160, 255],
+                ..STATUS
+            };
+            fonts.draw(
+                &mut pm,
+                mimshel_core::i18n::t(self.language, key),
+                &style,
+                cx + PAD,
+                y,
+                Some(cw - 2.0 * PAD),
+            );
+            return pm;
+        }
         let mut room = cw - 2.0 * PAD;
         if let Some(free) = self.free_text() {
             let width = fonts.measure(&free, &STATUS);
@@ -1701,6 +1850,13 @@ impl FolderView {
         // Строка пути (или поиска).
         let (fx, fy, fw, fh) = self.field_rect();
         fill_rounded(pm, (fx, fy, fw, fh), 6.0, FIELD_BG);
+        if matches!(self.address_state, AddressState::Error(_)) {
+            fill(
+                pm,
+                (fx + 5.0, fy + fh - 2.0, fw - 10.0, 2.0),
+                [255, 174, 160, 255],
+            );
+        }
         let searching = self
             .input
             .as_ref()
@@ -1793,9 +1949,8 @@ impl SearchInput for Option<(Input, TextField)> {
 /// Поле ввода: текст, выделение и курсор. Длинный текст — виден конец у
 /// курсора.
 fn draw_field(pm: &mut Canvas, fonts: &mut Fonts, field: &TextField, x: f32, y: f32, room: f32) {
-    let text_w = fonts.measure(field.text(), &PATH);
     let cursor_x = fonts.measure(field.before_cursor(), &PATH);
-    let shift = (cursor_x - room + 2.0).clamp(0.0, (text_w - room).max(0.0));
+    let shift = (cursor_x - room + 2.0).max(0.0);
     let Some(mut line) = Canvas::with_scale(
         room.ceil() as u32,
         PATH.line_height().ceil() as u32,
@@ -1805,10 +1960,11 @@ fn draw_field(pm: &mut Canvas, fonts: &mut Fonts, field: &TextField, x: f32, y: 
     };
     let selection = field.selection();
     if !selection.is_empty() {
+        let start = fonts.measure(field.before_selection(), &PATH);
         let sw = fonts.measure(selection, &PATH);
         fill(
             &mut line,
-            (-shift, 0.0, sw, PATH.line_height()),
+            (start - shift, 0.0, sw, PATH.line_height()),
             TEXT_SELECTION,
         );
     }
@@ -2273,6 +2429,13 @@ mod tests {
         assert_eq!(v.selected, [1]);
     }
 
+    fn enter_address(v: &mut FolderView) -> Action {
+        let Action::CheckAddress { request, path } = v.key(KeyPress::plain(Key::Return)) else {
+            panic!("expected an address lookup");
+        };
+        v.address_checked(request, crate::disk::resolve_address(path))
+    }
+
     #[test]
     fn path_and_search_input() {
         let dir = std::env::temp_dir().join(format!("shell-folder-view-{}", std::process::id()));
@@ -2296,14 +2459,14 @@ mod tests {
         for c in dir.join("Внутри").display().to_string().chars() {
             v.key(KeyPress::plain(Key::Char(c)));
         }
-        assert_eq!(v.key(KeyPress::plain(Key::Return)), Action::Load);
+        assert_eq!(enter_address(&mut v), Action::Load);
         assert_eq!(v.dir(), dir.join("Внутри").canonicalize().unwrap());
         // Нет такой папки — поле остаётся.
         v.key(ctrl('l'));
         for c in "/нет/такой".chars() {
             v.key(KeyPress::plain(Key::Char(c)));
         }
-        assert_eq!(v.key(KeyPress::plain(Key::Return)), Action::Redraw);
+        assert_eq!(enter_address(&mut v), Action::Redraw);
         assert!(v.input.is_some());
         assert_eq!(
             v.key(ctrl('h')),
@@ -2314,6 +2477,96 @@ mod tests {
         assert_eq!(v.key(ctrl('h')), Action::ToggleHidden);
         assert!(v.show_hidden());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_clipboard_shortcuts_follow_focus_and_layout() {
+        let ctrl = |c, shift| KeyPress {
+            ctrl: true,
+            shift,
+            ..KeyPress::plain(Key::Char(c))
+        };
+        let mut v = view(2);
+        assert_eq!(v.key(ctrl('С', true)), Action::CopyText("/дом".into()));
+        v.select(Some(1));
+        assert_eq!(
+            v.key(ctrl('с', true)),
+            Action::CopyText("/дом/файл1.txt".into())
+        );
+        assert!(matches!(v.key(ctrl('c', false)), Action::Copy(_)));
+        assert_eq!(v.key(ctrl('v', false)), Action::Paste);
+        v.key(ctrl('l', false));
+        assert_eq!(v.key(ctrl('с', false)), Action::CopyText("/дом/".into()));
+        assert_eq!(v.key(ctrl('м', false)), Action::PasteText);
+        assert!(!v.paste_text("первая\nвторая"));
+        assert!(v.paste_text("/Мои документы/\r\n"));
+        assert!(v.paste_text("текст"));
+        v.key(ctrl('ф', false));
+        assert_eq!(
+            v.key(ctrl('x', false)),
+            Action::CopyText("/Мои документы/текст".into())
+        );
+        assert_eq!(v.input.as_ref().unwrap().1.text(), "");
+    }
+
+    #[test]
+    fn failed_and_stale_address_requests_preserve_the_editor() {
+        use std::io::ErrorKind;
+        let mut v = view(1);
+        v.start_input(Input::Path);
+        v.paste_text("отчёт");
+        for (error, key) in [
+            (ErrorKind::PermissionDenied, "folder.path_denied"),
+            (ErrorKind::NotFound, "folder.path_missing"),
+            (ErrorKind::TimedOut, "folder.path_timeout"),
+        ] {
+            let Action::CheckAddress { request, .. } = v.key(KeyPress::plain(Key::Return)) else {
+                panic!()
+            };
+            assert_eq!(v.key(KeyPress::plain(Key::Return)), Action::Nothing);
+            assert_eq!(v.address_checked(request, Err(error)), Action::Redraw);
+            assert!(matches!(v.address_state, AddressState::Error(k) if k == key));
+            assert_eq!(v.input.as_ref().unwrap().1.text(), "отчёт");
+        }
+        let Action::CheckAddress { request, .. } = v.key(KeyPress::plain(Key::Return)) else {
+            panic!()
+        };
+        v.paste_text("2");
+        assert_eq!(
+            v.address_checked(request, Err(ErrorKind::NotFound)),
+            Action::Nothing
+        );
+        assert!(matches!(v.address_state, AddressState::Editing));
+        assert_eq!(v.input.as_ref().unwrap().1.text(), "отчёт2");
+    }
+
+    #[test]
+    fn pasted_file_uri_and_relative_path_reveal_the_file() {
+        let root = std::env::temp_dir().join(format!("mimshel-path-{}", std::process::id()));
+        let folder = root.join("Моя папка");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(".текст — 1.md");
+        std::fs::write(&file, "").unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let file = file.canonicalize().unwrap();
+        let mut v = view(1);
+        let uri = mimshel_core::uri::uri_list(std::slice::from_ref(&file));
+        for address in [uri.as_str(), ".текст — 1.md"] {
+            v.start_input(Input::Path);
+            assert!(v.paste_text(address));
+            assert_eq!(enter_address(&mut v), Action::Load);
+            assert_eq!(v.dir(), folder);
+            assert!(v.show_hidden());
+            let mut scanned = item(".текст — 1.md", Kind::File);
+            scanned.path = file.clone();
+            v.set_items(vec![scanned]);
+            assert_eq!(v.selected_paths(), [file.clone()]);
+        }
+        v.start_input(Input::Path);
+        assert!(v.paste_text(".."));
+        assert_eq!(enter_address(&mut v), Action::Load);
+        assert_eq!(v.dir(), root.canonicalize().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
