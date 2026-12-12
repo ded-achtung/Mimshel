@@ -6,8 +6,6 @@ use inotify::{Inotify, WatchMask};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -23,8 +21,6 @@ use mimshel_text::Fonts;
 use crate::platform::{Display, Event, Panel, Popup, Property};
 use crate::ui::{Msg, Result};
 
-/// Шаг анимации (~60 кадров в секунду).
-const FRAME: Duration = Duration::from_millis(16);
 /// Насколько сдвинуть мышь с нажатой кнопкой, чтобы клик стал перетаскиванием.
 const DRAG_START: f32 = 6.0;
 /// Сколько держать мышь на значке, чтобы появились миниатюры окон.
@@ -45,8 +41,9 @@ pub struct DockUi {
     /// of them on every title change of a browser tab or a terminal meant
     /// ~5 X round trips and a /proc read per window on the main thread.
     known: HashMap<u32, Option<(mimshel_core::windows::WindowInfo, Option<String>)>>,
-    /// Идёт ли таймер анимации.
-    ticking: Arc<AtomicBool>,
+    frame_due: Option<Instant>,
+    interval: Duration,
+    preview_due: Option<Instant>,
     /// Нужно перерисовать (рисуем в [`DockUi::flush`], один раз на пачку событий).
     dirty: bool,
     /// The dock waits for a new window to draw before sliding away (see
@@ -78,7 +75,6 @@ pub struct DockUi {
     poof: Option<(f32, f32, Instant)>,
     /// Столбцы окна дока, где что-то нарисовано (после прошлого кадра).
     painted: Option<(u32, u32)>,
-    tx: Sender<Msg>,
     terminal: Vec<String>,
     /// The primary monitor (`Display::primary_area`), in points: the dock
     /// sits at its bottom edge. The dock's own coordinates (bar, icons) are
@@ -94,13 +90,16 @@ impl DockUi {
             zoom: config.dock_zoom.map_or(1.0, |p| p as f32 / 100.0),
             hide: config.dock_hide,
         };
+        d.watch_desktop()?;
         let mut ui = DockUi {
             window: d.create_panel("dock")?,
             dock: Dock::new(look, apps, config.dock_apps.clone(), area.2),
             hide: config.dock_hide,
             watched: HashSet::new(),
             known: HashMap::new(),
-            ticking: Arc::new(AtomicBool::new(false)),
+            frame_due: None,
+            interval: d.animation_interval(),
+            preview_due: None,
             dirty: true,
             recheck_at: None,
             menu: None,
@@ -119,7 +118,6 @@ impl DockUi {
             left_at: None,
             poof: None,
             painted: None,
-            tx,
             terminal: crate::ui::terminal_command(config),
             area,
         };
@@ -131,8 +129,7 @@ impl DockUi {
         }
         ui.dock.set_language(config.language);
         ui.dock.set_trash(trash_full());
-        watch_trash(ui.tx.clone());
-        d.watch_desktop()?;
+        watch_trash(tx);
         d.watch_new_windows()?;
         ui.place(d)?;
         ui.window.show(d)?;
@@ -152,6 +149,10 @@ impl DockUi {
 
     /// Hot reload (v2): switch language without restarting the daemon.
     /// The dock is redrawn on the next flush.
+    pub fn set_progress(&mut self, id: String, percent: Option<u8>) {
+        self.dirty |= self.dock.set_progress(id, percent);
+    }
+
     pub fn set_language(&mut self, lang: mimshel_core::i18n::Language) {
         self.dock.set_language(lang);
         self.dirty = true;
@@ -271,7 +272,7 @@ impl DockUi {
                 if self.dock.dragging() {
                     self.dock.drag_to(x, y);
                     // Убрали из дока — на месте значка «облачко» (в том же окне).
-                    if self.dock.drag_removes() {
+                    if self.dock.drag_removes() && mimshel_core::theme::current().motion {
                         self.poof = Some((x, y, now));
                         self.start_ticking();
                     } else {
@@ -292,6 +293,7 @@ impl DockUi {
             Event::Drawn { .. } => self.update_hide(d),
             Event::Configure { window } if d.is_screen(window) => {
                 self.area = d.primary_area();
+                self.interval = d.animation_interval();
                 self.dock.set_screen_width(self.area.2);
                 self.place(d)?;
                 self.update_hide(d);
@@ -346,13 +348,10 @@ impl DockUi {
             Some(key) => {
                 self.hover = Some((key, now));
                 self.left_at = None;
-                self.wake(PREVIEW_CLOSE);
-                self.wake(PREVIEW_DELAY);
             }
             None => {
                 self.hover = None;
                 self.left_at = Some(now);
-                self.wake(PREVIEW_CLOSE);
             }
         }
     }
@@ -375,7 +374,6 @@ impl DockUi {
                 preview.hover = None;
                 self.preview_dirty = true;
                 self.left_at = Some(Instant::now());
-                self.wake(PREVIEW_CLOSE);
             }
             Event::Button {
                 x, y, button: 1, ..
@@ -405,6 +403,9 @@ impl DockUi {
                 .iter()
                 .any(|i| i.key == key && !i.windows.is_empty())
         };
+        // The next hover decision replaces the previous one. Moving over
+        // many icons no longer creates sleeping threads for obsolete timers.
+        self.preview_due = None;
         let want = if busy {
             None
         } else if self.over_preview {
@@ -414,16 +415,23 @@ impl DockUi {
             let waited = current.is_some() || now.duration_since(*since) >= PREVIEW_DELAY;
             if running(key) && waited && !self.preview_blocked {
                 Some(key.clone())
-            } else if now.duration_since(*since) < PREVIEW_CLOSE {
+            } else if current.is_some() && now.duration_since(*since) < PREVIEW_CLOSE {
+                self.preview_due = Some(*since + PREVIEW_CLOSE);
                 // Мышь задела соседний значок по пути к миниатюрам — не сразу.
                 current.clone()
             } else {
+                if !waited && running(key) && !self.preview_blocked {
+                    self.preview_due = Some(*since + PREVIEW_DELAY);
+                }
                 None
             }
         } else if self
             .left_at
             .is_some_and(|t| now.duration_since(t) < PREVIEW_CLOSE)
         {
+            if current.is_some() {
+                self.preview_due = self.left_at.map(|t| t + PREVIEW_CLOSE);
+            }
             current.clone()
         } else {
             None
@@ -504,16 +512,6 @@ impl DockUi {
         self.update_hide(d);
         self.dirty = true;
         Ok(())
-    }
-
-    /// Разбудить службу через `delay` (проверить, не пора ли открыть или
-    /// закрыть миниатюры).
-    fn wake(&self, delay: Duration) {
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(delay + Duration::from_millis(5));
-            let _ = tx.send(Msg::Tick);
-        });
     }
 
     /// Мышь движется с нажатой на значке кнопкой.
@@ -694,19 +692,32 @@ impl DockUi {
         Ok(())
     }
 
-    /// Кадр анимации. Сам кадр рисует [`DockUi::flush`]; если анимация
-    /// закончилась, это будет последний кадр — в конечном положении.
-    pub fn tick(&mut self) {
-        let now = Instant::now();
+    pub fn deadline(&self) -> Option<Instant> {
+        [self.frame_due, self.recheck_at, self.preview_due]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn advance_frame(&mut self, now: Instant) {
+        let Some(due) = self.frame_due.filter(|t| *t <= now) else {
+            return;
+        };
         self.dock.settle(now);
-        if !self.dock.animating(now) && self.poof.is_none() {
-            self.ticking.store(false, Ordering::SeqCst);
-        }
+        self.frame_due = (self.dock.animating(now) || self.poof.is_some()).then(|| {
+            let next = due + self.interval;
+            if next <= now {
+                now + self.interval
+            } else {
+                next
+            }
+        });
         self.dirty = true;
     }
 
     /// Перерисовать, если что-то изменилось.
     pub fn flush(&mut self, d: &Display, fonts: &mut Fonts, icons: &mut Icons) -> Result<()> {
+        self.advance_frame(Instant::now());
         if self.recheck_at.is_some_and(|t| Instant::now() >= t) {
             self.recheck_at = None;
             self.update_hide(d);
@@ -781,27 +792,12 @@ impl DockUi {
             return;
         }
         self.recheck_at = Some(at);
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(left);
-            let _ = tx.send(Msg::Tick);
-        });
     }
 
-    fn start_ticking(&self) {
-        if self.ticking.swap(true, Ordering::SeqCst) {
-            return;
+    fn start_ticking(&mut self) {
+        if self.frame_due.is_none() {
+            self.frame_due = Some(Instant::now() + self.interval);
         }
-        let ticking = self.ticking.clone();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            while ticking.load(Ordering::SeqCst) {
-                std::thread::sleep(FRAME);
-                if tx.send(Msg::Tick).is_err() {
-                    break;
-                }
-            }
-        });
     }
 
     /// Перечитать окна программ.
@@ -878,7 +874,9 @@ impl DockUi {
             return;
         }
         let now = Instant::now();
+        let was_hidden = self.dock.is_hidden();
         self.dock.slide_to(hide, now);
+        self.dirty |= self.dock.is_hidden() != was_hidden;
         if self.dock.animating(now) {
             self.start_ticking();
         }

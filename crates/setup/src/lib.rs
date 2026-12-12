@@ -21,6 +21,7 @@ pub mod report;
 mod sys;
 pub mod terminal;
 pub mod themes;
+pub mod window_keys;
 
 /// Progress output must never abort a restore or trigger the panic reporter
 /// when a reader such as head has already exited.

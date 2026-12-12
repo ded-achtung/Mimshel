@@ -5,6 +5,7 @@
 //! менять громкость — дело службы.
 
 use mimshel_core::input::Key;
+use mimshel_core::theme::current as theme;
 use mimshel_render::Canvas;
 use mimshel_text::{Fonts, Style};
 use mimshel_widgets::shape::{circle, paint, rounded};
@@ -62,27 +63,26 @@ const INSET: f32 = 5.0;
 const TRACK_X0: f32 = 16.0;
 const TRACK_X1: f32 = WIDTH - 16.0;
 
-const BG: [u8; 4] = [0x28, 0x28, 0x28, 0xf0];
-const EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x30];
-const LINE: [u8; 4] = [0xff, 0xff, 0xff, 0x26];
-const HOVER: [u8; 4] = [0x0a, 0x64, 0xd2, 0xff];
-const TRACK: [u8; 4] = [0xff, 0xff, 0xff, 0x30];
-const FILL: [u8; 4] = [0xf2, 0xf2, 0xf2, 0xff];
-
-const TEXT: Style = Style {
-    size: 13.5,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 400,
-};
-const BOLD: Style = Style {
-    weight: 700,
-    ..TEXT
-};
-const DIM: Style = Style {
-    size: 12.0,
-    color: [0xa0, 0xa0, 0xa0, 0xff],
-    weight: 600,
-};
+fn text_style() -> Style {
+    Style {
+        size: 13.5,
+        color: theme().text(),
+        weight: 400,
+    }
+}
+fn bold_style() -> Style {
+    Style {
+        weight: 700,
+        ..text_style()
+    }
+}
+fn dim_style() -> Style {
+    Style {
+        size: 12.0,
+        color: theme().muted(),
+        weight: 600,
+    }
+}
 
 impl SoundPanel {
     pub fn new(sound: Sound) -> SoundPanel {
@@ -266,22 +266,28 @@ impl SoundPanel {
                 );
             }
         };
-        fill(&mut pm, rounded(0.0, 0.0, wf, hf, 8.0), BG);
+        fill(&mut pm, rounded(0.0, 0.0, wf, hf, 8.0), theme().popup());
         if let Some(r) = rounded(0.5, 0.5, wf - 1.0, hf - 1.0, 7.5) {
             let stroke = Stroke {
                 width: 1.0,
                 ..Stroke::default()
             };
-            pm.stroke_path(&r, &paint(EDGE), &stroke, Transform::identity(), None);
+            pm.stroke_path(
+                &r,
+                &paint(theme().line()),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         let line_y = |row: f32, style: &Style| row + ((ROW - style.line_height()) / 2.0).round();
 
         // «Звук» и проценты.
-        let ty = PAD + ((TITLE - BOLD.line_height()) / 2.0).round();
+        let ty = PAD + ((TITLE - bold_style().line_height()) / 2.0).round();
         fonts.draw(
             &mut pm,
             mimshel_core::i18n::t(self.language, "sound.title"),
-            &BOLD,
+            &bold_style(),
             TRACK_X0,
             ty,
             None,
@@ -291,24 +297,24 @@ impl SoundPanel {
         } else {
             format!("{} %", self.sound.volume)
         };
-        let pw = fonts.measure(&pct, &TEXT);
-        fonts.draw(&mut pm, &pct, &TEXT, TRACK_X1 - pw, ty, None);
+        let pw = fonts.measure(&pct, &text_style());
+        fonts.draw(&mut pm, &pct, &text_style(), TRACK_X1 - pw, ty, None);
 
         // Ползунок: дорожка, заполненная часть и кружок (`knob` — его радиус).
         let slider = |pm: &mut Canvas, cy: f32, v: u32, knob: f32| {
             fill(
                 pm,
                 rounded(TRACK_X0, cy - 3.0, TRACK_X1 - TRACK_X0, 6.0, 3.0),
-                TRACK,
+                theme().off(),
             );
             let kx = TRACK_X0 + (TRACK_X1 - TRACK_X0) * v as f32 / 100.0;
             fill(
                 pm,
                 rounded(TRACK_X0, cy - 3.0, (kx - TRACK_X0).max(6.0), 6.0, 3.0),
-                FILL,
+                theme().accent,
             );
             fill(pm, circle(kx, cy, knob + 1.0), [0, 0, 0, 0x40]);
-            fill(pm, circle(kx, cy, knob), FILL);
+            fill(pm, circle(kx, cy, knob), theme().accent);
         };
         let shown = |v: u32, muted: bool| if muted { 0 } else { v };
         slider(
@@ -320,7 +326,7 @@ impl SoundPanel {
 
         let separator = |pm: &mut Canvas, y: f32| {
             if let Some(r) = Rect::from_xywh(INSET + 5.0, y.round(), wf - 2.0 * INSET - 10.0, 1.0) {
-                pm.fill_rect(r, &paint(LINE), Transform::identity(), None);
+                pm.fill_rect(r, &paint(theme().line()), Transform::identity(), None);
             }
         };
         separator(&mut pm, Self::slider_top() + SLIDER + SEPARATOR / 2.0);
@@ -330,9 +336,9 @@ impl SoundPanel {
             fonts.draw(
                 &mut pm,
                 mimshel_core::i18n::t(self.language, "sound.apps"),
-                &DIM,
+                &dim_style(),
                 TRACK_X0,
-                line_y(Self::apps_caption_top(), &DIM),
+                line_y(Self::apps_caption_top(), &dim_style()),
                 None,
             );
             for (i, app) in self.sound.apps.iter().take(MAX_APPS).enumerate() {
@@ -342,21 +348,21 @@ impl SoundPanel {
                 } else {
                     format!("{} %", app.volume)
                 };
-                let pw = fonts.measure(&pct, &TEXT);
+                let pw = fonts.measure(&pct, &text_style());
                 fonts.draw(
                     &mut pm,
                     &pct,
-                    &TEXT,
+                    &text_style(),
                     TRACK_X1 - pw,
-                    line_y(top, &TEXT),
+                    line_y(top, &text_style()),
                     None,
                 );
                 fonts.draw(
                     &mut pm,
                     &app.name,
-                    &TEXT,
+                    &text_style(),
                     TRACK_X0,
-                    line_y(top, &TEXT),
+                    line_y(top, &text_style()),
                     Some(TRACK_X1 - pw - TRACK_X0 - 8.0),
                 );
                 slider(
@@ -372,9 +378,9 @@ impl SoundPanel {
         fonts.draw(
             &mut pm,
             mimshel_core::i18n::t(self.language, "sound.output"),
-            &DIM,
+            &dim_style(),
             TRACK_X0,
-            line_y(self.caption_top(), &DIM),
+            line_y(self.caption_top(), &dim_style()),
             None,
         );
 
@@ -385,7 +391,11 @@ impl SoundPanel {
                    hover: bool,
                    checked: bool| {
             if hover {
-                fill(pm, rounded(INSET, top, wf - 2.0 * INSET, ROW, 4.0), HOVER);
+                fill(
+                    pm,
+                    rounded(INSET, top, wf - 2.0 * INSET, ROW, 4.0),
+                    theme().selected(),
+                );
             }
             if checked {
                 check(pm, 11.0, top + ROW / 2.0);
@@ -393,9 +403,9 @@ impl SoundPanel {
             fonts.draw(
                 pm,
                 text,
-                &TEXT,
+                &text_style(),
                 LEFT,
-                line_y(top, &TEXT),
+                line_y(top, &text_style()),
                 Some(wf - LEFT - 10.0),
             );
         };
@@ -439,7 +449,7 @@ fn check(pm: &mut Canvas, x: f32, y: f32) {
     };
     pm.stroke_path(
         &path,
-        &paint(TEXT.color),
+        &paint(text_style().color),
         &stroke,
         Transform::identity(),
         None,
@@ -533,13 +543,21 @@ mod tests {
         let p = panel();
         let pm = p.render(&mut fonts);
         assert_eq!((pm.width(), pm.height()), p.size());
-        // Заполненная часть дорожки (40 %) светлая, дальше — тёмная.
+        // The filled part uses the accent, the rest uses the track color.
         let cy = (SoundPanel::slider_top() + SLIDER / 2.0) as u32;
         let at = |pct: f32| {
             pm.pixel((TRACK_X0 + (TRACK_X1 - TRACK_X0) * pct) as u32, cy)
                 .unwrap()
         };
-        assert!(at(0.2).red() > 200);
-        assert!(at(0.8).red() < 120);
+        assert_eq!(
+            [
+                at(0.2).red(),
+                at(0.2).green(),
+                at(0.2).blue(),
+                at(0.2).alpha()
+            ],
+            theme().accent
+        );
+        assert_ne!(at(0.8), at(0.2));
     }
 }

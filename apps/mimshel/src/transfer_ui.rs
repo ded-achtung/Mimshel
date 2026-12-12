@@ -42,6 +42,19 @@ impl TransferUi {
         self.dirty = true;
     }
 
+    pub fn percent(&self) -> Option<u8> {
+        let mut available = self
+            .rows
+            .iter()
+            .filter(|(_, r)| r.total.is_some())
+            .peekable();
+        available.peek()?;
+        let (sum, n) = available.fold((0.0, 0usize), |(sum, n), (_, r)| {
+            (sum + r.fraction(), n + 1)
+        });
+        Some((sum * 100.0 / n as f64).round() as u8)
+    }
+
     pub fn tick(&mut self, d: &Display) -> Result<()> {
         self.jobs.retain(|job| job.snapshot().phase != Phase::Done);
         self.rows = self

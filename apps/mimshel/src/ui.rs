@@ -119,6 +119,7 @@ pub(crate) enum Msg {
     About(Box<mimshel_setup::actions::About>),
     TransferStarted(crate::transfer_job::Handle),
     TransferTick,
+    Progress(String, Option<u8>),
     /// Перенос брошенных файлов закончен — сообщить источнику (XDND).
     DropFinished {
         ticket: u64,
@@ -152,7 +153,9 @@ impl Msg {
             Msg::OpenFolder(_) => "открыть папку".into(),
             Msg::Reload => "перезагрузка настроек".into(),
             Msg::ShowAbout | Msg::About(_) => "об этом компьютере".into(),
-            Msg::TransferStarted(_) | Msg::TransferTick => "transfer progress".into(),
+            Msg::Progress(..) | Msg::TransferStarted(_) | Msg::TransferTick => {
+                "transfer progress".into()
+            }
             Msg::DropFinished { .. } => "перенос".into(),
         }
     }
@@ -296,6 +299,7 @@ pub fn app_settings(config: &Config) -> Settings {
 /// Масштаб для крупных экранов — до создания окон: из настроек, при «auto» —
 /// по DPI системы. `MIMSHEL_SCALE` — задать для проверки, не трогая настройки.
 pub(crate) fn set_scale(config: &Config) {
+    mimshel_core::theme::apply(config);
     let forced = mimshel_core::names::env("SCALE")
         .and_then(|v| v.into_string().ok())
         .and_then(|v| v.replace(',', ".").parse::<f32>().ok());
@@ -481,6 +485,10 @@ pub fn run(once: Option<Panel>) -> Result<()> {
     }
     // Свой док — только у службы и только если он выбран вместо Plank.
     let dock = if daemon && config.dock {
+        let progress = tx.clone();
+        mimshel_dbus::progress::watch(move |id, value| {
+            progress.send(Msg::Progress(id, value)).is_ok()
+        });
         let dock = DockUi::new(&platform, &config, all_apps, tx.clone())?;
         dock.preload(&mut icons);
         Some(dock)
@@ -493,6 +501,8 @@ pub fn run(once: Option<Panel>) -> Result<()> {
     step("шрифты");
     let (sw, sh) = platform.screen_size();
     let mut ui = Ui {
+        video: daemon.then(crate::video_pause::Controller::default),
+        pause_video: config.pause_video,
         platform: &platform,
         fonts,
         icons,
@@ -516,6 +526,7 @@ pub fn run(once: Option<Panel>) -> Result<()> {
         app_settings: settings,
         config_seen,
     };
+    ui.update_video();
     ui.search.set_language(config.language);
     ui.apps_panel.set_language(config.language);
     ui.flush()?;
@@ -564,7 +575,15 @@ pub fn run(once: Option<Panel>) -> Result<()> {
         }
     };
     loop {
-        let msg = if let Some(deadline) = ui.level_osd.as_ref().and_then(LevelOsd::deadline) {
+        let deadline = ui
+            .level_osd
+            .as_ref()
+            .and_then(LevelOsd::deadline)
+            .into_iter()
+            .chain(ui.dock.as_ref().and_then(DockUi::deadline))
+            .chain(ui.notify.as_ref().and_then(|notify| notify.deadline()))
+            .min();
+        let msg = if let Some(deadline) = deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) => Msg::Tick,
@@ -598,6 +617,8 @@ pub fn run(once: Option<Panel>) -> Result<()> {
 }
 
 struct Ui<'a> {
+    video: Option<crate::video_pause::Controller>,
+    pause_video: bool,
     platform: &'a Display,
     fonts: Fonts,
     icons: Icons,
@@ -820,6 +841,9 @@ impl Ui<'_> {
     fn reload(&mut self) -> Result<()> {
         *self.config_seen.lock().unwrap_or_else(|p| p.into_inner()) = config_mtime();
         let config = load_config();
+        mimshel_core::theme::apply(&config);
+        self.pause_video = config.pause_video;
+        self.update_video();
         let lang = config.language;
         eprintln!("Reloaded language: {}", lang.name());
         if let Some(osd) = &mut self.level_osd {
@@ -841,7 +865,7 @@ impl Ui<'_> {
             desktop.set_language(self.platform, lang, &config.wallpaper);
         }
         if let Some(folders) = &mut self.folders {
-            folders.set_language(self.platform, lang)?;
+            folders.reload(self.platform, &config)?;
         }
         self.about.set_language(lang);
         self.transfers.set_language(lang);
@@ -928,7 +952,19 @@ impl Ui<'_> {
                 self.transfers.started(handle);
                 self.transfers.tick(self.platform)
             }
-            Msg::TransferTick => self.transfers.tick(self.platform),
+            Msg::TransferTick => {
+                self.transfers.tick(self.platform)?;
+                if let Some(dock) = &mut self.dock {
+                    dock.set_progress("mimshel-folder.desktop".into(), self.transfers.percent());
+                }
+                Ok(())
+            }
+            Msg::Progress(id, value) => {
+                if let Some(dock) = &mut self.dock {
+                    dock.set_progress(id, value)
+                }
+                Ok(())
+            }
             Msg::OpenFolder(path) => match &mut self.folders {
                 Some(folders) => folders.open(self.platform, path),
                 // Свой Проводник выключен — прежний (Thunar).
@@ -948,9 +984,6 @@ impl Ui<'_> {
                 self.event(ev)
             }
             Msg::Tick => {
-                if let Some(dock) = &mut self.dock {
-                    dock.tick();
-                }
                 if let Some(notify) = &mut self.notify {
                     notify.tick();
                 }
@@ -1055,7 +1088,23 @@ impl Ui<'_> {
         }
     }
 
+    fn update_video(&mut self) {
+        if let Some(video) = &mut self.video {
+            video.update(self.pause_video && self.platform.active_fullscreen())
+        }
+    }
+
     fn event(&mut self, ev: Event) -> Result<()> {
+        use crate::platform::Property;
+        if matches!(
+            ev,
+            Event::Property {
+                what: Property::ActiveWindow | Property::State,
+                ..
+            }
+        ) {
+            self.update_video();
+        }
         if let Event::Expose { window } = ev
             && let Some(osd) = &self.level_osd
             && osd.owns(window)

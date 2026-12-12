@@ -183,7 +183,16 @@ pub fn write_setting(key: &str, input: &str) -> Result<String, SetError> {
 /// Whether applying `key` restarts the service (everything but the hot
 /// reload of the language and the wallpaper, and the terminal's settings).
 pub fn restarts_service(key: &str) -> bool {
-    !matches!(key, "look.language" | "look.wallpaper") && !key.starts_with("terminal.")
+    !matches!(
+        key,
+        "look.language"
+            | "look.wallpaper"
+            | "look.appearance"
+            | "look.accent"
+            | "look.motion"
+            | "look.density"
+            | "look.pause_video"
+    ) && !key.starts_with("terminal.")
 }
 
 /// Apply a setting already written by [`write_setting`]; the exit code
@@ -206,7 +215,7 @@ pub fn apply_setting_checked(key: &str) -> Result<(), String> {
     // the setting simply takes effect on the next login. The wallpaper
     // also goes to xfdesktop and the lock screen first, as `apply
     // wallpaper` does.
-    if section == "look" && (name == "language" || name == "wallpaper") {
+    if section == "look" && !restarts_service(key) {
         if name == "wallpaper" {
             mimshel_setup::parts::apply_wallpaper(&load_config());
         }

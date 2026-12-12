@@ -9,6 +9,7 @@ pub mod input;
 pub mod keyboard;
 pub mod names;
 pub mod search;
+pub mod theme;
 pub mod uri;
 pub mod windows;
 

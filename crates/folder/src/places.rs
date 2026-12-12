@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 /// Раздел боковой панели.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
+    Pinned,
     Places,
     Devices,
 }
@@ -21,6 +22,7 @@ impl Section {
 
     pub fn title_lang(self, lang: mimshel_core::i18n::Language) -> &'static str {
         match self {
+            Section::Pinned => mimshel_core::i18n::t(lang, "folder.pinned"),
             Section::Places => mimshel_core::i18n::t(lang, "folder.places"),
             Section::Devices => mimshel_core::i18n::t(lang, "folder.devices"),
         }

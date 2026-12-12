@@ -114,6 +114,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE,
         _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_STATE_HIDDEN,
+        _NET_WM_STATE_FULLSCREEN,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_ABOVE,
@@ -162,7 +163,7 @@ pub struct Display {
     drop: dnd::DropCell,
     /// The monitors as last passed on to the UI (`Display::monitors_changed`):
     /// RandR also sends events when nothing changed for us.
-    monitors_seen: Mutex<Option<windows::MonitorList>>,
+    monitors_seen: Mutex<Option<windows::MonitorState>>,
     /// New program windows that have not drawn yet. See
     /// `Display::watch_new_windows`.
     undrawn: Mutex<HashMap<u32, windows::Undrawn>>,

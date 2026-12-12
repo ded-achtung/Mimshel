@@ -5,6 +5,7 @@
 //! для меню — у службы.
 
 use mimshel_core::input::Key;
+use mimshel_core::theme::current as theme;
 use mimshel_render::Canvas;
 use mimshel_text::{Fonts, Style};
 use tiny_skia::{FillRule, LineCap, LineJoin, PathBuilder, Stroke, Transform};
@@ -60,21 +61,19 @@ const MAX_WIDTH: f32 = 380.0;
 const INSET: f32 = 5.0;
 const RADIUS: f32 = 8.0;
 
-const BG: [u8; 4] = [0x28, 0x28, 0x28, 0xf0];
-const EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x30];
-const LINE: [u8; 4] = [0xff, 0xff, 0xff, 0x26];
-/// Синий цвет выделения macOS.
-const HOVER: [u8; 4] = [0x0a, 0x64, 0xd2, 0xff];
-
-const TEXT: Style = Style {
-    size: 13.5,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 400,
-};
-const DISABLED: Style = Style {
-    color: [0x8a, 0x8a, 0x8a, 0xff],
-    ..TEXT
-};
+fn text_style() -> Style {
+    Style {
+        size: 13.5,
+        color: theme().text(),
+        weight: 400,
+    }
+}
+fn disabled_style() -> Style {
+    Style {
+        color: theme().muted(),
+        ..text_style()
+    }
+}
 /// Отступ пунктов подменю.
 const INDENT: f32 = 14.0;
 
@@ -114,7 +113,7 @@ impl<C: Copy> Menu<C> {
         let text = self
             .entries
             .iter()
-            .map(|e| fonts.measure(&e.label, &TEXT) + if e.indent { INDENT } else { 0.0 })
+            .map(|e| fonts.measure(&e.label, &text_style()) + if e.indent { INDENT } else { 0.0 })
             .fold(0.0, f32::max);
         self.width = (LEFT + text + RIGHT).clamp(MIN_WIDTH, MAX_WIDTH).ceil();
         (self.width as u32, self.height() as u32)
@@ -220,7 +219,7 @@ impl<C: Copy> Menu<C> {
         if let Some(r) = rounded(0.0, 0.0, w, h, RADIUS) {
             pm.fill_path(
                 &r,
-                &paint(BG),
+                &paint(theme().popup()),
                 FillRule::Winding,
                 Transform::identity(),
                 None,
@@ -231,7 +230,13 @@ impl<C: Copy> Menu<C> {
                 width: 1.0,
                 ..Stroke::default()
             };
-            pm.stroke_path(&r, &paint(EDGE), &stroke, Transform::identity(), None);
+            pm.stroke_path(
+                &r,
+                &paint(theme().line()),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         for (i, top) in self.rows() {
             let e = &self.entries[i];
@@ -240,7 +245,7 @@ impl<C: Copy> Menu<C> {
                 if let Some(r) =
                     tiny_skia::Rect::from_xywh(INSET + 5.0, y, w - 2.0 * INSET - 10.0, 1.0)
                 {
-                    pm.fill_rect(r, &paint(LINE), Transform::identity(), None);
+                    pm.fill_rect(r, &paint(theme().line()), Transform::identity(), None);
                 }
             }
             if self.hover == Some(i)
@@ -248,7 +253,7 @@ impl<C: Copy> Menu<C> {
             {
                 pm.fill_path(
                     &r,
-                    &paint(HOVER),
+                    &paint(theme().selected()),
                     FillRule::Winding,
                     Transform::identity(),
                     None,
@@ -258,8 +263,12 @@ impl<C: Copy> Menu<C> {
             if e.checked {
                 check(&mut pm, left - 15.0, top + ROW / 2.0);
             }
-            let ty = top + ((ROW - TEXT.line_height()) / 2.0).round();
-            let style = if e.enabled { TEXT } else { DISABLED };
+            let ty = top + ((ROW - text_style().line_height()) / 2.0).round();
+            let style = if e.enabled {
+                text_style()
+            } else {
+                disabled_style()
+            };
             fonts.draw(&mut pm, &e.label, &style, left, ty, Some(w - left - 8.0));
         }
         pm
@@ -283,7 +292,7 @@ fn check(pm: &mut Canvas, x: f32, y: f32) {
     };
     pm.stroke_path(
         &path,
-        &paint(TEXT.color),
+        &paint(text_style().color),
         &stroke,
         Transform::identity(),
         None,
@@ -386,8 +395,11 @@ mod tests {
         m.hover = Some(0);
         let pm = m.render(&mut fonts);
         assert_eq!((pm.width(), pm.height()), (w, h));
-        // Под указателем — синяя подсветка.
+        // Hovered items share the same selection color as the sidebar.
         let p = pm.pixmap().pixel(w - 12, (PAD + 3.0) as u32).unwrap();
-        assert!(p.blue() > 150 && p.red() < 40, "{p:?}");
+        assert_eq!(
+            [p.red(), p.green(), p.blue(), p.alpha()],
+            theme().selected()
+        );
     }
 }

@@ -255,6 +255,27 @@ fn trash_batches<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<Vec<PathB
     paths.chunks(TRASH_BATCH).map(<[PathBuf]>::to_vec).collect()
 }
 
+pub fn create_async(
+    dir: PathBuf,
+    folder: bool,
+    done: impl FnOnce(Option<PathBuf>) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let path = if folder {
+            new_folder(&dir)
+        } else {
+            new_text_file(&dir)
+        };
+        if path.is_none() {
+            error(mimshel_core::i18n::t(
+                mimshel_core::i18n::language_from_config(),
+                "folder.create_failed",
+            ));
+        }
+        done(path)
+    });
+}
+
 /// Новая папка «Новая папка» (или «Новая папка 2»…). Возвращает путь.
 pub fn new_folder(dir: &Path) -> Option<PathBuf> {
     let path = free_name(

@@ -24,6 +24,7 @@ mod term_ui;
 mod transfer_job;
 mod transfer_ui;
 mod ui;
+mod video_pause;
 
 use mimshel_setup::cli_println as println;
 use std::collections::HashMap;
@@ -83,6 +84,13 @@ const HELP: &str = "\
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "--wallpaper-control") {
+        video_pause::worker();
+        return;
+    }
+    if args.first().is_some_and(|s| s == "snapshot") {
+        ui::set_scale(&ui::load_config());
+    }
     // Any part that fails must leave an understandable trace — install
     // the hook before anything else.
     crash::install(component(&args));

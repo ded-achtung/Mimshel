@@ -16,11 +16,13 @@ use mimshel_core::config::Config;
 use mimshel_desktop::files::{Item, Kind, MimeDb, listing};
 use mimshel_desktop::rename_box::{RenameBox, RenameResult};
 use mimshel_folder::view::{DEFAULT_SIZE, MIN_SIZE};
-use mimshel_folder::view::{Hit, Layout};
+use mimshel_folder::view::{Hit, Layout, Preview};
+mod tasks;
 use mimshel_folder::{Action, FolderView, Place};
 use mimshel_icons::Icons;
 use mimshel_text::Fonts;
 use mimshel_widgets::{Menu, MenuEntry, MenuResult};
+use tasks::Undo;
 
 use crate::desktop_files;
 use crate::platform::{self, AppWindow, Display, DragTarget, Event, Key, KeyPress, Popup};
@@ -38,10 +40,27 @@ const POLL: Duration = Duration::from_millis(250);
 
 /// Что приходит окнам папок из потоков.
 pub enum FolderMsg {
+    Preview {
+        window: u32,
+        generation: u64,
+        path: PathBuf,
+        picture: Preview,
+    },
+    Created {
+        window: u32,
+        watch_id: Arc<AtomicBool>,
+        path: Option<PathBuf>,
+    },
+    Space {
+        window: u32,
+        watch_id: Arc<AtomicBool>,
+        free: Option<u64>,
+    },
     Renamed {
         window: u32,
         path: PathBuf,
         target: Option<PathBuf>,
+        undo: Option<Undo>,
     },
     AddressChecked {
         window: u32,
@@ -55,8 +74,6 @@ pub enum FolderMsg {
         items: Vec<Item>,
         error: Option<std::io::ErrorKind>,
         watch_id: Arc<AtomicBool>,
-        /// Свободное место на диске папки, байт.
-        free: Option<u64>,
     },
     /// Подключили или извлекли диск — перечитать места в боковой панели.
     Places,
@@ -73,6 +90,10 @@ pub enum FolderMsg {
 /// Пункты меню по правому щелчку.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Command {
+    NewTab,
+    TogglePin,
+    Undo,
+    Preview,
     Open,
     OpenWindow,
     Rename,
@@ -94,6 +115,9 @@ struct PendingPaste {
 }
 
 struct FolderWindow {
+    preview_running: bool,
+    generation: u64,
+    undo: Option<Undo>,
     win: AppWindow,
     view: FolderView,
     paste: Option<PendingPaste>,
@@ -113,6 +137,7 @@ struct Drag {
 }
 
 pub struct FolderUi {
+    pinned: Vec<String>,
     last_layout: Layout,
     windows: Vec<FolderWindow>,
     /// Places and disks plus `phones` — what the sidebars show.
@@ -147,9 +172,10 @@ impl FolderUi {
         // Картинка, которую тащат, не заслоняет окно под указателем.
         drag_popup.pass_through(d)?;
         Ok(FolderUi {
+            pinned: config.pinned_folders.clone(),
             last_layout: Layout::Grid,
             windows: Vec::new(),
-            places: mimshel_folder::places_lang(config.language.resolve()),
+            places: tasks::places(config.language, &config.pinned_folders),
             phones: Vec::new(),
             open_phone: None,
             special: mimshel_folder::special_folders(),
@@ -174,7 +200,9 @@ impl FolderUi {
     /// Hot reload (v2): switch language without restarting the daemon.
     /// Places are rebuilt and every open folder window is marked dirty,
     /// so the next flush redraws sidebar, title and status bar.
-    pub fn set_language(&mut self, d: &Display, lang: mimshel_core::i18n::Language) -> Result<()> {
+    pub fn reload(&mut self, d: &Display, config: &Config) -> Result<()> {
+        let lang = config.language;
+        self.pinned.clone_from(&config.pinned_folders);
         self.language = lang;
         self.update_places();
         for w in &mut self.windows {
@@ -240,6 +268,9 @@ impl FolderUi {
         );
         self.windows.push(FolderWindow {
             win,
+            preview_running: false,
+            generation: 0,
+            undo: None,
             view,
             stop,
             dirty: true,
@@ -250,7 +281,7 @@ impl FolderUi {
     }
 
     fn update_places(&mut self) {
-        self.places = mimshel_folder::places_lang(self.language.resolve());
+        self.places = tasks::places(self.language, &self.pinned);
         self.places.extend(self.phones.iter().cloned());
         for w in &mut self.windows {
             if w.view.set_places(self.places.clone()) {
@@ -290,12 +321,53 @@ impl FolderUi {
 
     pub fn message(&mut self, d: &Display, fonts: &mut Fonts, msg: FolderMsg) -> Result<()> {
         match msg {
+            FolderMsg::Preview {
+                window,
+                generation,
+                path,
+                picture,
+            } => {
+                if let Some(w) = self.find(window) {
+                    w.preview_running = false;
+                    if w.generation == generation {
+                        w.view.set_preview(path, picture);
+                    }
+                    w.dirty = true;
+                }
+            }
+            FolderMsg::Created {
+                window,
+                watch_id,
+                path,
+            } => {
+                if self
+                    .find(window)
+                    .is_some_and(|w| Arc::ptr_eq(&w.stop, &watch_id))
+                {
+                    self.created(window, path);
+                }
+            }
+            FolderMsg::Space {
+                window,
+                watch_id,
+                free,
+            } => {
+                if let Some(w) = self.find(window)
+                    && Arc::ptr_eq(&w.stop, &watch_id)
+                {
+                    w.dirty |= w.view.set_free(free);
+                }
+            }
             FolderMsg::Renamed {
                 window,
                 path,
                 target,
+                undo,
             } => {
                 if let Some(w) = self.find(window) {
+                    if target.is_some() {
+                        w.undo = undo;
+                    }
                     w.view.rename_done(&path, target);
                     w.dirty = true;
                 }
@@ -334,7 +406,6 @@ impl FolderUi {
                 items,
                 error,
                 watch_id,
-                free,
             } => {
                 if mimshel_core::names::flag("TIMING")
                     && let Some(w) = self.windows.iter().find(|w| w.win.id() == window)
@@ -348,8 +419,8 @@ impl FolderUi {
                     && w.view.dir() == dir
                     && Arc::ptr_eq(&w.stop, &watch_id)
                 {
+                    w.generation = w.generation.wrapping_add(1);
                     w.view.set_listing(items, error);
-                    w.view.set_free(free);
                     w.dirty = true;
                 }
             }
@@ -468,6 +539,21 @@ impl FolderUi {
             return Ok(());
         };
         match action {
+            Action::TogglePin => {
+                let path = w.view.dir().to_owned();
+                tasks::pin(path, self.tx.clone());
+            }
+            Action::Undo => {
+                if let Some(undo) = w.undo.take() {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(message) = undo.run() {
+                            desktop_files::error(&message)
+                        }
+                        let _ = tx.send(Msg::Tick);
+                    });
+                }
+            }
             Action::Nothing => {}
             Action::Redraw => w.dirty = true,
             Action::LayoutChanged(layout) => {
@@ -579,7 +665,7 @@ impl FolderUi {
             Action::Paste => desktop_files::paste(w.view.dir().to_path_buf()),
             Action::NewFolder => {
                 let dir = w.view.dir().to_path_buf();
-                self.created(window, desktop_files::new_folder(&dir));
+                self.create(window, dir, true);
             }
             Action::NewWindow => {
                 let dir = w.view.dir().to_path_buf();
@@ -594,6 +680,19 @@ impl FolderUi {
     }
 
     /// Создали папку или файл в окне: выделить и сразу поле для имени.
+    fn create(&mut self, window: u32, dir: PathBuf, folder: bool) {
+        let Some(w) = self.find(window) else { return };
+        let watch_id = w.stop.clone();
+        let tx = self.tx.clone();
+        desktop_files::create_async(dir, folder, move |path| {
+            let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Created {
+                window,
+                watch_id,
+                path,
+            })));
+        });
+    }
+
     fn created(&mut self, window: u32, path: Option<PathBuf>) {
         let Some(path) = path else {
             return;
@@ -817,6 +916,28 @@ impl FolderUi {
                 ),
             ]
         };
+        let mut entries = entries;
+        let tr = |k| mimshel_core::i18n::t(self.language, k);
+        if matches!(target, Hit::Item(_)) && one {
+            entries.push(entry(tr("folder.preview"), Command::Preview, true));
+        }
+        if target == Hit::Empty
+            && let Some(w) = self.windows.iter().find(|w| w.win.id() == window)
+        {
+            let pinned = self
+                .places
+                .iter()
+                .any(|p| p.section == mimshel_folder::Section::Pinned && p.path == w.view.dir());
+            entries.push(entry(tr("folder.new_tab"), Command::NewTab, true));
+            entries.push(entry(
+                tr(if pinned { "folder.unpin" } else { "folder.pin" }),
+                Command::TogglePin,
+                false,
+            ));
+            if w.undo.is_some() {
+                entries.push(entry(tr("folder.undo"), Command::Undo, true));
+            }
+        }
         let mut menu = Menu::new("folder".into(), entries);
         let (w, h) = menu.measure(fonts);
         let (sw, sh) = d.screen_size();
@@ -877,6 +998,16 @@ impl FolderUi {
         let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
         let dir = w.view.dir().to_path_buf();
         match command {
+            Command::NewTab => {
+                let a = w.view.new_tab();
+                self.act(d, fonts, window, a)?;
+            }
+            Command::Preview => {
+                let a = w.view.key(KeyPress::plain(Key::Char(' ')));
+                self.act(d, fonts, window, a)?;
+            }
+            Command::TogglePin => self.act(d, fonts, window, Action::TogglePin)?,
+            Command::Undo => self.act(d, fonts, window, Action::Undo)?,
             Command::Open => {
                 let action = w.view.key(KeyPress::plain(Key::Return));
                 self.act(d, fonts, window, action)?;
@@ -918,8 +1049,8 @@ impl FolderUi {
             Command::Copy => platform::copy_files(paths, false),
             Command::Cut => platform::copy_files(paths, true),
             Command::Trash => trash(&paths),
-            Command::NewFolder => self.created(window, desktop_files::new_folder(&dir)),
-            Command::NewTextFile => self.created(window, desktop_files::new_text_file(&dir)),
+            Command::NewFolder => self.create(window, dir, true),
+            Command::NewTextFile => self.create(window, dir, false),
             Command::Paste => desktop_files::paste(dir),
             Command::Terminal => desktop_files::terminal(&self.terminal, &dir),
         }
@@ -964,8 +1095,10 @@ impl FolderUi {
                 self.close_rename(d)?;
                 let tx = self.tx.clone();
                 if desktop_files::rename_async(path.clone(), name, move |path, target| {
+                    let undo = target.as_ref().and_then(|dest| Undo::record(&path, dest));
                     let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Renamed {
                         window,
+                        undo,
                         path,
                         target,
                     })));
@@ -1086,6 +1219,24 @@ impl FolderUi {
         }
         for w in &mut self.windows {
             if std::mem::take(&mut w.dirty) {
+                if !w.preview_running
+                    && let Some(path) = w.view.preview_request()
+                {
+                    w.preview_running = true;
+                    let path = path.to_owned();
+                    let window = w.win.id();
+                    let generation = w.generation;
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let picture = tasks::preview(&path).unwrap_or(Preview::Unavailable);
+                        let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Preview {
+                            window,
+                            generation,
+                            path,
+                            picture,
+                        })));
+                    });
+                }
                 let t = std::time::Instant::now();
                 let frame = w.view.render(fonts, icons);
                 let drawn = t.elapsed();
@@ -1120,13 +1271,28 @@ pub fn snapshot(dir: &Path, file: &str) -> Result<()> {
     let mut icons = Icons::new(&config.icon_theme);
     let mut view = FolderView::new(
         dir.to_path_buf(),
-        mimshel_folder::places_lang(config.language.resolve()),
+        tasks::places(config.language, &config.pinned_folders),
         DEFAULT_SIZE,
     );
     view.set_language(config.language);
     let locale = mimshel_apps::Locale::from_env();
     let scan = listing(dir, &MimeDb::load(), locale.as_ref(), false);
     view.set_listing(scan.items, scan.error);
+    if mimshel_core::names::flag("PREVIEW")
+        && let Some(path) = view
+            .items()
+            .iter()
+            .find(|i| i.kind == Kind::File)
+            .map(|i| i.path.clone())
+    {
+        view.select_later(path.clone());
+        view.set_items(view.items().to_vec());
+        view.key(KeyPress::plain(Key::Char(' ')));
+        view.set_preview(
+            path.clone(),
+            tasks::preview(&path).unwrap_or(Preview::Unavailable),
+        );
+    }
     let start = std::time::Instant::now();
     view.render(&mut fonts, &mut icons);
     eprintln!("Рисование: первый раз {:?}", start.elapsed());
@@ -1459,13 +1625,21 @@ fn watch(
                 items: scan.items,
                 error: scan.error,
                 watch_id: stop.clone(),
-                free: if scan.error.is_none() {
-                    free_space(&dir)
-                } else {
-                    None
-                },
             };
-            tx.send(Msg::Folder(Box::new(msg))).is_ok()
+            if tx.send(Msg::Folder(Box::new(msg))).is_err() {
+                return false;
+            }
+            if scan.error.is_none() && !stop.load(Ordering::Relaxed) {
+                let free = free_space(&dir);
+                return tx
+                    .send(Msg::Folder(Box::new(FolderMsg::Space {
+                        window,
+                        watch_id: stop.clone(),
+                        free,
+                    })))
+                    .is_ok();
+            }
+            true
         };
         let watcher = desktop_files::DirectoryWatch::new(&dir);
         if !send(&tx) {

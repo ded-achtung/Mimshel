@@ -7,6 +7,7 @@
 //! NetworkManager — дело службы.
 
 use mimshel_core::input::Key;
+use mimshel_core::theme::current as theme;
 use mimshel_render::Canvas;
 use mimshel_text::{Fonts, Style};
 use mimshel_widgets::shape::{circle, paint, rounded};
@@ -179,39 +180,41 @@ const MAX_ROWS: usize = 12;
 const SWITCH_W: f32 = 36.0;
 const SWITCH_H: f32 = 20.0;
 
-const BG: [u8; 4] = [0x28, 0x28, 0x28, 0xf0];
-const EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x30];
-const LINE: [u8; 4] = [0xff, 0xff, 0xff, 0x26];
-const HOVER: [u8; 4] = [0x0a, 0x64, 0xd2, 0xff];
-const ON: [u8; 4] = [0x0a, 0x84, 0xff, 0xff];
-const OFF: [u8; 4] = [0xff, 0xff, 0xff, 0x40];
-const BAR_ON: [u8; 4] = [0xf2, 0xf2, 0xf2, 0xff];
-const BAR_OFF: [u8; 4] = [0xff, 0xff, 0xff, 0x38];
 const KNOB: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
 
-const TEXT: Style = Style {
-    size: 13.5,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 400,
-};
-const BOLD: Style = Style {
-    weight: 700,
-    ..TEXT
-};
-const DIM: Style = Style {
-    size: 12.0,
-    color: [0xa0, 0xa0, 0xa0, 0xff],
-    weight: 600,
-};
-const NOTE: Style = Style {
-    size: 12.0,
-    color: [0xa0, 0xa0, 0xa0, 0xff],
-    weight: 400,
-};
-const ERROR: Style = Style {
-    color: [0xff, 0x8a, 0x80, 0xff],
-    ..NOTE
-};
+fn text_style() -> Style {
+    Style {
+        size: 13.5,
+        color: theme().text(),
+        weight: 400,
+    }
+}
+fn bold_style() -> Style {
+    Style {
+        weight: 700,
+        ..text_style()
+    }
+}
+fn dim_style() -> Style {
+    Style {
+        size: 12.0,
+        color: theme().muted(),
+        weight: 600,
+    }
+}
+fn note_style() -> Style {
+    Style {
+        size: 12.0,
+        color: theme().muted(),
+        weight: 400,
+    }
+}
+fn error_style() -> Style {
+    Style {
+        color: theme().error(),
+        ..note_style()
+    }
+}
 
 /// Что где в окошке по высоте — одинаково для мыши и рисования.
 struct Layout {
@@ -386,20 +389,26 @@ impl NetworkPanel {
                 );
             }
         };
-        fill(&mut pm, rounded(0.0, 0.0, wf, hf, 8.0), BG);
+        fill(&mut pm, rounded(0.0, 0.0, wf, hf, 8.0), theme().popup());
         if let Some(r) = rounded(0.5, 0.5, wf - 1.0, hf - 1.0, 7.5) {
             let stroke = Stroke {
                 width: 1.0,
                 ..Stroke::default()
             };
-            pm.stroke_path(&r, &paint(EDGE), &stroke, Transform::identity(), None);
+            pm.stroke_path(
+                &r,
+                &paint(theme().line()),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         let line_y = |top: f32, height: f32, style: &Style| {
             top + ((height - style.line_height()) / 2.0).round()
         };
         let separator = |pm: &mut Canvas, y: f32| {
             if let Some(r) = Rect::from_xywh(INSET + 5.0, y.round(), wf - 2.0 * INSET - 10.0, 1.0) {
-                pm.fill_rect(r, &paint(LINE), Transform::identity(), None);
+                pm.fill_rect(r, &paint(theme().line()), Transform::identity(), None);
             }
         };
         let s = &self.state;
@@ -410,13 +419,20 @@ impl NetworkPanel {
         } else {
             mimshel_core::i18n::t(self.language, "net.network")
         };
-        fonts.draw(&mut pm, title, &BOLD, X0, line_y(PAD, TITLE, &BOLD), None);
+        fonts.draw(
+            &mut pm,
+            title,
+            &bold_style(),
+            X0,
+            line_y(PAD, TITLE, &bold_style()),
+            None,
+        );
         if let Some(on) = s.wifi {
             let (sx, sy) = (X1 - SWITCH_W, PAD + (TITLE - SWITCH_H) / 2.0);
             fill(
                 &mut pm,
                 rounded(sx, sy, SWITCH_W, SWITCH_H, SWITCH_H / 2.0),
-                if on { ON } else { OFF },
+                if on { theme().accent } else { theme().off() },
             );
             let kx = if on {
                 sx + SWITCH_W - SWITCH_H / 2.0
@@ -433,14 +449,21 @@ impl NetworkPanel {
 
         let l = self.layout();
         for &(top, text) in &l.captions {
-            fonts.draw(&mut pm, text, &DIM, X0, line_y(top, CAPTION, &DIM), None);
+            fonts.draw(
+                &mut pm,
+                text,
+                &dim_style(),
+                X0,
+                line_y(top, CAPTION, &dim_style()),
+                None,
+            );
         }
         // Кружок слева: синий — подключено.
         let dot = |pm: &mut Canvas, top: f32, on: bool| {
             fill(
                 pm,
                 circle(X0 + 5.0, top + ROW / 2.0, 5.0),
-                if on { ON } else { OFF },
+                if on { theme().accent } else { theme().off() },
             );
         };
         if let (Some(top), Some((connected, name))) = (l.wired, &s.wired) {
@@ -455,21 +478,21 @@ impl NetworkPanel {
             } else {
                 ""
             };
-            let sw = fonts.measure(status, &NOTE);
+            let sw = fonts.measure(status, &note_style());
             fonts.draw(
                 &mut pm,
                 status,
-                &NOTE,
+                &note_style(),
                 X1 - sw,
-                line_y(top, ROW, &NOTE),
+                line_y(top, ROW, &note_style()),
                 None,
             );
             fonts.draw(
                 &mut pm,
                 label,
-                &TEXT,
+                &text_style(),
                 X0 + 18.0,
-                line_y(top, ROW, &TEXT),
+                line_y(top, ROW, &text_style()),
                 Some(X1 - sw - X0 - 26.0),
             );
         }
@@ -479,7 +502,7 @@ impl NetworkPanel {
                 fill(
                     &mut pm,
                     rounded(INSET, top, wf - 2.0 * INSET, ROW, 4.0),
-                    HOVER,
+                    theme().selected(),
                 );
             }
             dot(&mut pm, top, n.active);
@@ -497,16 +520,20 @@ impl NetworkPanel {
             } else {
                 ""
             };
-            let sw = fonts.measure(status, &NOTE);
+            let sw = fonts.measure(status, &note_style());
             fonts.draw(
                 &mut pm,
                 status,
-                &NOTE,
+                &note_style(),
                 right - sw,
-                line_y(top, ROW, &NOTE),
+                line_y(top, ROW, &note_style()),
                 None,
             );
-            let style = if n.active { &BOLD } else { &TEXT };
+            let style = if n.active {
+                &bold_style()
+            } else {
+                &text_style()
+            };
             fonts.draw(
                 &mut pm,
                 &n.ssid,
@@ -517,15 +544,22 @@ impl NetworkPanel {
             );
         }
         if let Some((top, text)) = l.note {
-            fonts.draw(&mut pm, text, &NOTE, X0, line_y(top, ROW, &NOTE), None);
+            fonts.draw(
+                &mut pm,
+                text,
+                &note_style(),
+                X0,
+                line_y(top, ROW, &note_style()),
+                None,
+            );
         }
         if let (Some(top), Some(err)) = (l.error, &s.error) {
             fonts.draw(
                 &mut pm,
                 err,
-                &ERROR,
+                &error_style(),
                 X0,
-                line_y(top, ROW, &ERROR),
+                line_y(top, ROW, &error_style()),
                 Some(X1 - X0),
             );
         }
@@ -534,15 +568,15 @@ impl NetworkPanel {
             fill(
                 &mut pm,
                 rounded(INSET, l.settings, wf - 2.0 * INSET, ROW, 4.0),
-                HOVER,
+                theme().selected(),
             );
         }
         fonts.draw(
             &mut pm,
             mimshel_core::i18n::t(self.language, "net.settings"),
-            &TEXT,
+            &text_style(),
             X0,
-            line_y(l.settings, ROW, &TEXT),
+            line_y(l.settings, ROW, &text_style()),
             None,
         );
         pm
@@ -562,7 +596,11 @@ fn signal_bars(pm: &mut Canvas, x: f32, bottom: f32, signal: u8) {
         if let Some(r) = rounded(x + k as f32 * 4.5, bottom - h, 3.0, h, 1.0) {
             pm.fill_path(
                 &r,
-                &paint(if k < lit { BAR_ON } else { BAR_OFF }),
+                &paint(if k < lit {
+                    theme().text()
+                } else {
+                    theme().off()
+                }),
                 FillRule::Winding,
                 Transform::identity(),
                 None,
@@ -576,7 +614,7 @@ fn lock(pm: &mut Canvas, x: f32, cy: f32) {
     if let Some(r) = rounded(x, cy - 1.0, 9.0, 7.0, 1.5) {
         pm.fill_path(
             &r,
-            &paint(BAR_ON),
+            &paint(theme().text()),
             FillRule::Winding,
             Transform::identity(),
             None,
@@ -592,7 +630,13 @@ fn lock(pm: &mut Canvas, x: f32, cy: f32) {
             width: 1.5,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &paint(BAR_ON), &stroke, Transform::identity(), None);
+        pm.stroke_path(
+            &path,
+            &paint(theme().text()),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
     }
 }
 

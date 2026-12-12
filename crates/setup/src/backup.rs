@@ -379,6 +379,12 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
         }
         spawn(&["xfce4-screensaver"]);
     }
+    if crate::window_keys::active() {
+        step("убрать добавленные Mimshel сочетания для размещения окон");
+        if !dry {
+            crate::window_keys::set(false).map_err(std::io::Error::other)?;
+        }
+    }
     // Свои сочетания: Mimshel, прежний macos-look или rofi, поставленный нами.
     let ours = [
         paths.shell_bin.display().to_string(),

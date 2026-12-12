@@ -4,6 +4,31 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 
 ## [Unreleased]
 
+### 0.0.8 alpha
+
+- Appearance now offers light and dark colors, four accents, compact spacing
+  and an animation switch. The file manager, settings, dock, popups, on-screen
+  indicators and notifications use the shared colors.
+- In a folder, click an ancestor in the path to go there. Ctrl+L edits the path.
+  Ctrl+D pins or unpins the current folder. Ctrl+T opens a tab. Ctrl+Tab and
+  Ctrl+Shift+Tab switch tabs. Ctrl+W closes the tab or the last window.
+- Press Space to preview the selected text, Markdown, JPEG or PNG file.
+  A preview reads up to 4,096 characters or a bounded image and skips symlinks.
+  Ctrl+Z reverses the last rename in that window if the file is unchanged
+  and its old name is still free.
+- The dock shows window counts, transfer progress and progress from apps
+  using LauncherEntry. Dock animation follows the primary X11 display up to
+  165 Hz. The event loop handles animation and thumbnail timers.
+- Settings now has search (Ctrl+F), links to Xfce shortcuts and autostart,
+  and a Devices page with CPU, memory, GPU, sound input and output and
+  power profiles where supported. Device discovery runs in the background.
+- On Xfwm, enable the optional Keyboard shortcuts to tile windows with
+  Super+arrows and Super+Home, End, Page Up or Page Down. Super+1 through
+  Super+4 select available workspaces. Occupied shortcuts are skipped.
+- On X11, a full-screen foreground window can pause Wallpaper Animator
+  videos through their mpv sockets. Mimshel resumes only the videos it paused.
+  The switch is under Appearance and is enabled by default.
+
 ## [v0.0.7-alpha] — 2026-12-03
 
 The seventh alpha includes a compact file list, live updates to the desktop during file transfers,

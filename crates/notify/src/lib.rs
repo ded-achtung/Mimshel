@@ -3,6 +3,7 @@
 //! текста и кнопки действий; крестик при наведении. Здесь — что показывать,
 //! когда убрать, раскладка и рисование в картинку; окно и время — у службы.
 
+use mimshel_core::theme::current as theme;
 use mimshel_render::Canvas;
 use std::time::{Duration, Instant};
 
@@ -34,31 +35,34 @@ const BUTTON_GAP: f32 = 6.0;
 const CLOSE_R: f32 = 9.0;
 const CLOSE_C: (f32, f32) = (4.0 + CLOSE_R, 4.0 + CLOSE_R);
 
-const BG: [u8; 4] = [0x2c, 0x2c, 0x2e, 0xeb];
-const EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x26];
-const BUTTON: [u8; 4] = [0xff, 0xff, 0xff, 0x1f];
-const BUTTON_HOVER: [u8; 4] = [0xff, 0xff, 0xff, 0x38];
-
-const APP: Style = Style {
-    size: 11.5,
-    color: [0xa8, 0xa8, 0xad, 0xff],
-    weight: 500,
-};
-const TITLE: Style = Style {
-    size: 13.5,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 700,
-};
-const BODY: Style = Style {
-    size: 13.5,
-    color: [0xe6, 0xe6, 0xe6, 0xff],
-    weight: 400,
-};
-const BUTTON_TEXT: Style = Style {
-    size: 12.5,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 500,
-};
+fn app_style() -> Style {
+    Style {
+        size: 11.5,
+        color: theme().muted(),
+        weight: 500,
+    }
+}
+fn title_style() -> Style {
+    Style {
+        size: 13.5,
+        color: theme().text(),
+        weight: 700,
+    }
+}
+fn body_style() -> Style {
+    Style {
+        size: 13.5,
+        color: theme().text(),
+        weight: 400,
+    }
+}
+fn button_text_style() -> Style {
+    Style {
+        size: 12.5,
+        color: theme().text(),
+        weight: 500,
+    }
+}
 
 /// Уведомление на экране (и в истории).
 #[derive(Clone)]
@@ -193,7 +197,7 @@ impl Banners {
 
     /// Строки текста баннера (до двух, по словам).
     fn body_lines(fonts: &mut Fonts, b: &Banner) -> Vec<String> {
-        wrap(fonts, &b.n.body, &BODY, WIDTH - TEXT_X - PAD, 2)
+        wrap(fonts, &b.n.body, &body_style(), WIDTH - TEXT_X - PAD, 2)
     }
 
     fn banner_height(fonts: &mut Fonts, b: &Banner) -> f32 {
@@ -240,7 +244,7 @@ impl Banners {
         let widths: Vec<f32> = b
             .buttons()
             .iter()
-            .map(|(_, label)| fonts.measure(label, &BUTTON_TEXT) + 24.0)
+            .map(|(_, label)| fonts.measure(label, &button_text_style()) + 24.0)
             .collect();
         let row: f32 =
             widths.iter().sum::<f32>() + BUTTON_GAP * widths.len().saturating_sub(1) as f32;
@@ -349,13 +353,19 @@ impl Banners {
                 );
             }
         };
-        fill(pm, rounded(0.0, top, WIDTH, h, RADIUS), BG);
+        fill(pm, rounded(0.0, top, WIDTH, h, RADIUS), theme().popup());
         if let Some(r) = rounded(0.5, top + 0.5, WIDTH - 1.0, h - 1.0, RADIUS - 0.5) {
             let stroke = Stroke {
                 width: 1.0,
                 ..Stroke::default()
             };
-            pm.stroke_path(&r, &paint(EDGE), &stroke, Transform::identity(), None);
+            pm.stroke_path(
+                &r,
+                &paint(theme().line()),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         if let Some(icon) = &b.icon {
             let k = ICON / icon.width().max(icon.height()) as f32;
@@ -370,35 +380,42 @@ impl Banners {
         let mut y = top + PAD - 2.0;
         let age = age_label(self.language, b.shown_at, Instant::now());
         let now = age.as_str();
-        let now_w = fonts.measure(now, &APP);
+        let now_w = fonts.measure(now, &app_style());
         let app = b.n.app_name.to_uppercase();
-        fonts.draw(pm, &app, &APP, TEXT_X, y, Some(text_w - now_w - 8.0));
-        fonts.draw(pm, now, &APP, WIDTH - PAD - now_w, y, None);
+        fonts.draw(
+            pm,
+            &app,
+            &app_style(),
+            TEXT_X,
+            y,
+            Some(text_w - now_w - 8.0),
+        );
+        fonts.draw(pm, now, &app_style(), WIDTH - PAD - now_w, y, None);
         y += 16.0;
         if !b.n.summary.is_empty() {
-            fonts.draw(pm, &b.n.summary, &TITLE, TEXT_X, y, Some(text_w));
+            fonts.draw(pm, &b.n.summary, &title_style(), TEXT_X, y, Some(text_w));
             y += LINE;
         }
         for line in Self::body_lines(fonts, b) {
-            fonts.draw(pm, &line, &BODY, TEXT_X, y, Some(text_w));
+            fonts.draw(pm, &line, &body_style(), TEXT_X, y, Some(text_w));
             y += LINE;
         }
         for (k, &(bx, by, bw)) in Self::button_rects(fonts, b, h).iter().enumerate() {
             let c = if hover && self.hover_button == Some(k) {
-                BUTTON_HOVER
+                theme().line()
             } else {
-                BUTTON
+                theme().hover()
             };
             fill(pm, rounded(bx, top + by, bw, BUTTON_H, 7.0), c);
             let label = &b.buttons()[k].1;
             // Не влезает даже в целый ряд — обрезается «…».
             let room = bw - 16.0;
-            let tw = fonts.measure(label, &BUTTON_TEXT).min(room);
-            let ty = top + by + ((BUTTON_H - BUTTON_TEXT.line_height()) / 2.0).round();
+            let tw = fonts.measure(label, &button_text_style()).min(room);
+            let ty = top + by + ((BUTTON_H - button_text_style().line_height()) / 2.0).round();
             fonts.draw(
                 pm,
                 label,
-                &BUTTON_TEXT,
+                &button_text_style(),
                 bx + (bw - tw) / 2.0,
                 ty,
                 Some(room),
@@ -453,11 +470,13 @@ pub enum CenterHit {
 }
 
 const HEADER: f32 = 38.0;
-const HEADER_TEXT: Style = Style {
-    size: 14.0,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 700,
-};
+fn header_text_style() -> Style {
+    Style {
+        size: 14.0,
+        color: theme().muted(),
+        weight: 700,
+    }
+}
 
 impl Center {
     /// Карточки из истории (иконки подобрала служба), в высоту не больше `max_h`.
@@ -502,7 +521,7 @@ impl Center {
     }
 
     fn clear_rect(&self, fonts: &mut Fonts) -> (f32, f32) {
-        let w = fonts.measure(self.clear_text(), &BUTTON_TEXT) + 24.0;
+        let w = fonts.measure(self.clear_text(), &button_text_style()) + 24.0;
         (WIDTH - PAD - w, w)
     }
 
@@ -543,12 +562,16 @@ impl Center {
             }
         };
         // Заголовок — своей карточкой: панель лежит прямо на обоях.
-        fill(&mut pm, rounded(0.0, 0.0, WIDTH, HEADER, RADIUS), BG);
-        let ty = ((HEADER - HEADER_TEXT.line_height()) / 2.0).round();
+        fill(
+            &mut pm,
+            rounded(0.0, 0.0, WIDTH, HEADER, RADIUS),
+            theme().popup(),
+        );
+        let ty = ((HEADER - header_text_style().line_height()) / 2.0).round();
         fonts.draw(
             &mut pm,
             mimshel_core::i18n::t(self.language, "notify.notifications"),
-            &HEADER_TEXT,
+            &header_text_style(),
             PAD + 2.0,
             ty,
             None,
@@ -556,17 +579,17 @@ impl Center {
         if !self.list.items.is_empty() {
             let (cx, cw) = self.clear_rect(fonts);
             let c = if self.hover_clear {
-                BUTTON_HOVER
+                theme().line()
             } else {
-                BUTTON
+                theme().hover()
             };
             fill(&mut pm, rounded(cx, 7.0, cw, HEADER - 14.0, 7.0), c);
-            let tw = fonts.measure(self.clear_text(), &BUTTON_TEXT);
-            let by = ((HEADER - BUTTON_TEXT.line_height()) / 2.0).round();
+            let tw = fonts.measure(self.clear_text(), &button_text_style());
+            let by = ((HEADER - button_text_style().line_height()) / 2.0).round();
             fonts.draw(
                 &mut pm,
                 self.clear_text(),
-                &BUTTON_TEXT,
+                &button_text_style(),
                 cx + (cw - tw) / 2.0,
                 by,
                 None,
@@ -574,13 +597,17 @@ impl Center {
         }
         let top = HEADER + GAP;
         if self.list.items.is_empty() {
-            fill(&mut pm, rounded(0.0, top, WIDTH, 60.0, RADIUS), BG);
-            let tw = fonts.measure(self.empty_text(), &BODY);
-            let ey = top + ((60.0 - BODY.line_height()) / 2.0).round();
+            fill(
+                &mut pm,
+                rounded(0.0, top, WIDTH, 60.0, RADIUS),
+                theme().popup(),
+            );
+            let tw = fonts.measure(self.empty_text(), &body_style());
+            let ey = top + ((60.0 - body_style().line_height()) / 2.0).round();
             fonts.draw(
                 &mut pm,
                 self.empty_text(),
-                &APP,
+                &app_style(),
                 (WIDTH - tw) / 2.0,
                 ey,
                 None,
@@ -750,8 +777,11 @@ mod tests {
         let width = WIDTH - TEXT_X - PAD;
         for lang in [Language::En, Language::Ru, Language::Zh, Language::ZhTw] {
             for key in ["disk.readonly_windows", "disk.readonly_other"] {
-                let lines = wrap(&mut fonts, t(lang, key), &BODY, width, 3);
-                let widths: Vec<f32> = lines.iter().map(|l| fonts.measure(l, &BODY)).collect();
+                let lines = wrap(&mut fonts, t(lang, key), &body_style(), width, 3);
+                let widths: Vec<f32> = lines
+                    .iter()
+                    .map(|l| fonts.measure(l, &body_style()))
+                    .collect();
                 eprintln!("{lang:?} {key}: {widths:?} of {width}");
                 assert!(
                     lines.len() <= 2 && widths.iter().all(|&w| w <= width),
@@ -762,7 +792,7 @@ mod tests {
             // before the name and fits by itself.
             let title = t(lang, "disk.readonly_title");
             let (head, _) = title.split_once("{name}").unwrap_or((title, ""));
-            let w = fonts.measure(head, &TITLE);
+            let w = fonts.measure(head, &title_style());
             eprintln!("{lang:?} title: {w} of {width}");
             assert!(
                 !head.trim().is_empty() && w <= width * 0.6,
@@ -776,9 +806,9 @@ mod tests {
         let mut fonts = Fonts::new("Inter");
         let long =
             "Файл «отчёт за третий квартал.pdf» загружен в папку Загрузки и готов к открытию";
-        let lines = wrap(&mut fonts, long, &BODY, 200.0, 2);
+        let lines = wrap(&mut fonts, long, &body_style(), 200.0, 2);
         assert_eq!(lines.len(), 2);
-        assert!(fonts.measure(&lines[0], &BODY) <= 200.0);
+        assert!(fonts.measure(&lines[0], &body_style()) <= 200.0);
 
         let now = Instant::now();
         let mut b = Banners::default();

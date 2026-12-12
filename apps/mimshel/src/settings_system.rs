@@ -13,7 +13,7 @@ use mimshel_setup::keyboards::{self, Keyboard};
 
 /// A row of the Displays or Keyboard page (not a config setting).
 pub fn is_system(key: &str) -> bool {
-    key.starts_with("display.") || key.starts_with("keyboard.")
+    key.starts_with("device.") || key.starts_with("display.") || key.starts_with("keyboard.")
 }
 
 /// A refresh rate as the page offers it.
@@ -126,6 +126,10 @@ pub fn values(outputs: &[Output], keyboard: &Keyboard) -> HashMap<String, String
         keyboard.switch.clone().unwrap_or_default(),
     );
     v.insert("keyboard.delay".into(), keyboard.delay.to_string());
+    v.insert(
+        "keyboard.snap".into(),
+        mimshel_setup::window_keys::active().to_string(),
+    );
     v.insert("keyboard.rate".into(), keyboard.rate.to_string());
     v.insert(
         "keyboard.numlock".into(),
@@ -215,6 +219,9 @@ pub fn changed_outputs(outputs: &[Output], key: &str, value: &str) -> Option<Vec
 
 /// A Keyboard page row changed: apply it (Xfce keeps it for the next login).
 pub fn change_keyboard(key: &str, value: &str) -> Result<(), String> {
+    if key == "keyboard.snap" {
+        return mimshel_setup::window_keys::set(value == "true");
+    }
     let mut k = keyboards::current();
     match key {
         "keyboard.add" => {
@@ -241,6 +248,131 @@ pub fn change_keyboard(key: &str, value: &str) -> Result<(), String> {
             None => Err(format!("нет такой настройки: {other}")),
         },
     }
+}
+
+fn output(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("timeout")
+        .args(["-k", "1", "2", program])
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn audio_options(out: &str) -> Vec<(String, String)> {
+    let mut list = Vec::new();
+    let mut name = None;
+    for line in out.lines().map(str::trim) {
+        if let Some(id) = line.strip_prefix("Name: ") {
+            name = Some(id);
+        } else if let Some(description) = line.strip_prefix("Description: ")
+            && let Some(id) = name.take()
+            && !id.ends_with(".monitor")
+            && !id.starts_with('-')
+        {
+            list.push((id.to_string(), description.to_string()));
+        }
+    }
+    list
+}
+
+pub fn devices() -> mimshel_settings::Devices {
+    use std::fs::read_to_string;
+    let mut info = mimshel_settings::Devices::default();
+    if let Ok(data) = read_to_string("/proc/cpuinfo")
+        && let Some(cpu) = data
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|p| p.0.trim() == "model name")
+    {
+        info.hardware.push(("cpu", cpu.1.trim().to_owned()));
+    }
+    if let Ok(data) = read_to_string("/proc/meminfo")
+        && let Some(kb) = data
+            .lines()
+            .find(|line| line.starts_with("MemTotal:"))
+            .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+    {
+        info.hardware
+            .push(("memory", format!("{:.1} GiB", kb as f64 / 1048576.0)));
+    }
+    if let Some(data) = output("lspci", &[]) {
+        for line in data.lines().filter(|l| {
+            l.contains("VGA compatible controller:")
+                || l.contains("3D controller:")
+                || l.contains("Display controller:")
+        }) {
+            if let Some((_, name)) = line.split_once(": ") {
+                info.hardware.push(("gpu", name.to_owned()))
+            }
+        }
+    }
+    for (id, kind, command) in [
+        ("input", "sources", "get-default-source"),
+        ("output", "sinks", "get-default-sink"),
+    ] {
+        if let Some(data) = output("pactl", &["list", kind]) {
+            let options = audio_options(&data);
+            if !options.is_empty()
+                && let Some(value) = output("pactl", &[command])
+            {
+                info.choices.push((id, options));
+                info.values.insert(format!("device.{id}"), value);
+            }
+        }
+    }
+    if let Some(profiles) = output("powerprofilesctl", &["list"]) {
+        let options: Vec<_> = profiles
+            .lines()
+            .map(|l| {
+                l.trim()
+                    .trim_start_matches('*')
+                    .trim()
+                    .trim_end_matches(':')
+            })
+            .filter(|s| matches!(*s, "power-saver" | "balanced" | "performance"))
+            .map(|s| (s.to_owned(), s.to_owned()))
+            .collect();
+        if !options.is_empty()
+            && let Some(active) = output("powerprofilesctl", &["get"])
+        {
+            info.choices.push(("profile", options));
+            info.values.insert("device.profile".into(), active);
+        }
+    }
+    info
+}
+
+pub fn set_device(key: &str, value: &str) -> Result<(), String> {
+    let result = match key {
+        "device.output" if !value.starts_with('-') => output("pactl", &["set-default-sink", value]),
+        "device.input" if !value.starts_with('-') => {
+            output("pactl", &["set-default-source", value])
+        }
+        "device.profile" if matches!(value, "power-saver" | "balanced" | "performance") => {
+            output("powerprofilesctl", &["set", value])
+        }
+        _ => None,
+    };
+    result.map(|_| ()).ok_or_else(|| {
+        t(
+            mimshel_core::i18n::language_from_config(),
+            "settings.device_failed",
+        )
+        .into()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn no_monitor_in_microphone_list() {
+    let list = audio_options(
+        "Name: abc.monitor\n Description: Monitor of HDMI\n Name: usb.2\n Description: USB mic",
+    );
+    assert_eq!(list, vec![("usb.2".into(), "USB mic".into())]);
 }
 
 #[cfg(test)]

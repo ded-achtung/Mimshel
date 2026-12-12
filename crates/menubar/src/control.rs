@@ -6,6 +6,7 @@
 //! мышь и рисование; включать и выключать — дело службы.
 
 use mimshel_core::input::Key;
+use mimshel_core::theme::current as theme;
 use mimshel_icons::Icons;
 use mimshel_render::Canvas;
 use mimshel_text::{Fonts, Style};
@@ -102,25 +103,20 @@ const TILE_R: f32 = 14.0;
 const HIDDEN_TITLE: f32 = 24.0;
 const CELL: f32 = 34.0;
 
-const BG: [u8; 4] = [0x24, 0x24, 0x26, 0xf2];
-const EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x30];
-const TILE: [u8; 4] = [0xff, 0xff, 0xff, 0x14];
-const TILE_HOVER: [u8; 4] = [0xff, 0xff, 0xff, 0x22];
-const ON: [u8; 4] = [0x0a, 0x84, 0xff, 0xff];
-const OFF: [u8; 4] = [0xff, 0xff, 0xff, 0x2e];
-const TRACK: [u8; 4] = [0xff, 0xff, 0xff, 0x30];
-const FILL: [u8; 4] = [0xf2, 0xf2, 0xf2, 0xff];
-
-const NAME: Style = Style {
-    size: 13.0,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 700,
-};
-const STATUS: Style = Style {
-    size: 11.5,
-    color: [0xa8, 0xa8, 0xad, 0xff],
-    weight: 400,
-};
+fn name_style() -> Style {
+    Style {
+        size: 13.0,
+        color: theme().text(),
+        weight: 700,
+    }
+}
+fn status_style() -> Style {
+    Style {
+        size: 11.5,
+        color: theme().muted(),
+        weight: 400,
+    }
+}
 
 impl ControlPanel {
     pub fn new(state: ControlState) -> ControlPanel {
@@ -365,19 +361,23 @@ impl ControlPanel {
                 );
             }
         };
-        fill(&mut pm, rounded(0.0, 0.0, wf, hf, 16.0), BG);
+        fill(&mut pm, rounded(0.0, 0.0, wf, hf, 16.0), theme().popup());
         if let Some(r) = rounded(0.5, 0.5, wf - 1.0, hf - 1.0, 15.5) {
             let s = Stroke {
                 width: 1.0,
                 ..Stroke::default()
             };
-            pm.stroke_path(&r, &paint(EDGE), &s, Transform::identity(), None);
+            pm.stroke_path(&r, &paint(theme().line()), &s, Transform::identity(), None);
         }
         let tile = |pm: &mut Canvas, x: f32, y: f32, w: f32, h: f32, hover: bool| {
             fill(
                 pm,
                 rounded(x, y, w, h, TILE_R),
-                if hover { TILE_HOVER } else { TILE },
+                if hover {
+                    theme().line()
+                } else {
+                    theme().hover()
+                },
             );
         };
         let mut icon = |pm: &mut Canvas, name: &str, cx: f32, cy: f32| {
@@ -430,16 +430,20 @@ impl ControlPanel {
                 fill(
                     &mut pm,
                     rounded(PAD + 4.0, top, LEFT_W - 8.0, ROW, 10.0),
-                    TILE,
+                    theme().hover(),
                 );
             }
             let (cx, cy) = (PAD + 8.0 + R + 2.0, top + ROW / 2.0);
-            fill(&mut pm, circle(cx, cy, R), if *on { ON } else { OFF });
+            fill(
+                &mut pm,
+                circle(cx, cy, R),
+                if *on { theme().accent } else { theme().off() },
+            );
             icon(&mut pm, ic, cx, cy);
             let tx = cx + R + 10.0;
             let tw = LEFT_W - (tx - PAD) - 8.0;
-            fonts.draw(&mut pm, name, &NAME, tx, cy - 17.0, Some(tw));
-            fonts.draw(&mut pm, status, &STATUS, tx, cy + 1.0, Some(tw));
+            fonts.draw(&mut pm, name, &name_style(), tx, cy - 17.0, Some(tw));
+            fonts.draw(&mut pm, status, &status_style(), tx, cy + 1.0, Some(tw));
         }
 
         // Справа: «Не беспокоить».
@@ -450,18 +454,18 @@ impl ControlPanel {
         fill(
             &mut pm,
             circle(cx, cy, R + 2.0),
-            if s.dnd { ON } else { OFF },
+            if s.dnd { theme().accent } else { theme().off() },
         );
         icon(&mut pm, "weather-clear-night-symbolic", cx, cy);
         for (text, style, y) in [
             (
                 mimshel_core::i18n::t(self.language, "control.dnd1"),
-                &NAME,
+                &name_style(),
                 cy + 24.0,
             ),
             (
                 mimshel_core::i18n::t(self.language, "control.dnd2"),
-                &NAME,
+                &name_style(),
                 cy + 40.0,
             ),
         ] {
@@ -485,11 +489,19 @@ impl ControlPanel {
                 _ => continue,
             };
             tile(&mut pm, PAD, top, WIDTH - 2.0 * PAD, SLIDER_H, false);
-            fonts.draw(&mut pm, name, &NAME, PAD + 14.0, top + 10.0, None);
+            fonts.draw(&mut pm, name, &name_style(), PAD + 14.0, top + 10.0, None);
             let (x0, x1, cy) = Self::track(top);
-            fill(&mut pm, rounded(x0, cy - 10.0, x1 - x0, 20.0, 10.0), TRACK);
+            fill(
+                &mut pm,
+                rounded(x0, cy - 10.0, x1 - x0, 20.0, 10.0),
+                theme().off(),
+            );
             let kx = x0 + 20.0 + (x1 - x0 - 20.0) * v as f32 / 100.0;
-            fill(&mut pm, rounded(x0, cy - 10.0, kx - x0, 20.0, 10.0), FILL);
+            fill(
+                &mut pm,
+                rounded(x0, cy - 10.0, kx - x0, 20.0, 10.0),
+                theme().accent,
+            );
             fill(
                 &mut pm,
                 circle(kx - 10.0, cy, 9.0),
@@ -512,7 +524,7 @@ impl ControlPanel {
             fonts.draw(
                 &mut pm,
                 mimshel_core::i18n::t(self.language, "control.hidden_icons"),
-                &STATUS,
+                &status_style(),
                 PAD + 14.0,
                 top + 8.0,
                 None,
@@ -520,7 +532,7 @@ impl ControlPanel {
             for (i, look) in self.hidden.iter().enumerate() {
                 let (cx, cy) = self.hidden_center(i);
                 if self.hidden_hover == Some(i) {
-                    fill(&mut pm, circle(cx, cy, CELL / 2.0 - 2.0), TILE_HOVER);
+                    fill(&mut pm, circle(cx, cy, CELL / 2.0 - 2.0), theme().line());
                 }
                 draw_look(&mut pm, look, (cx, cy), fonts, icons);
             }
@@ -557,8 +569,8 @@ fn draw_look(
             }
         }
         HiddenLook::Text(text) => {
-            let tw = fonts.measure(text, &NAME);
-            fonts.draw(pm, text, &NAME, cx - tw / 2.0, cy - 9.0, None);
+            let tw = fonts.measure(text, &name_style());
+            fonts.draw(pm, text, &name_style(), cx - tw / 2.0, cy - 9.0, None);
         }
     }
 }
@@ -572,7 +584,7 @@ pub fn drag_image(look: &HiddenLook, fonts: &mut Fonts, icons: &mut Icons) -> Ca
     if let Some(p) = rounded(0.0, 0.0, s, s, 8.0) {
         pm.fill_path(
             &p,
-            &paint(BG),
+            &paint(theme().popup()),
             FillRule::Winding,
             Transform::identity(),
             None,

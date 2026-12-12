@@ -59,11 +59,27 @@ fn sample_points(w: u16, h: u16) -> Vec<(i16, i16)> {
         .collect()
 }
 /// Monitors with the «primary» mark, as `Display::monitor_list` reads them.
-pub(crate) type MonitorList = Vec<(bool, Rect)>;
+type MonitorList = Vec<(bool, Rect)>;
+pub(crate) type MonitorState = (MonitorList, Option<Duration>);
+
+/// The scan period of the selected output. Virtual screens can report
+/// zero timings. Cap the software renderer at 165 frames per second.
+fn scan_period(mode: &x11rb::protocol::randr::ModeInfo) -> Option<Duration> {
+    use x11rb::protocol::randr::ModeFlag;
+    let pixels = f64::from(mode.htotal) * f64::from(mode.vtotal);
+    let mut hz = f64::from(mode.dot_clock) / pixels;
+    if mode.mode_flags.contains(ModeFlag::INTERLACE) {
+        hz *= 2.0;
+    }
+    if mode.mode_flags.contains(ModeFlag::DOUBLE_SCAN) {
+        hz /= 2.0;
+    }
+    (hz.is_finite() && hz >= 1.0).then(|| Duration::from_secs_f64(1.0 / hz.min(165.0)))
+}
 
 /// `now` differs from what was `seen` (nothing seen yet counts as a change);
 /// `seen` becomes `now`.
-fn layout_changed(seen: &mut Option<MonitorList>, now: MonitorList) -> bool {
+fn layout_changed<T: PartialEq>(seen: &mut Option<T>, now: T) -> bool {
     let changed = seen.as_ref() != Some(&now);
     *seen = Some(now);
     changed
@@ -94,9 +110,57 @@ impl Display {
     /// Did the monitors change since the last call (or since `watch_root`)?
     /// Remembers the new list.
     pub(crate) fn monitors_changed(&self) -> bool {
-        let now = self.monitor_list();
+        let now = (self.monitor_list(), self.read_period());
         let mut seen = self.monitors_seen.lock().unwrap_or_else(|p| p.into_inner());
         layout_changed(&mut seen, now)
+    }
+
+    /// Cached with the monitor layout, including refresh-only changes.
+    pub fn primary_period(&self) -> Option<Duration> {
+        self.monitors_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|state| state.1)
+    }
+
+    fn read_period(&self) -> Option<Duration> {
+        let resources = self
+            .conn
+            .randr_get_screen_resources_current(self.root)
+            .ok()?
+            .reply()
+            .ok()?;
+        let output = self
+            .conn
+            .randr_get_output_primary(self.root)
+            .ok()?
+            .reply()
+            .ok()?
+            .output;
+        let mut first = None;
+        for crtc in resources.crtcs {
+            let Ok(request) = self
+                .conn
+                .randr_get_crtc_info(crtc, resources.config_timestamp)
+            else {
+                continue;
+            };
+            let Ok(info) = request.reply() else { continue };
+            if info.outputs.is_empty() {
+                continue;
+            }
+            let period = resources
+                .modes
+                .iter()
+                .find(|mode| mode.id == info.mode)
+                .and_then(scan_period);
+            if output == 0 || info.outputs.contains(&output) {
+                return period;
+            }
+            first = first.or(period);
+        }
+        first
     }
 
     /// Monitors with the «primary» mark, in pixels.
@@ -219,7 +283,7 @@ impl Display {
             NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE,
         );
         // The starting point for `monitors_changed`.
-        let now = self.monitor_list();
+        let now = (self.monitor_list(), self.read_period());
         *self.monitors_seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
         self.conn.flush()?;
         Ok(())
@@ -616,6 +680,14 @@ impl Display {
         }
     }
 
+    pub fn active_fullscreen(&self) -> bool {
+        self.active_window().is_some_and(|window| {
+            let state = self.cardinals(window, self.atoms._NET_WM_STATE, AtomEnum::ATOM);
+            state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
+                && !state.contains(&self.atoms._NET_WM_STATE_HIDDEN)
+        })
+    }
+
     pub fn active_window(&self) -> Option<Window> {
         self.cardinals(self.root, self.atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW)
             .first()
@@ -860,6 +932,24 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_changes_without_resizing() {
+        let mut mode = x11rb::protocol::randr::ModeInfo {
+            dot_clock: 148_500_000,
+            htotal: 2200,
+            vtotal: 1125,
+            ..Default::default()
+        };
+        let screens = vec![(true, (0, 0, 1920, 1080))];
+        let mut state = Some((screens.clone(), scan_period(&mode)));
+        assert_eq!(scan_period(&mode).unwrap().as_micros(), 16666);
+        mode.dot_clock = 408_375_000;
+        assert!(layout_changed(&mut state, (screens, scan_period(&mode))));
+        assert_eq!(scan_period(&mode).unwrap().as_micros(), 6060);
+        mode.htotal = 0;
+        assert!(scan_period(&mode).is_none());
+    }
 
     #[test]
     fn primary_monitor_is_picked() {

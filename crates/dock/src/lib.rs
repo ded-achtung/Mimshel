@@ -73,6 +73,7 @@ pub struct Dock {
     window_icons: Vec<(u32, Pixmap)>,
     active: Option<u32>,
     pub(crate) items: Vec<Item>,
+    progress: std::collections::HashMap<String, u8>,
     pub(crate) screen_w: f32,
     /// Где указатель (x в окне дока), пока он над доком.
     pub(crate) pointer: Option<f32>,
@@ -103,6 +104,7 @@ impl Dock {
             window_icons: Vec::new(),
             active: None,
             items: Vec::new(),
+            progress: Default::default(),
             screen_w: screen_w as f32,
             pointer: None,
             hidden: 0.0,
@@ -229,6 +231,11 @@ impl Dock {
         }
         // Окно появилось — прыгать незачем.
         let items = &self.items;
+        self.progress.retain(|key, _| {
+            self.items
+                .iter()
+                .any(|i| &i.key == key && !i.windows.is_empty())
+        });
         self.bounces
             .retain(|(key, _)| items.iter().any(|i| &i.key == key && i.windows.is_empty()));
     }
@@ -430,6 +437,9 @@ impl Dock {
     /// Программа запущена (из дока, «Поиска» или «Программ») — её значок
     /// прыгает, пока не появится окно. Значка нет — ничего.
     pub fn launched(&mut self, app_id: &str, now: Instant) {
+        if !mimshel_core::theme::current().motion {
+            return;
+        }
         if self.items.iter().any(|i| i.key == app_id) {
             self.bounces.retain(|(k, _)| k != app_id);
             self.bounces.push((app_id.to_string(), now));
@@ -461,6 +471,12 @@ impl Dock {
     /// Начать выезд (`false`) или уезд (`true`) дока, если он уже не там.
     pub fn slide_to(&mut self, hidden: bool, now: Instant) {
         let target = if hidden { 1.0 } else { 0.0 };
+        if !mimshel_core::theme::current().motion {
+            self.hidden = target;
+            self.slide = None;
+            self.bounces.clear();
+            return;
+        }
         let current = self.hidden_at(now);
         match self.slide {
             Some((_, to, _)) if to == target => {}
@@ -510,6 +526,14 @@ impl Dock {
     /// Спрятан полностью (и не едет).
     pub fn is_hidden(&self) -> bool {
         self.slide.is_none() && self.hidden >= 1.0
+    }
+
+    pub fn set_progress(&mut self, id: String, percent: Option<u8>) -> bool {
+        if let Some(value) = percent.filter(|_| self.items.iter().any(|i| i.key == id)) {
+            self.progress.insert(id, value) != Some(value)
+        } else {
+            self.progress.remove(&id).is_some()
+        }
     }
 
     pub fn items(&self) -> &[Item] {

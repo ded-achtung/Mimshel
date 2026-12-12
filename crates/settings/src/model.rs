@@ -109,6 +109,14 @@ pub struct Env {
     /// The checks of the setup; `None` — not made yet (they take a second
     /// or two and run when the Status page is first shown).
     pub health: Option<Health>,
+    pub devices: Devices,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Devices {
+    pub hardware: Vec<(&'static str, String)>,
+    pub choices: Vec<(&'static str, Vec<(String, String)>)>,
+    pub values: HashMap<String, String>,
 }
 
 /// The ids of the Xfce dialogs our own pages replace (when `Env::system`).
@@ -116,6 +124,18 @@ const REPLACED: [&str; 2] = ["displays", "keyboard"];
 
 /// System pages that open another program: id, icon, title key, command.
 pub const LINKS: &[(&str, &str, &str, &[&str])] = &[
+    (
+        "startup",
+        "preferences-system-session",
+        "settings.startup",
+        &["xfce4-session-settings"],
+    ),
+    (
+        "shortcuts",
+        "preferences-desktop-keyboard-shortcuts",
+        "settings.shortcuts",
+        &["xfce4-keyboard-settings"],
+    ),
     (
         "displays",
         "preferences-desktop-display",
@@ -256,10 +276,35 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
     }
     let mut png = switch("look.png_icons", "settings.png_icons", "true", "false");
     png.hint = Some(tr("settings.png_icons_hint"));
+    let named = |key, label, options: &[&str]| {
+        choice(
+            key,
+            label,
+            options
+                .iter()
+                .map(|name| (name.to_string(), tr(&format!("settings.{name}"))))
+                .collect(),
+        )
+    };
     let appearance = vec![
         group(vec![
             choice("look.language", "settings.language", languages),
             choice("look.scale", "settings.scale", scales),
+        ]),
+        group(vec![
+            named(
+                "look.appearance",
+                "settings.appearance_mode",
+                &["dark", "light"],
+            ),
+            named(
+                "look.accent",
+                "settings.accent",
+                &["blue", "teal", "violet", "amber"],
+            ),
+            named("look.density", "settings.density", &["regular", "compact"]),
+            switch("look.motion", "settings.motion", "true", "false"),
+            switch("look.pause_video", "settings.pause_video", "true", "false"),
         ]),
         group(vec![
             choice(
@@ -461,6 +506,64 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             PageKind::Rows(health(lang, env.health.as_ref())),
         ),
     ];
+    // Reserve the page while discovery runs so a direct link works
+    // immediately and the rest of the sidebar stays in place.
+    {
+        let mut groups = Vec::new();
+        if !env.devices.choices.is_empty() {
+            let mut rows = Vec::new();
+            for (id, options) in &env.devices.choices {
+                let opts = options
+                    .iter()
+                    .map(|(value, label)| {
+                        let text = if *id == "profile" {
+                            tr(&format!("settings.{value}"))
+                        } else {
+                            label.clone()
+                        };
+                        (value.clone(), text)
+                    })
+                    .collect();
+                rows.push(choice(
+                    &format!("device.{id}"),
+                    &format!("settings.{id}"),
+                    opts,
+                ));
+            }
+            groups.push(group(rows));
+        }
+        let info = env
+            .devices
+            .hardware
+            .iter()
+            .map(|(name, value)| Row {
+                key: format!("device.{name}"),
+                label: tr(&format!("settings.{name}")),
+                hint: Some(value.clone()),
+                control: Control::None,
+            })
+            .collect();
+        if !env.devices.hardware.is_empty() {
+            groups.push(Group {
+                title: Some(tr("settings.hardware")),
+                rows: info,
+            });
+        }
+        groups.push(group(vec![row(
+            "device.refresh",
+            "settings.devices",
+            Control::Button(tr("settings.refresh_devices")),
+        )]));
+        out.push(Page {
+            system: true,
+            ..page(
+                "devices",
+                "computer",
+                "settings.devices",
+                PageKind::Rows(groups),
+            )
+        });
+    }
     if env.system {
         let system = |id, icon, title: &str, groups| Page {
             system: true,
@@ -776,6 +879,28 @@ fn keyboard(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec<
                     off: "false".into(),
                 },
             )],
+        },
+        Group {
+            title: None,
+            rows: vec![
+                Row {
+                    hint: Some(tr("settings.snap_hint")),
+                    ..row(
+                        "keyboard.snap".into(),
+                        tr("settings.snap"),
+                        Control::Switch {
+                            on: "true".into(),
+                            off: "false".into(),
+                        },
+                    )
+                },
+                Row {
+                    label: tr("settings.workspaces"),
+                    key: "keyboard.workspaces".into(),
+                    control: Control::None,
+                    hint: Some("Super + 1 / 2 / 3 / 4".into()),
+                },
+            ],
         },
     ]
 }

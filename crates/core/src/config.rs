@@ -61,6 +61,11 @@ pub struct Config {
     /// or `auto` (explicit opt-in: follow system locale). See `crate::i18n`.
     /// Resolved via `language.resolve()`.
     pub language: Language,
+    pub appearance: String,
+    pub accent: String,
+    pub density: String,
+    pub motion: bool,
+    pub pause_video: bool,
     /// Тема окон и программ (GTK и xfwm4), курсор и обои: `space`, `waves`,
     /// `aurora` — свои, нарисованные программой, или путь к картинке.
     pub gtk_theme: String,
@@ -83,6 +88,7 @@ pub struct Config {
     pub apps_icon: u32,
     /// Закреплённые в доке программы: идентификаторы ярлыков без `.desktop`.
     pub dock_apps: Vec<String>,
+    pub pinned_folders: Vec<String>,
     /// Размер иконки в доке.
     pub dock_icon: u32,
     /// Увеличение под мышью в процентах (`None` — выключено).
@@ -148,6 +154,11 @@ impl Default for Config {
             font: "Inter".into(),
             icon_theme: "Colloid-mimshel".into(),
             language: Language::En,
+            appearance: "dark".into(),
+            accent: "blue".into(),
+            density: "regular".into(),
+            motion: true,
+            pause_video: true,
             gtk_theme: "Colloid-Dark".into(),
             cursor_theme: "Colloid-cursors".into(),
             wallpaper: "space".into(),
@@ -160,6 +171,7 @@ impl Default for Config {
             apps_columns: 7,
             apps_rows: 4,
             apps_icon: 72,
+            pinned_folders: Vec::new(),
             dock_apps: [
                 "thunar",
                 "macos-launchpad",
@@ -367,6 +379,23 @@ impl Config {
         if let Some(v) = text("look", "icon_theme") {
             c.icon_theme = v;
         }
+        for (key, dest) in [
+            ("appearance", &mut c.appearance),
+            ("accent", &mut c.accent),
+            ("density", &mut c.density),
+        ] {
+            if let Some(v) = text("look", key)
+                && setting_value(&format!("look.{key}"), &v).is_ok()
+            {
+                *dest = v;
+            }
+        }
+        if let Some(v) = get("look", "pause_video").and_then(|i| i.as_bool()) {
+            c.pause_video = v;
+        }
+        if let Some(v) = get("look", "motion").and_then(|i| i.as_bool()) {
+            c.motion = v;
+        }
         if let Some(v) = text("look", "language").and_then(|v| Language::parse(&v)) {
             c.language = v;
         }
@@ -396,6 +425,9 @@ impl Config {
         }
         if let Some(v) = list("menubar", "hidden") {
             c.menubar_hidden = v;
+        }
+        if let Some(v) = list("folders", "pinned") {
+            c.pinned_folders = v;
         }
         if let Some(v) = list("dock", "apps") {
             c.dock_apps = v;
@@ -537,6 +569,11 @@ font = {font}
 icon_theme = {theme}
 # Interface language: en, ru, zh, zh_TW or auto (default: en).
 language = {language}
+appearance = {appearance}
+accent = {accent}
+density = {density}
+motion = {motion}
+pause_video = {pause_video}
 gtk_theme = {gtk_theme}
 cursor_theme = {cursor_theme}
 wallpaper = {wallpaper}
@@ -556,6 +593,9 @@ clock_format = {clock}
 # Значки, убранные в Пункт управления: перетащите значок из строки меню вниз —
 # он уйдёт туда, перетащите обратно наверх — вернётся (список меняется сам).
 hidden = {menubar_hidden}
+
+[folders]
+pinned = {pinned}
 
 [dock]
 # Закреплённые программы — имена ярлыков без .desktop. Меняется и само,
@@ -602,6 +642,11 @@ osc52 = {osc52}
             font = s(&self.font),
             theme = s(&self.icon_theme),
             language = s(self.language.name()),
+            appearance = s(&self.appearance),
+            accent = s(&self.accent),
+            density = s(&self.density),
+            motion = self.motion,
+            pause_video = self.pause_video,
             gtk_theme = s(&self.gtk_theme),
             cursor_theme = s(&self.cursor_theme),
             wallpaper = s(&self.wallpaper),
@@ -613,6 +658,7 @@ osc52 = {osc52}
             menu_icon = s(&self.menu_icon),
             clock = s(&self.clock_format),
             menubar_hidden = list(&self.menubar_hidden),
+            pinned = list(&self.pinned_folders),
             apps = list(&self.dock_apps),
             icon = self.dock_icon,
             hide = s(self.dock_hide.name()),
@@ -987,6 +1033,12 @@ pub const SETTINGS: &[(&str, &str)] = &[
         "parts.folders",
         "окна папок (Проводник): \"mimshel\" или \"thunar\"",
     ),
+    ("folders.pinned", "absolute folder paths"),
+    ("look.appearance", "dark, light"),
+    ("look.accent", "blue, teal, violet, amber"),
+    ("look.density", "regular, compact"),
+    ("look.pause_video", "true, false"),
+    ("look.motion", "true, false"),
     ("look.font", "название шрифта"),
     ("look.icon_theme", "тема иконок"),
     (
@@ -1100,6 +1152,14 @@ pub fn setting_value(key: &str, input: &str) -> Result<Value, String> {
                 Ok(Value::from(input))
             }
         }
+        "look.appearance" => words(&["dark", "light"]),
+        "look.accent" => words(&["blue", "teal", "violet", "amber"]),
+        "look.density" => words(&["regular", "compact"]),
+        "look.pause_video" | "look.motion" => match input {
+            "true" => Ok(Value::from(true)),
+            "false" => Ok(Value::from(false)),
+            _ => Err("true / false".into()),
+        },
         "look.language" => words(&["en", "ru", "zh", "zh_TW", "auto"]),
         "look.scale" => match input.replace(',', ".").as_str() {
             "auto" => Ok(Value::from("auto")),
@@ -1184,6 +1244,7 @@ pub fn toml_error(text: &str) -> Option<String> {
             } else if matches!(
                 key.as_str(),
                 "dock.apps"
+                    | "folders.pinned"
                     | "apps.terminal"
                     | "apps.hide"
                     | "apps.dgpu"
@@ -1201,7 +1262,10 @@ pub fn toml_error(text: &str) -> Option<String> {
                 })
             } else if key == "look.scale" {
                 item.as_value().and_then(scale_value).is_some()
-            } else if key == "look.png_icons" {
+            } else if matches!(
+                key.as_str(),
+                "look.png_icons" | "look.motion" | "look.pause_video"
+            ) {
                 item.as_bool().is_some()
             } else if key == "apps.rename" {
                 item.as_inline_table().is_some_and(|t| {

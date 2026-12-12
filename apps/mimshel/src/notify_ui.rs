@@ -28,6 +28,8 @@ pub struct NotifyUi {
     banners: Banners,
     popup: Popup,
     shown: bool,
+    appeared: Option<Instant>,
+    next_frame: Option<Instant>,
     dirty: bool,
     /// Прошедшие уведомления (с иконками и временем прихода), новые — первыми.
     history: Vec<Banner>,
@@ -73,6 +75,8 @@ impl NotifyUi {
             banners: Banners::default(),
             popup: d.create_popup("notifications")?,
             shown: false,
+            appeared: None,
+            next_frame: None,
             dirty: false,
             history: Vec::new(),
             center: None,
@@ -91,6 +95,8 @@ impl NotifyUi {
     pub fn set_language(&mut self, lang: mimshel_core::i18n::Language) {
         self.language = lang;
         self.banners.language = lang;
+        self.dirty = true;
+        self.center_dirty = true;
         if let Some(center) = &mut self.center {
             center.language = lang;
             center.list.language = lang;
@@ -256,6 +262,41 @@ impl NotifyUi {
             _ => {}
         }
         Ok(())
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.next_frame
+    }
+
+    /// Animate only while the first banner enters or the last one expires.
+    /// The main event loop owns the deadline. No animation thread or idle timer.
+    fn opacity(&mut self, now: Instant) -> f32 {
+        self.next_frame = None;
+        let fade = Duration::from_millis(120);
+        if !mimshel_core::theme::current().motion || self.banners.hover.is_some() {
+            return 1.0;
+        }
+        let mut opacity = 1.0_f32;
+        if let Some(start) = self.appeared {
+            let age = now.saturating_duration_since(start);
+            if age < fade {
+                opacity = 0.25 + 0.75 * (age.as_secs_f32() / fade.as_secs_f32());
+            }
+        }
+        if self.banners.items.len() == 1
+            && let Some(expire) = self.banners.next_expiry()
+        {
+            let left = expire.saturating_duration_since(now);
+            if left <= fade {
+                opacity = opacity.min((left.as_secs_f32() / fade.as_secs_f32()).max(0.12))
+            } else {
+                self.next_frame = expire.checked_sub(fade)
+            }
+        }
+        if opacity < 1.0 {
+            self.next_frame = Some(now + Duration::from_millis(16))
+        }
+        opacity
     }
 
     /// Время вышло — убрать баннеры.
@@ -425,11 +466,14 @@ impl NotifyUi {
                 self.center_popup.present(d, &c.render(fonts))?;
             }
         }
-        if !self.dirty {
+        let now = Instant::now();
+        if !self.dirty && self.next_frame.is_none_or(|at| at > now) {
             return Ok(());
         }
-        self.dirty = false;
+        let reposition = std::mem::take(&mut self.dirty);
         if self.banners.items.is_empty() {
+            self.next_frame = None;
+            self.appeared = None;
             if self.shown {
                 self.popup.hide_passive(d)?;
                 self.shown = false;
@@ -438,9 +482,22 @@ impl NotifyUi {
         }
         let (w, h) = self.banners.size(fonts);
         let (x, y) = self.corner(d);
-        self.popup.show_passive(d, x, y, w as u16, h as u16)?;
+        if !self.shown {
+            self.appeared = Some(now);
+        }
+        if reposition || !self.shown {
+            self.popup.show_passive(d, x, y, w as u16, h as u16)?;
+        }
         self.shown = true;
-        self.popup.present(d, &self.banners.render(fonts))?;
+        let opacity = self.opacity(now);
+        let mut frame = self.banners.render(fonts);
+        if opacity < 1.0 {
+            let alpha = (opacity * 255.0) as u16;
+            for byte in frame.pixmap_mut().data_mut() {
+                *byte = ((u16::from(*byte) * alpha + 127) / 255) as u8;
+            }
+        }
+        self.popup.present(d, &frame)?;
         Ok(())
     }
 }

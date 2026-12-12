@@ -382,6 +382,20 @@ const FOREIGN_PIXELS_MAX: u64 = 2048 * 2048;
 /// dropped (a screenshot tool sends a new path with every notification).
 const FOREIGN_CACHED_MAX: usize = 64;
 
+/// Only bounded raster images for the file manager, never interpreted as SVG.
+pub fn preview_raster(data: &[u8], size: u32) -> Option<Pixmap> {
+    let (w, h) = raster_size(data)?;
+    if w == 0
+        || h == 0
+        || w.max(h) > 16384
+        || u64::from(w) * u64::from(h) > 12_000_000
+        || size > 1024
+    {
+        return None;
+    }
+    render_data(data, size, size, Fit::Contain)
+}
+
 /// Width and height from a PNG or JPEG header, without decoding.
 fn raster_size(data: &[u8]) -> Option<(u32, u32)> {
     if data.starts_with(b"\x89PNG") {

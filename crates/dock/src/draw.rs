@@ -13,18 +13,15 @@ use crate::Dock;
 use crate::layout::{PAD_BOTTOM, SEPARATOR};
 use mimshel_widgets::shape::{circle, paint, rounded};
 
-const BAR: [u8; 4] = [0x19, 0x19, 0x19, 0xbe];
-const BAR_EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x26];
-const SEPARATOR_LINE: [u8; 4] = [0xff, 0xff, 0xff, 0x40];
-const DOT: [u8; 4] = [0xf2, 0xf2, 0xf2, 0xd8];
-const TIP: [u8; 4] = [0x28, 0x28, 0x28, 0xeb];
+use mimshel_core::theme::{alpha, current as theme};
 const RADIUS: f32 = 18.0;
-
-const TIP_TEXT: Style = Style {
-    size: 14.0,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 400,
-};
+fn tip_style() -> Style {
+    Style {
+        size: 14.0,
+        color: theme().text(),
+        weight: 400,
+    }
+}
 
 impl Dock {
     /// Рисует окно дока (ширина экрана × [`Dock::window_height`]).
@@ -44,7 +41,7 @@ impl Dock {
         if let Some(r) = rounded(bar_x, top, bar_w, self.bar_height(), RADIUS) {
             pm.fill_path(
                 &r,
-                &paint(BAR),
+                &paint(alpha(theme().panel(), 220)),
                 FillRule::Winding,
                 Transform::identity(),
                 None,
@@ -61,7 +58,13 @@ impl Dock {
                 width: 1.0,
                 ..Stroke::default()
             };
-            pm.stroke_path(&r, &paint(BAR_EDGE), &stroke, Transform::identity(), None);
+            pm.stroke_path(
+                &r,
+                &paint(theme().line()),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
 
         let max = self.max_icon();
@@ -81,7 +84,7 @@ impl Dock {
                     top + 10.0,
                     1.0,
                     self.bar_height() - 20.0,
-                    SEPARATOR_LINE,
+                    theme().off(),
                 );
             }
             // Перетаскиваемый значок едет за мышью в своём окне, здесь — пустое место.
@@ -101,12 +104,52 @@ impl Dock {
                 let t = Transform::from_scale(k, k).post_translate(ix, iy);
                 pm.draw_pixmap(0, 0, icon.as_ref(), &quality, t, None);
             }
+            if let Some(&percent) = self.progress.get(&item.key) {
+                let w = s.size.max(12.0);
+                let x = s.center() - w / 2.0;
+                let y = bottom - PAD_BOTTOM - 5.0;
+                fill_rect(&mut pm, x, y, w, 4.0, theme().bg());
+                fill_rect(
+                    &mut pm,
+                    x,
+                    y,
+                    w * percent as f32 / 100.0,
+                    4.0,
+                    theme().accent,
+                );
+            }
+            if item.windows.len() > 1 && s.size >= 26.0 {
+                let count = if item.windows.len() > 99 {
+                    "99+".into()
+                } else {
+                    item.windows.len().to_string()
+                };
+                let style = Style {
+                    size: 11.0,
+                    weight: 600,
+                    color: theme().text(),
+                };
+                let width = fonts.measure(&count, &style);
+                let cx = ix + s.size - 5.0;
+                let cy = iy + 6.0;
+                let bw = (width + 10.0).max(18.0);
+                if let Some(badge) = rounded(cx - bw / 2.0, cy - 9.0, bw, 18.0, 9.0) {
+                    pm.fill_path(
+                        &badge,
+                        &paint(theme().selected()),
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                    fonts.draw(&mut pm, &count, &style, cx - width / 2.0, cy - 7.0, None);
+                }
+            }
             if !item.windows.is_empty() {
                 let dot = circle(s.center(), bottom - 5.0, 2.5);
                 if let Some(dot) = dot {
                     pm.fill_path(
                         &dot,
-                        &paint(DOT),
+                        &paint(theme().text()),
                         FillRule::Winding,
                         Transform::identity(),
                         None,
@@ -207,8 +250,8 @@ pub fn poof_image(size: u32, t: f32) -> Canvas {
 
 /// Размер подписи (тёмной плашки с текстом).
 fn tip_size(fonts: &mut Fonts, text: &str) -> (f32, f32) {
-    let tw = fonts.measure(text, &TIP_TEXT).min(400.0);
-    (tw + 20.0, TIP_TEXT.line_height() + 8.0)
+    let tw = fonts.measure(text, &tip_style()).min(400.0);
+    (tw + 20.0, tip_style().line_height() + 8.0)
 }
 
 /// Подпись с левым верхним углом в `(x, y)`.
@@ -217,7 +260,7 @@ fn tip(pm: &mut Canvas, fonts: &mut Fonts, text: &str, x: f32, y: f32) {
     if let Some(r) = rounded(x, y, bw, bh, 7.0) {
         pm.fill_path(
             &r,
-            &paint(TIP),
+            &paint(theme().popup()),
             FillRule::Winding,
             Transform::identity(),
             None,
@@ -228,9 +271,15 @@ fn tip(pm: &mut Canvas, fonts: &mut Fonts, text: &str, x: f32, y: f32) {
             width: 1.0,
             ..Stroke::default()
         };
-        pm.stroke_path(&r, &paint(BAR_EDGE), &stroke, Transform::identity(), None);
+        pm.stroke_path(
+            &r,
+            &paint(theme().line()),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
     }
-    fonts.draw(pm, text, &TIP_TEXT, x + 10.0, y + 4.0, Some(bw - 19.0));
+    fonts.draw(pm, text, &tip_style(), x + 10.0, y + 4.0, Some(bw - 19.0));
 }
 
 fn fill_rect(pm: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c: [u8; 4]) {

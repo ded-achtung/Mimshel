@@ -396,10 +396,13 @@ pub fn screen_locked() -> bool {
 /// let the system sleep. Keep the value for as long as the screen is
 /// locked.
 pub fn announce_locked() -> Option<Held> {
-    let dir = lock_dir()?;
+    announce_in(&lock_dir()?, &locked_name())
+}
+
+fn announce_in(dir: &Path, name: &str) -> Option<Held> {
     // A waiting guard's question holds the file for an instant: ask again.
     for _ in 0..20 {
-        match take_in(&dir, &locked_name()) {
+        match take_in(dir, name) {
             Take::Held(held) => return Some(held),
             Take::Busy => std::thread::sleep(Duration::from_millis(5)),
             Take::Unavailable => return None,
@@ -604,7 +607,7 @@ mod tests {
         let folder = dir.clone();
         let screen = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
-            let Take::Held(held) = take_in(&folder, name) else {
+            let Some(held) = announce_in(&folder, name) else {
                 panic!("the screen takes the lock");
             };
             std::thread::sleep(Duration::from_millis(500));

@@ -107,7 +107,8 @@ impl LevelOsd {
             return Ok(());
         };
         let w = width as f32;
-        let ink = [249, 250, 252, 255];
+        let theme = mimshel_core::theme::current();
+        let ink = theme.text();
         let mut fill = |x, y, w, h, r, color| {
             if w > 0.0
                 && let Some(path) = rounded(x, y, w, h, r)
@@ -121,16 +122,16 @@ impl LevelOsd {
                 );
             }
         };
-        fill(0.0, 0.0, w, height as f32, 16.0, [40, 43, 48, 246]);
+        fill(0.0, 0.0, w, height as f32, 16.0, theme.popup());
         let track = (w - 36.0).max(0.0);
-        fill(18.0, 41.0, track, 6.0, 3.0, [99, 103, 111, 255]);
+        fill(18.0, 41.0, track, 6.0, 3.0, theme.off());
         fill(
             18.0,
             41.0,
             track * percent.min(100) as f32 / 100.0,
             6.0,
             3.0,
-            ink,
+            theme.accent,
         );
         let style = Style {
             size: 15.0,

@@ -325,6 +325,15 @@ impl Display {
         })
     }
 
+    /// Software animation timing, updated when the screen mode changes.
+    pub fn animation_interval(&self) -> std::time::Duration {
+        match &self.backend {
+            Backend::X11(x) => x.primary_period(),
+            Backend::Wayland(_) => None,
+        }
+        .unwrap_or_else(|| std::time::Duration::from_secs_f64(1.0 / 60.0))
+    }
+
     /// The primary output's area in points. Wayland: the primary output
     /// chosen by our compositor.
     pub fn primary_area(&self) -> (i32, i32, u32, u32) {
@@ -367,6 +376,11 @@ impl Display {
             Backend::X11(x) => x.window_info(window),
             Backend::Wayland(w) => w.window_info(window),
         }
+    }
+
+    /// Wayland will need the active toplevel's fullscreen state.
+    pub fn active_fullscreen(&self) -> bool {
+        x11_or!(self, WindowProperties, false, |xd| xd.active_fullscreen())
     }
 
     /// List program windows. Wayland: ext-foreign-toplevel-list.

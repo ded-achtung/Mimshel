@@ -36,6 +36,7 @@ const CLOCKS: [&str; 5] = [
 ];
 
 enum Msg {
+    Devices(mimshel_settings::Devices),
     X(Event),
     Thumb(String, Pixmap),
     /// A setting was applied: an error to show, if any.
@@ -122,6 +123,8 @@ fn window(
         });
     }
     let jobs = worker(tx.clone());
+    let devices = device_reader(tx.clone());
+    let _ = devices.try_send(());
     request_thumbs(&view, d.scale(), &tx);
     {
         let tx = tx.clone();
@@ -211,6 +214,9 @@ fn window(
                     Action::Redraw
                 }
                 Msg::Applied(key, result) => {
+                    if key.starts_with("device.") {
+                        let _ = devices.try_send(());
+                    }
                     if key.starts_with("display") {
                         display_job = false;
                     }
@@ -218,6 +224,7 @@ fn window(
                     if config.language != view.language() {
                         win.set_title(d, t(config.language, "settings.title"))?;
                     }
+                    mimshel_core::theme::apply(&config);
                     view.set_values(config.language, all_values(&config));
                     let lang = view.language();
                     view.set_status(Some(match result {
@@ -267,6 +274,10 @@ fn window(
                     Action::Redraw
                 }
                 Msg::Picked(None) => Action::Nothing,
+                Msg::Devices(data) => {
+                    view.set_devices(data);
+                    Action::Redraw
+                }
                 Msg::Health(health) => {
                     view.set_health(Some(health));
                     Action::Redraw
@@ -296,6 +307,9 @@ fn window(
                     view.set_status(Some(t(view.language(), "settings.restarting").to_string()));
                     let _ = jobs.send(Job::Fix);
                     dirty = true;
+                }
+                Action::Set(key, _) if key == "device.refresh" => {
+                    let _ = devices.try_send(());
                 }
                 Action::Set(key, value) => {
                     display_job |= key.starts_with("display.");
@@ -404,12 +418,30 @@ fn revert(before: &[Output]) -> Result<(), String> {
         })
 }
 
+/// A slow audio server must never delay reverting a display mode.
+/// Coalesce requests so a change during discovery gets one fresh reading.
+fn device_reader(tx: Sender<Msg>) -> mpsc::SyncSender<()> {
+    let (request, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while let Ok(()) = rx.recv() {
+            if tx.send(Msg::Devices(system::devices())).is_err() {
+                break;
+            }
+        }
+    });
+    request
+}
+
 /// The thread that writes and applies settings, one at a time, in order.
 fn worker(tx: Sender<Msg>) -> Sender<Job> {
     let (jobs, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
             let msg = match job {
+                Job::Set(key, value) if key.starts_with("device.") => {
+                    let result = system::set_device(&key, &value);
+                    Msg::Applied(key, result)
+                }
                 Job::Set(key, value) if key.starts_with("display.") => {
                     let before = displays::outputs();
                     match system::changed_outputs(&before, &key, &value) {
@@ -559,6 +591,7 @@ fn env(config: &mimshel_core::config::Config, outputs: &[Output]) -> Env {
         monitors: system::monitors(outputs),
         layouts: mimshel_setup::keyboards::available_layouts(),
         switches: system::switches(config.language),
+        devices: Default::default(),
         health: None,
     }
 }
@@ -596,6 +629,9 @@ pub fn snapshot(page: &str, file: &str) -> crate::platform::Result<()> {
         all_values(&config),
         env(&config, &displays::outputs()),
     );
+    if page == "devices" {
+        view.set_devices(system::devices());
+    }
     view.show_page(page);
     // The Status page as it is after the checks, not «Checking…».
     if page == "health" {

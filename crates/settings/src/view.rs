@@ -4,6 +4,7 @@
 //! Settings. Everything in points; the window glue turns clicks into
 //! [`Action`]s here and writes the settings.
 
+use mimshel_core::theme::current as theme;
 use std::collections::HashMap;
 
 use mimshel_core::i18n::{Language, t};
@@ -23,12 +24,10 @@ pub const MIN_SIZE: (u32, u32) = (680, 440);
 
 const SIDEBAR_W: f32 = 230.0;
 const SIDE_PAD: f32 = 10.0;
-const SIDE_ROW: f32 = 28.0;
 const SIDE_ICON: u32 = 20;
 const SIDE_HEADER: f32 = 24.0;
 const PAD: f32 = 24.0;
 const TITLE_H: f32 = 56.0;
-const ROW_H: f32 = 44.0;
 const HINT_H: f32 = 16.0;
 const GROUP_GAP: f32 = 16.0;
 const GROUP_TITLE_H: f32 = 26.0;
@@ -42,21 +41,7 @@ const THUMB: (u32, u32) = (168, 105);
 const THUMB_GAP: f32 = 18.0;
 const SCROLL_STEP: f32 = 48.0;
 
-const BG: [u8; 4] = [0x1e, 0x1e, 0x20, 0xff];
-const SIDEBAR: [u8; 4] = [0x26, 0x26, 0x29, 0xff];
-const BOX: [u8; 4] = [0xff, 0xff, 0xff, 0x0d];
-const LINE: [u8; 4] = [0xff, 0xff, 0xff, 0x14];
-const HOVER: [u8; 4] = [0xff, 0xff, 0xff, 0x10];
-const ACCENT: [u8; 4] = [0x0a, 0x84, 0xff, 0xff];
-const BUTTON: [u8; 4] = [0xff, 0xff, 0xff, 0x1c];
-const BUTTON_HOVER: [u8; 4] = [0xff, 0xff, 0xff, 0x2a];
-const OFF: [u8; 4] = [0xff, 0xff, 0xff, 0x29];
 const KNOB: [u8; 4] = [0xf5, 0xf5, 0xf7, 0xff];
-const FIELD: [u8; 4] = [0x00, 0x00, 0x00, 0x40];
-const FIELD_EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x24];
-const MENU: [u8; 4] = [0x2e, 0x2e, 0x31, 0xfa];
-const MENU_EDGE: [u8; 4] = [0xff, 0xff, 0xff, 0x2a];
-const WHITE: [u8; 4] = [0xf2, 0xf2, 0xf7, 0xff];
 
 const fn style(size: f32, color: [u8; 4], weight: u16) -> Style {
     Style {
@@ -65,13 +50,27 @@ const fn style(size: f32, color: [u8; 4], weight: u16) -> Style {
         weight,
     }
 }
-const TEXT: Style = style(13.0, WHITE, 400);
-const TEXT_SEL: Style = style(13.0, [0xff, 0xff, 0xff, 0xff], 500);
-const SMALL: Style = style(11.0, [0x98, 0x98, 0x9f, 0xff], 400);
-const HEADER: Style = style(11.0, [0x8e, 0x8e, 0x93, 0xff], 600);
-const TITLE: Style = style(20.0, WHITE, 700);
-const VALUE: Style = style(13.0, [0xc7, 0xc7, 0xcc, 0xff], 400);
-const STATUS: Style = style(12.0, [0x98, 0x98, 0x9f, 0xff], 400);
+fn text_style() -> Style {
+    style(13.0, theme().text(), 400)
+}
+fn text_sel_style() -> Style {
+    style(13.0, theme().text(), 500)
+}
+fn small_style() -> Style {
+    style(11.0, theme().muted(), 400)
+}
+fn header_style() -> Style {
+    style(11.0, theme().muted(), 600)
+}
+fn title_style() -> Style {
+    style(20.0, theme().text(), 700)
+}
+fn value_style() -> Style {
+    style(13.0, theme().muted(), 400)
+}
+fn status_style() -> Style {
+    style(12.0, theme().muted(), 400)
+}
 
 /// What a click or a key asks the window to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +92,8 @@ pub enum Action {
 /// A place in the window that reacts to the pointer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
+    Find,
+    Clear,
     Page(usize),
     /// The control of a row (index into the page's rows, in order).
     Control(usize),
@@ -128,6 +129,8 @@ pub struct SettingsView {
     /// The same for the sidebar (a small window does not fit every page).
     side_scroll: f32,
     side_h: f32,
+    query: TextField,
+    finding: bool,
     hover: Option<Hit>,
     /// The row whose popup is open, and how far its list is scrolled
     /// (`None` until drawn: then it shows the chosen option).
@@ -196,6 +199,8 @@ impl SettingsView {
             content_h: 0.0,
             side_scroll: 0.0,
             side_h: 0.0,
+            query: TextField::default(),
+            finding: false,
             hover: None,
             open: None,
             popup_scroll: None,
@@ -224,11 +229,21 @@ impl SettingsView {
         let id = self.pages.get(self.page).map(|p| p.id);
         self.lang = lang;
         self.values = values;
+        self.values.extend(self.env.devices.values.clone());
         self.pages = pages(lang, &self.values, &self.env);
         self.page = id
             .and_then(|id| self.pages.iter().position(|p| p.id == id))
             .unwrap_or(0);
         self.open = None;
+    }
+
+    pub fn set_devices(&mut self, devices: crate::model::Devices) {
+        let keep_open = (self.page_id() != "devices").then_some(self.open).flatten();
+        self.env.devices = devices;
+        let mut values = std::mem::take(&mut self.values);
+        values.retain(|key, _| !key.starts_with("device."));
+        self.set_values(self.lang, values);
+        self.open = keep_open;
     }
 
     pub fn language(&self) -> Language {
@@ -307,6 +322,74 @@ impl SettingsView {
         self.values.get(key).map_or("", String::as_str)
     }
 
+    fn matches_page(&self, page: &Page) -> bool {
+        let q = self.query.text().trim().to_lowercase();
+        if q.is_empty() || page.title.to_lowercase().contains(&q) || page.id.contains(&q) {
+            return true;
+        }
+        let aliases = match page.id {
+            "devices" => {
+                "devices наушники звук громкость батарея оборудование микрофон питание audio battery"
+            }
+            "sound" => "volume microphone headphones громкость микрофон наушники звук",
+            "bluetooth" => "headphones наушники блютуз bluetooth",
+            "displays" => "screen display monitor частота разрешение экран монитор",
+            "keyboard" | "shortcuts" => "keys клавиши раскладка горячие",
+            "power" => "battery батарея питание энергия",
+            _ => "",
+        };
+        aliases.contains(&q)
+            || matches!(&page.kind,PageKind::Rows(groups) if groups.iter().any(|g|
+            g.title.as_ref().is_some_and(|s|s.to_lowercase().contains(&q)) ||
+            g.rows.iter().any(|r| Self::matches_row(r,&q))))
+    }
+
+    fn matches_row(row: &Row, q: &str) -> bool {
+        !q.is_empty()
+            && (row.label.to_lowercase().contains(q)
+                || row.key.contains(q)
+                || row
+                    .hint
+                    .as_ref()
+                    .is_some_and(|h| h.to_lowercase().contains(q)))
+    }
+
+    fn find_result(&mut self, i: usize) -> Action {
+        self.finding = false;
+        self.version += 1;
+        if let PageKind::Link(command) = &self.pages[i].kind {
+            return Action::Open(command.clone());
+        }
+        self.select(i);
+        let q = self.query.text().trim().to_lowercase();
+        if !q.is_empty()
+            && let PageKind::Rows(groups) = &self.pages[i].kind
+        {
+            let mut y = TITLE_H;
+            for g in groups {
+                if g.title.is_some() {
+                    y += GROUP_TITLE_H - 8.0;
+                }
+                for r in &g.rows {
+                    if Self::matches_row(r, &q) {
+                        self.scroll = (y + row_height(r) + 52.0 - self.size.1 as f32).max(0.0);
+                        return Action::Redraw;
+                    }
+                    y += row_height(r);
+                }
+                y += GROUP_GAP;
+            }
+        }
+        Action::Redraw
+    }
+
+    fn reset_query(&mut self) {
+        self.query.clear();
+        self.finding = false;
+        self.side_scroll = 0.0;
+        self.version += 1;
+    }
+
     fn select(&mut self, page: usize) {
         self.page = page;
         self.scroll = 0.0;
@@ -320,7 +403,7 @@ impl SettingsView {
         self.hits
             .iter()
             .rev()
-            .chain(&self.side_hits)
+            .chain(self.side_hits.iter().rev())
             .find(|(r, _)| inside(*r, x, y))
             .map(|(_, h)| *h)
     }
@@ -386,14 +469,21 @@ impl SettingsView {
                 return done;
             }
         }
+        if self.finding {
+            self.version += 1;
+            self.finding = false;
+        }
         match hit {
-            Some(Hit::Page(i)) => match &self.pages[i].kind {
-                PageKind::Link(command) => Action::Open(command.clone()),
-                _ => {
-                    self.select(i);
-                    Action::Redraw
-                }
-            },
+            Some(Hit::Find) => {
+                self.finding = true;
+                self.version += 1;
+                Action::Redraw
+            }
+            Some(Hit::Clear) => {
+                self.reset_query();
+                Action::Redraw
+            }
+            Some(Hit::Page(i)) => self.find_result(i),
             Some(Hit::Control(i)) => {
                 let Some(row) = self.rows().get(i).map(|r| (*r).clone()) else {
                     return Action::Nothing;
@@ -544,6 +634,33 @@ impl SettingsView {
                 },
             };
         }
+        if k.ctrl && matches!(k.key,Key::Char(c) if mimshel_core::input::latin(c)=='f') {
+            self.finding = true;
+            self.open = None;
+            self.version += 1;
+            return Action::Redraw;
+        }
+        if k.key == Key::Escape && self.open.is_none() && (self.finding || !self.query.is_empty()) {
+            self.reset_query();
+            return Action::Redraw;
+        }
+        if self.finding {
+            if k.key == Key::Return {
+                return match self.pages.iter().position(|page| self.matches_page(page)) {
+                    Some(i) => self.find_result(i),
+                    None => Action::Nothing,
+                };
+            }
+            if self.query.text().chars().count() >= 100 && !k.ctrl && matches!(k.key, Key::Char(_))
+            {
+                return Action::Nothing;
+            }
+            if self.query.key(k) != Edit::Ignored {
+                self.side_scroll = 0.0;
+                self.version += 1;
+                return Action::Redraw;
+            }
+        }
         if self.open.is_some() && k.key == Key::Escape {
             self.open = None;
             return Action::Redraw;
@@ -560,7 +677,9 @@ impl SettingsView {
                     } else {
                         (i + 1) % n
                     };
-                    if !matches!(self.pages[i].kind, PageKind::Link(_)) {
+                    if self.matches_page(&self.pages[i])
+                        && !matches!(self.pages[i].kind, PageKind::Link(_))
+                    {
                         break;
                     }
                 }
@@ -580,7 +699,7 @@ impl SettingsView {
             Some(c) if (c.width(), c.height()) == self.size => (c, false),
             _ => {
                 let mut c = Canvas::new(self.size.0, self.size.1).expect("size is not zero");
-                c.fill(color(BG));
+                c.fill(color(theme().bg()));
                 (c, true)
             }
         };
@@ -628,7 +747,7 @@ impl SettingsView {
                     .unwrap_or_else(|| Canvas::new(cw, self.size.1).expect("size is not zero"));
                 self.hits.clear();
                 self.tracks.clear();
-                c.fill(color(BG));
+                c.fill(color(theme().bg()));
                 let popup = self.draw_page(&mut c, fonts);
                 if let Some((row, x, y, bw)) = popup {
                     self.draw_popup(&mut c, fonts, row, (x, y, bw));
@@ -644,10 +763,13 @@ impl SettingsView {
 
     fn draw_sidebar(&mut self, pm: &mut Canvas, fonts: &mut Fonts, icons: &mut Icons) {
         let h = self.size.1 as f32;
-        fill(pm, (0.0, 0.0, SIDEBAR_W, h), SIDEBAR, 0.0);
-        let mut y = 12.0 - self.side_scroll;
+        fill(pm, (0.0, 0.0, SIDEBAR_W, h), theme().panel(), 0.0);
+        let mut y = 46.0 - self.side_scroll;
         let mut was_link = None;
         for i in 0..self.pages.len() {
+            if !self.matches_page(&self.pages[i]) {
+                continue;
+            }
             let link = self.pages[i].system;
             if was_link != Some(link) {
                 let title = if link {
@@ -658,20 +780,32 @@ impl SettingsView {
                 if was_link.is_some() {
                     y += 8.0;
                 }
-                self.texts
-                    .draw(fonts, pm, title, &HEADER, SIDE_PAD + 10.0, y + 8.0, None);
+                self.texts.draw(
+                    fonts,
+                    pm,
+                    title,
+                    &header_style(),
+                    SIDE_PAD + 10.0,
+                    y + 8.0,
+                    None,
+                );
                 y += SIDE_HEADER;
                 was_link = Some(link);
             }
-            let r = (SIDE_PAD, y, SIDEBAR_W - 2.0 * SIDE_PAD, SIDE_ROW);
+            let r = (
+                SIDE_PAD,
+                y,
+                SIDEBAR_W - 2.0 * SIDE_PAD,
+                theme().density(28.0, 25.0),
+            );
             let selected = i == self.page;
             if selected {
-                fill(pm, r, ACCENT, 7.0);
+                fill(pm, r, theme().selected(), 7.0);
             } else if self.hover == Some(Hit::Page(i)) {
-                fill(pm, r, HOVER, 7.0);
+                fill(pm, r, theme().hover(), 7.0);
             }
             let page = &self.pages[i];
-            let icon_y = y + (SIDE_ROW - SIDE_ICON as f32) / 2.0;
+            let icon_y = y + (theme().density(28.0, 25.0) - SIDE_ICON as f32) / 2.0;
             if let Some(icon) = icons.get(page.icon, SIDE_ICON) {
                 pm.draw_icon(
                     icon.as_ref(),
@@ -680,9 +814,13 @@ impl SettingsView {
                     &PixmapPaint::default(),
                 );
             }
-            let text = if selected { &TEXT_SEL } else { &TEXT };
+            let text = if selected {
+                &text_sel_style()
+            } else {
+                &text_style()
+            };
             let tx = SIDE_PAD + 8.0 + SIDE_ICON as f32 + 10.0;
-            let ty = y + (SIDE_ROW - text.line_height()) / 2.0;
+            let ty = y + (theme().density(28.0, 25.0) - text.line_height()) / 2.0;
             fonts.draw(
                 pm,
                 &page.title,
@@ -692,9 +830,65 @@ impl SettingsView {
                 Some(r.2 - (tx - SIDE_PAD) - 8.0),
             );
             self.side_hits.push((r, Hit::Page(i)));
-            y += SIDE_ROW + 2.0;
+            y += theme().density(28.0, 25.0) + 2.0;
         }
         self.side_h = y + self.side_scroll + 12.0;
+        if was_link.is_none() {
+            self.texts.draw(
+                fonts,
+                pm,
+                t(self.lang, "settings.no_matches"),
+                &value_style(),
+                20.0,
+                64.0,
+                Some(SIDEBAR_W - 38.0),
+            );
+        }
+        fill(pm, (0.0, 0.0, SIDEBAR_W, 46.0), theme().panel(), 0.0);
+        let r = (SIDE_PAD, 10.0, SIDEBAR_W - 2.0 * SIDE_PAD, 31.0);
+        fill(
+            pm,
+            r,
+            if self.finding {
+                theme().accent
+            } else {
+                theme().line()
+            },
+            8.0,
+        );
+        fill(
+            pm,
+            (r.0 + 1.0, r.1 + 1.0, r.2 - 2.0, r.3 - 2.0),
+            theme().bg(),
+            7.0,
+        );
+        self.side_hits
+            .push(((0.0, 0.0, SIDEBAR_W, 46.0), Hit::Find));
+        let placeholder = self.query.is_empty();
+        let value = if placeholder {
+            t(self.lang, "settings.find")
+        } else {
+            self.query.text()
+        };
+        let style = if placeholder {
+            value_style()
+        } else {
+            text_style()
+        };
+        self.texts
+            .draw(fonts, pm, value, &style, 21.0, 17.0, Some(r.2 - 42.0));
+        if self.finding {
+            let dx = fonts
+                .measure(self.query.before_cursor(), &text_style())
+                .min(r.2 - 42.0);
+            fill(pm, (20.0 + dx, 17.0, 1.3, 17.0), theme().link(), 0.0);
+        }
+        if !placeholder {
+            self.texts
+                .draw(fonts, pm, "×", &text_style(), SIDEBAR_W - 30.0, 16.0, None);
+            self.side_hits
+                .push(((SIDEBAR_W - 40.0, 10.0, 30.0, 31.0), Hit::Clear));
+        }
     }
 
     /// Draws the page (scrolled); returns where the open popup goes:
@@ -706,7 +900,7 @@ impl SettingsView {
         fonts.draw(
             pm,
             &page.title,
-            &TITLE,
+            &title_style(),
             PAD,
             top + 18.0,
             Some(w - 2.0 * PAD),
@@ -722,7 +916,7 @@ impl SettingsView {
                             fonts,
                             pm,
                             title,
-                            &SMALL,
+                            &small_style(),
                             PAD + 4.0,
                             y,
                             Some(w - 2.0 * PAD),
@@ -731,10 +925,25 @@ impl SettingsView {
                     }
                     let heights: Vec<f32> = group.rows.iter().map(row_height).collect();
                     let box_h: f32 = heights.iter().sum();
-                    fill(pm, (PAD, y, w - 2.0 * PAD, box_h), BOX, 10.0);
+                    fill(pm, (PAD, y, w - 2.0 * PAD, box_h), theme().hover(), 10.0);
                     for (n, row) in group.rows.iter().enumerate() {
                         if n > 0 {
-                            fill(pm, (PAD + 14.0, y, w - 2.0 * PAD - 28.0, 1.0), LINE, 0.0);
+                            fill(
+                                pm,
+                                (PAD + 14.0, y, w - 2.0 * PAD - 28.0, 1.0),
+                                theme().line(),
+                                0.0,
+                            );
+                        }
+                        if !self.query.is_empty()
+                            && Self::matches_row(row, &self.query.text().trim().to_lowercase())
+                        {
+                            fill(
+                                pm,
+                                (PAD, y, w - 2.0 * PAD, heights[n]),
+                                theme().selected(),
+                                8.0,
+                            );
                         }
                         if let Some(p) = self.draw_row(pm, fonts, row, index, y, w) {
                             popup = Some(p);
@@ -751,10 +960,10 @@ impl SettingsView {
             PageKind::Link(_) => {
                 let text = t(self.lang, "settings.link_text");
                 self.texts
-                    .draw(fonts, pm, text, &VALUE, PAD, y, Some(w - 2.0 * PAD));
+                    .draw(fonts, pm, text, &value_style(), PAD, y, Some(w - 2.0 * PAD));
                 y += 32.0;
                 let label = t(self.lang, "settings.open");
-                let bw = self.texts.measure(fonts, label, &TEXT) + 32.0;
+                let bw = self.texts.measure(fonts, label, &text_style()) + 32.0;
                 let r = (PAD, y, bw, CONTROL_H + 2.0);
                 self.button(pm, fonts, r, label, Hit::Open, true);
                 y += 40.0;
@@ -767,12 +976,12 @@ impl SettingsView {
         }
         if let Some(status) = &self.status {
             let h = pm.height() as f32;
-            fill(pm, (0.0, h - 30.0, w, 30.0), BG, 0.0);
+            fill(pm, (0.0, h - 30.0, w, 30.0), theme().bg(), 0.0);
             self.texts.draw(
                 fonts,
                 pm,
                 status,
-                &STATUS,
+                &status_style(),
                 PAD,
                 h - 24.0,
                 Some(w - 2.0 * PAD),
@@ -792,19 +1001,23 @@ impl SettingsView {
     ) -> Option<(usize, f32, f32, f32)> {
         let x0 = PAD + 14.0;
         let right = w - PAD - 14.0;
-        let ly = y + (ROW_H - TEXT.line_height()) / 2.0;
-        let control_y = y + (ROW_H - CONTROL_H) / 2.0;
-        let label_w = (right - x0 - 200.0).max(120.0);
+        let ly = y + (theme().density(44.0, 38.0) - text_style().line_height()) / 2.0;
+        let control_y = y + (theme().density(44.0, 38.0) - CONTROL_H) / 2.0;
+        let label_w = if matches!(row.control, Control::Switch { .. } | Control::None) {
+            right - x0 - 52.0
+        } else {
+            (right - x0 - 200.0).max(120.0)
+        };
         self.texts
-            .draw(fonts, pm, &row.label, &TEXT, x0, ly, Some(label_w));
+            .draw(fonts, pm, &row.label, &text_style(), x0, ly, Some(label_w));
         if let Some(hint) = &row.hint {
             self.texts.draw(
                 fonts,
                 pm,
                 hint,
-                &SMALL,
+                &small_style(),
                 x0,
-                y + ROW_H - 10.0,
+                y + theme().density(44.0, 38.0) - 10.0,
                 Some(right - x0),
             );
         }
@@ -822,14 +1035,20 @@ impl SettingsView {
                 if label.is_empty() {
                     label = t(self.lang, "settings.choose").to_string();
                 }
-                let bw = (self.texts.measure(fonts, &label, &TEXT) + 40.0).clamp(110.0, 280.0);
+                let bw = (self.texts.measure(fonts, &label, &text_style()) + 40.0)
+                    .clamp(110.0, (right - x0 - label_w - 8.0).clamp(110.0, 280.0));
                 let r = (right - bw, control_y, bw, CONTROL_H);
-                fill(pm, r, if hover { BUTTON_HOVER } else { BUTTON }, 6.0);
+                fill(
+                    pm,
+                    r,
+                    if hover { theme().off() } else { theme().line() },
+                    6.0,
+                );
                 self.texts.draw(
                     fonts,
                     pm,
                     &label,
-                    &TEXT,
+                    &text_style(),
                     r.0 + 10.0,
                     r.1 + 4.0,
                     Some(bw - 34.0),
@@ -845,11 +1064,16 @@ impl SettingsView {
                 let on = value != *off;
                 let r = (
                     right - SWITCH_W,
-                    y + (ROW_H - SWITCH_H) / 2.0,
+                    y + (theme().density(44.0, 38.0) - SWITCH_H) / 2.0,
                     SWITCH_W,
                     SWITCH_H,
                 );
-                fill(pm, r, if on { ACCENT } else { OFF }, SWITCH_H / 2.0);
+                fill(
+                    pm,
+                    r,
+                    if on { theme().accent } else { theme().off() },
+                    SWITCH_H / 2.0,
+                );
                 let kx = if on {
                     r.0 + SWITCH_W - SWITCH_H / 2.0
                 } else {
@@ -873,11 +1097,11 @@ impl SettingsView {
                     _ => value.parse().unwrap_or(*min),
                 };
                 let tx = right - SLIDER_W;
-                let cy = y + ROW_H / 2.0;
-                fill(pm, (tx, cy - 2.0, SLIDER_W, 4.0), OFF, 2.0);
+                let cy = y + theme().density(44.0, 38.0) / 2.0;
+                fill(pm, (tx, cy - 2.0, SLIDER_W, 4.0), theme().off(), 2.0);
                 let k = (v.saturating_sub(*min)) as f32 / (*max - *min).max(1) as f32;
                 let kx = tx + SLIDER_W * k.clamp(0.0, 1.0);
-                fill(pm, (tx, cy - 2.0, kx - tx, 4.0), ACCENT, 2.0);
+                fill(pm, (tx, cy - 2.0, kx - tx, 4.0), theme().accent, 2.0);
                 if let Some(c) = circle(kx, cy, if hover { 10.0 } else { 9.0 }) {
                     pm.fill_path(
                         &c,
@@ -888,31 +1112,41 @@ impl SettingsView {
                     );
                 }
                 let text = v.to_string();
-                let vw = self.texts.measure(fonts, &text, &VALUE);
+                let vw = self.texts.measure(fonts, &text, &value_style());
                 fonts.draw(
                     pm,
                     &text,
-                    &VALUE,
+                    &value_style(),
                     tx - 14.0 - vw,
-                    cy - VALUE.line_height() / 2.0,
+                    cy - value_style().line_height() / 2.0,
                     None,
                 );
                 self.tracks.insert(index, (content_x + tx, SLIDER_W));
                 self.hits.push((
-                    (content_x + tx - 10.0, y, SLIDER_W + 20.0, ROW_H),
+                    (
+                        content_x + tx - 10.0,
+                        y,
+                        SLIDER_W + 20.0,
+                        theme().density(44.0, 38.0),
+                    ),
                     Hit::Control(index),
                 ));
             }
             Control::Button(label) => {
-                let bw = self.texts.measure(fonts, label, &TEXT) + 28.0;
+                let bw = self.texts.measure(fonts, label, &text_style()) + 28.0;
                 let r = (right - bw, control_y, bw, CONTROL_H);
-                fill(pm, r, if hover { BUTTON_HOVER } else { BUTTON }, 6.0);
-                let lw = self.texts.measure(fonts, label, &TEXT);
+                fill(
+                    pm,
+                    r,
+                    if hover { theme().off() } else { theme().line() },
+                    6.0,
+                );
+                let lw = self.texts.measure(fonts, label, &text_style());
                 self.texts.draw(
                     fonts,
                     pm,
                     label,
-                    &TEXT,
+                    &text_style(),
                     r.0 + (bw - lw) / 2.0,
                     r.1 + 4.0,
                     None,
@@ -925,17 +1159,17 @@ impl SettingsView {
                 let fw = FIELD_W.min(right - x0 - 120.0).max(120.0);
                 let r = (right - fw, control_y, fw, CONTROL_H);
                 let editing = self.editing.as_ref().filter(|e| e.0 == index);
-                fill(pm, r, FIELD, 6.0);
+                fill(pm, r, theme().bg(), 6.0);
                 let edge = if editing.is_some() {
-                    ACCENT
+                    theme().accent
                 } else {
-                    FIELD_EDGE
+                    theme().line()
                 };
                 outline(pm, r, edge, 6.0, if editing.is_some() { 2.0 } else { 1.0 });
                 let (text, cursor) = match editing {
                     Some((_, f)) => (
                         f.text().to_string(),
-                        Some(self.texts.measure(fonts, f.before_cursor(), &TEXT)),
+                        Some(self.texts.measure(fonts, f.before_cursor(), &text_style())),
                     ),
                     None => (value.clone(), None),
                 };
@@ -943,14 +1177,19 @@ impl SettingsView {
                     fonts,
                     pm,
                     &text,
-                    &TEXT,
+                    &text_style(),
                     r.0 + 8.0,
                     r.1 + 4.0,
                     Some(fw - 16.0),
                 );
                 if let Some(cx) = cursor {
                     let cx = (r.0 + 8.0 + cx).min(r.0 + fw - 6.0);
-                    fill(pm, (cx, r.1 + 5.0, 1.5, CONTROL_H - 10.0), WHITE, 0.0);
+                    fill(
+                        pm,
+                        (cx, r.1 + 5.0, 1.5, CONTROL_H - 10.0),
+                        theme().text(),
+                        0.0,
+                    );
                 }
                 self.hits
                     .push(((content_x + r.0, r.1, r.2, r.3), Hit::Control(index)));
@@ -966,12 +1205,12 @@ impl SettingsView {
         fill(pm, (0.0, 0.0, w, h), [0, 0, 0, 0x90], 0.0);
         let (bw, bh) = (380.0_f32.min(w - 32.0), 150.0);
         let (x, y) = ((w - bw) / 2.0, (h - bh) / 2.0);
-        fill(pm, (x, y, bw, bh), MENU, 12.0);
-        outline(pm, (x, y, bw, bh), MENU_EDGE, 12.0, 1.0);
+        fill(pm, (x, y, bw, bh), theme().toolbar(), 12.0);
+        outline(pm, (x, y, bw, bh), theme().line(), 12.0, 1.0);
         let title = t(self.lang, "settings.keep_title");
         let bold = Style {
             weight: 700,
-            ..TEXT
+            ..text_style()
         };
         self.texts
             .draw(fonts, pm, title, &bold, x + 20.0, y + 20.0, Some(bw - 40.0));
@@ -980,15 +1219,15 @@ impl SettingsView {
             fonts,
             pm,
             &text,
-            &VALUE,
+            &value_style(),
             x + 20.0,
             y + 48.0,
             Some(bw - 40.0),
         );
         let keep = t(self.lang, "settings.keep");
         let revert = t(self.lang, "settings.revert");
-        let kw = self.texts.measure(fonts, keep, &TEXT) + 32.0;
-        let rw = self.texts.measure(fonts, revert, &TEXT) + 32.0;
+        let kw = self.texts.measure(fonts, keep, &text_style()) + 32.0;
+        let rw = self.texts.measure(fonts, revert, &text_style()) + 32.0;
         let by = y + bh - 20.0 - CONTROL_H - 2.0;
         let kx = x + bw - 20.0 - kw;
         self.button(
@@ -1020,7 +1259,7 @@ impl SettingsView {
             .unwrap_or_default();
         let widest = options
             .iter()
-            .map(|o| self.texts.measure(fonts, &o.1, &TEXT))
+            .map(|o| self.texts.measure(fonts, &o.1, &text_style()))
             .fold(0.0, f32::max);
         let mw = (widest + 44.0).max(bw);
         let h = pm.height() as f32;
@@ -1048,8 +1287,8 @@ impl SettingsView {
         };
         let mx = (x + bw - mw).clamp(8.0, (w - mw - 8.0).max(8.0));
         let r = (mx, my, mw, mh);
-        fill(pm, r, MENU, 8.0);
-        outline(pm, r, MENU_EDGE, 8.0, 1.0);
+        fill(pm, r, theme().toolbar(), 8.0);
+        outline(pm, r, theme().line(), 8.0, 1.0);
         for (i, (value, label)) in options.iter().enumerate() {
             let oy = my + 5.0 + i as f32 * OPTION_H - scroll;
             if oy < my + 2.0 || oy + OPTION_H > my + mh - 2.0 {
@@ -1057,7 +1296,7 @@ impl SettingsView {
             }
             let o = (mx + 5.0, oy, mw - 10.0, OPTION_H);
             if self.hover == Some(Hit::Option(i)) {
-                fill(pm, o, ACCENT, 5.0);
+                fill(pm, o, theme().selected(), 5.0);
             }
             if *value == current {
                 check(pm, o.0 + 12.0, oy + OPTION_H / 2.0);
@@ -1066,7 +1305,7 @@ impl SettingsView {
                 fonts,
                 pm,
                 label,
-                &TEXT,
+                &text_style(),
                 o.0 + 26.0,
                 oy + 4.0,
                 Some(o.2 - 32.0),
@@ -1096,20 +1335,20 @@ impl SettingsView {
                 outline(
                     pm,
                     (x - 4.0, ty - 4.0, tw + 8.0, th + 8.0),
-                    ACCENT,
+                    theme().accent,
                     11.0,
                     3.0,
                 );
             }
             match self.thumbs.get(value) {
                 Some(thumb) => pm.draw_icon(thumb.as_ref(), x, ty, &PixmapPaint::default()),
-                None => fill(pm, r, BOX, 8.0),
+                None => fill(pm, r, theme().hover(), 8.0),
             }
-            let lw = self.texts.measure(fonts, label, &TEXT).min(tw);
+            let lw = self.texts.measure(fonts, label, &text_style()).min(tw);
             fonts.draw(
                 pm,
                 label,
-                &TEXT,
+                &text_style(),
                 x + (tw - lw) / 2.0,
                 ty + th + 10.0,
                 Some(tw),
@@ -1120,7 +1359,7 @@ impl SettingsView {
         let lines = list.len().div_ceil(per_row) as f32;
         y += lines * (th + 44.0) + 8.0;
         let label = t(self.lang, "settings.wallpaper_pick");
-        let bw = self.texts.measure(fonts, label, &TEXT) + 32.0;
+        let bw = self.texts.measure(fonts, label, &text_style()) + 32.0;
         self.button(
             pm,
             fonts,
@@ -1143,18 +1382,18 @@ impl SettingsView {
     ) {
         let hover = self.hover == Some(hit);
         let bg = match (accent, hover) {
-            (true, _) => ACCENT,
-            (false, true) => BUTTON_HOVER,
-            (false, false) => BUTTON,
+            (true, _) => theme().accent,
+            (false, true) => theme().off(),
+            (false, false) => theme().line(),
         };
         fill(pm, r, bg, 6.0);
-        let lw = self.texts.measure(fonts, label, &TEXT);
+        let lw = self.texts.measure(fonts, label, &text_style());
         fonts.draw(
             pm,
             label,
-            &TEXT,
+            &text_style(),
             r.0 + (r.2 - lw) / 2.0,
-            r.1 + (r.3 - TEXT.line_height()) / 2.0,
+            r.1 + (r.3 - text_style().line_height()) / 2.0,
             None,
         );
         self.hits.push(((SIDEBAR_W + r.0, r.1, r.2, r.3), hit));
@@ -1283,9 +1522,9 @@ type Rect3 = (f32, f32, f32);
 
 fn row_height(row: &Row) -> f32 {
     if row.hint.is_some() {
-        ROW_H + HINT_H
+        theme().density(44.0, 38.0) + HINT_H
     } else {
-        ROW_H
+        theme().density(44.0, 38.0)
     }
 }
 
@@ -1375,7 +1614,7 @@ fn chevrons(pm: &mut Canvas, x: f32, y: f32) {
     pb.move_to(x - 3.5, y + 2.0);
     pb.line_to(x, y + 5.5);
     pb.line_to(x + 3.5, y + 2.0);
-    line(pm, pb, [0xd0, 0xd0, 0xd6, 0xff], 1.5);
+    line(pm, pb, theme().muted(), 1.5);
 }
 
 /// The check mark of the chosen option, centred at `(x, y)`.
@@ -1384,7 +1623,7 @@ fn check(pm: &mut Canvas, x: f32, y: f32) {
     pb.move_to(x - 4.5, y);
     pb.line_to(x - 1.5, y + 3.5);
     pb.line_to(x + 4.5, y - 3.5);
-    line(pm, pb, WHITE, 1.8);
+    line(pm, pb, theme().text(), 1.8);
 }
 
 fn line(pm: &mut Canvas, pb: PathBuilder, c: [u8; 4], width: f32) {
@@ -1407,6 +1646,59 @@ mod tests {
 
     fn view() -> SettingsView {
         SettingsView::new(Language::Ru, values(&Config::default()), Env::default())
+    }
+
+    #[test]
+    fn devices_available_during_discovery() {
+        let mut v = view();
+        v.show_page("devices");
+        assert_eq!(v.page_id(), "devices");
+        v.set_devices(crate::model::Devices {
+            hardware: vec![("memory", "16 GiB".to_owned())],
+            ..Default::default()
+        });
+        assert_eq!(v.page_id(), "devices");
+        v.show_page("appearance");
+        v.open = Some(0);
+        v.set_devices(Default::default());
+        assert_eq!(v.open, Some(0));
+    }
+
+    #[test]
+    fn find_setting_in_russian_and_use_escape() {
+        let mut v = view();
+        v.key(KeyPress {
+            ctrl: true,
+            ..KeyPress::plain(Key::Char('а'))
+        });
+        for c in "увеличение".chars() {
+            v.key(KeyPress::plain(Key::Char(c)));
+        }
+        assert!(v.finding);
+        v.key(KeyPress::plain(Key::Return));
+        assert_eq!(v.page_id(), "dock");
+        assert!(!v.finding);
+        v.key(KeyPress::plain(Key::Escape));
+        assert!(v.query.is_empty());
+    }
+    #[test]
+    fn switching_appearance_repaints_cached_surfaces() {
+        let mut v = view();
+        let mut fonts = Fonts::new("Inter");
+        let mut icons = Icons::new("hicolor");
+        for name in ["light", "dark"] {
+            let config = Config {
+                appearance: name.into(),
+                ..Config::default()
+            };
+            mimshel_core::theme::apply(&config);
+            v.set_values(Language::Ru, values(&config));
+            let pm = v.render(SIZE, &mut fonts, &mut icons);
+            for (x, color) in [(2, theme().panel()), (236, theme().bg())] {
+                let p = pm.pixel(x, 2).unwrap();
+                assert_eq!([p.red(), p.green(), p.blue(), p.alpha()], color);
+            }
+        }
     }
 
     fn drawn(v: &mut SettingsView) {

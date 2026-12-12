@@ -202,15 +202,16 @@ pub fn render(
     lang: Language,
 ) -> Option<Canvas> {
     let mut frame = Canvas::new(size.0.max(1), size.1.max(1))?;
-    frame.fill(Color::from_rgba8(0x26, 0x26, 0x29, 255));
+    let [r, g, b, a] = mimshel_core::theme::current().panel();
+    frame.fill(Color::from_rgba8(r, g, b, a));
     let title = Style {
         size: 13.0,
-        color: [0xf2, 0xf2, 0xf7, 255],
+        color: mimshel_core::theme::current().text(),
         weight: 400,
     };
     let small = Style {
         size: 11.0,
-        color: [0x98, 0x98, 0x9f, 255],
+        color: mimshel_core::theme::current().muted(),
         weight: 400,
     };
     let w = size.0 as f32;
@@ -222,7 +223,7 @@ pub fn render(
                 &mut frame,
                 (TEXT_X, y, w - TEXT_X, 1.0),
                 0.0,
-                [255, 255, 255, 20],
+                mimshel_core::theme::current().line(),
             );
         }
         let icon = if row.is_dir {
@@ -252,7 +253,7 @@ pub fn render(
             &mut frame,
             (TEXT_X, bar_y, bar_w, 5.0),
             2.5,
-            [255, 255, 255, 34],
+            mimshel_core::theme::current().line(),
         );
         let progress = if row.phase == Phase::Counting {
             0.0
@@ -264,7 +265,7 @@ pub fn render(
                 &mut frame,
                 (TEXT_X, bar_y, (bar_w * progress).max(5.0), 5.0),
                 2.5,
-                [10, 132, 255, 255],
+                mimshel_core::theme::current().accent,
             );
         }
         stop_button(&mut frame, (w - STOP_RIGHT, y + BAR_Y), row.stoppable());
@@ -284,9 +285,15 @@ pub fn render(
 /// possible (the originals are being removed).
 fn stop_button(frame: &mut Canvas, (cx, cy): (f32, f32), enabled: bool) {
     let (bg, cross) = if enabled {
-        ([255, 255, 255, 46], [0xd8, 0xd8, 0xdc, 255])
+        (
+            mimshel_core::theme::current().off(),
+            mimshel_core::theme::current().text(),
+        )
     } else {
-        ([255, 255, 255, 16], [0x70, 0x70, 0x75, 255])
+        (
+            mimshel_core::theme::current().hover(),
+            mimshel_core::theme::current().muted(),
+        )
     };
     let mut pb = tiny_skia::PathBuilder::new();
     pb.push_circle(cx, cy, STOP_R);

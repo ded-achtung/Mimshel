@@ -58,6 +58,7 @@ pub enum DesktopCommand {
 
 /// Что приходит столу из его потоков.
 pub enum DesktopMsg {
+    Created(Option<PathBuf>, (f32, f32)),
     Renamed {
         path: PathBuf,
         target: PathBuf,
@@ -341,6 +342,7 @@ impl DesktopUi {
                 }
                 self.open_picker(d)?;
             }
+            DesktopMsg::Created(path, at) => self.created(path, at),
             DesktopMsg::Renamed { path, target } => {
                 if let (Some(old), Some(name)) = (path.file_name(), target.file_name()) {
                     self.grid
@@ -1029,13 +1031,15 @@ impl DesktopUi {
     fn run(&mut self, d: &Display, command: DesktopCommand) -> Result<()> {
         let item = self.grid.selected().cloned();
         match command {
-            DesktopCommand::NewFolder => {
-                let path = desktop_files::new_folder(&self.dir);
-                self.created(path);
-            }
-            DesktopCommand::NewTextFile => {
-                let path = desktop_files::new_text_file(&self.dir);
-                self.created(path);
+            DesktopCommand::NewFolder | DesktopCommand::NewTextFile => {
+                let (at, tx, dir) = (self.menu_at, self.tx.clone(), self.dir.clone());
+                desktop_files::create_async(
+                    dir,
+                    matches!(command, DesktopCommand::NewFolder),
+                    move |path| {
+                        let _ = tx.send(Msg::Desktop(Box::new(DesktopMsg::Created(path, at))));
+                    },
+                );
             }
             DesktopCommand::Paste => desktop_files::paste(self.dir.clone()),
             DesktopCommand::Arrange => {
@@ -1080,13 +1084,13 @@ impl DesktopUi {
 
     /// Создали папку или файл: значок — в клетке под правым щелчком (занята
     /// — рядом), выделен, и сразу поле для имени.
-    fn created(&mut self, path: Option<PathBuf>) {
+    fn created(&mut self, path: Option<PathBuf>, at: (f32, f32)) {
         let Some(path) = path else {
             return;
         };
         let slot = self
             .grid
-            .free_slot_near(self.grid.slot_at(self.menu_at.0, self.menu_at.1), None);
+            .free_slot_near(self.grid.slot_at(at.0, at.1), None);
         if let Some(name) = path.file_name() {
             self.grid.place_name(&name.to_string_lossy(), slot);
             desktop_files::save_places(self.grid.saved());
