@@ -11,11 +11,11 @@ cargo build -p mimshel-compositor --locked
 MIMSHEL_TIMING=1 target/debug/mimshel-compositor --nested -- kitty
 ```
 
-The compositor prints `WAYLAND_DISPLAY=wayland-N`. Existing socket names and
-lock files are skipped, including stale ones. The launched command receives
-this display and no `DISPLAY` or inherited `WAYLAND_SOCKET`. Closing the host
-window terminates the launched command. Without a command, launch clients
-separately using the printed display name.
+The compositor prints both `WAYLAND_DISPLAY=wayland-N` and `DISPLAY=:N`.
+It skips occupied socket names. The launched command receives the nested
+Wayland socket path and XWayland display, with `WAYLAND_SOCKET` cleared.
+Closing the host window terminates the launched command. Without a command,
+launch clients separately using the printed display names.
 
 Click to focus and raise a window. Drag our title bar (or Super + left drag)
 to move it; the title bar stays below the output's top edge. A six-point
@@ -54,14 +54,13 @@ Timing includes GPU completion and excludes presentation/vsync waiting.
 `cargo test -p mimshel-compositor --locked` tests model policy and a real
 Wayland connection with shm toplevels and decoration negotiation on a private temporary socket, with
 no output, GPU or X server. The private socket avoids changing the test
-process's environment. An ignored `nested_client` test is a stationary shm
-client for manual Xvfb smoke runs:
+process's environment. The nested test runs a real client under Xvfb, checks
+that XWayland is distinct from the host, connects to both displays and maps
+two shared-memory windows. It checks that the client completed its work even
+when the compositor exits successfully.
 
 ```sh
-cargo test -p mimshel-compositor --test headless --no-run --locked
-# Use the headless-* executable printed by Cargo:
-xvfb-run -a target/debug/mimshel-compositor --nested -- \
-  target/debug/deps/headless-HASH --exact nested_client --ignored --nocapture
+xvfb-run -a cargo test -p mimshel-compositor --test headless --locked -- --exact nested_displays
 ```
 
 ## Validation (2026-10-31, sandbox)

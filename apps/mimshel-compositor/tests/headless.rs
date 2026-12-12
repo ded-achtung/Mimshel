@@ -303,12 +303,58 @@ fn real_clients_stack_and_restore_focus() {
     thread.join().unwrap();
 }
 
-/// A real shm client for the manual nested smoke test. The harness launches this
-/// test as the compositor's command, so it also checks DISPLAY is removed.
+/// Check the client's result independently of the compositor's exit status.
 #[test]
-#[ignore = "launched by the nested smoke driver under Xvfb"]
+fn nested_displays() {
+    use smithay::reexports::rustix::process::{Pid, Signal, kill_process};
+    use std::{process::Command, time::Instant};
+    let Some(host) = std::env::var_os("DISPLAY") else {
+        return;
+    };
+    if Command::new("Xwayland").arg("-version").output().is_err() {
+        return;
+    }
+    let runtime = tempfile::tempdir().unwrap();
+    let ready = runtime.path().join("both-displays-ok");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_mimshel-compositor"))
+        .args(["--nested", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "nested_client", "--ignored", "--nocapture"])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("MIMSHEL_TEST_HOST_DISPLAY", host)
+        .env("MIMSHEL_TEST_READY", &ready)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.exists() && Instant::now() < deadline {
+        assert!(
+            server.try_wait().unwrap().is_none(),
+            "nested compositor exited early"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = kill_process(Pid::from_child(&server), Signal::TERM);
+    let status = server.wait().unwrap();
+    assert!(
+        ready.exists(),
+        "the nested client did not finish its display checks"
+    );
+    assert!(status.success(), "compositor shutdown failed: {status}");
+}
+
+/// A stationary shm client. The nested compositor launches it on its own
+/// Wayland socket and XWayland display, distinct from the host X server.
+#[test]
+#[ignore = "launched by nested_displays under Xvfb"]
 fn nested_client() {
-    assert!(std::env::var_os("DISPLAY").is_none());
+    assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
+    let display = std::env::var_os("DISPLAY").expect("missing XWayland display");
+    if let Some(host) = std::env::var_os("MIMSHEL_TEST_HOST_DISPLAY") {
+        assert_ne!(display, host);
+    }
+    let (_xwayland, _) = x11rb::connect(None).unwrap();
     let connection = Connection::connect_to_env().unwrap();
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
@@ -340,6 +386,10 @@ fn nested_client() {
         surface.commit();
         queue.roundtrip(&mut client).unwrap();
         windows.push((surface, xdg, top, file, pool, buffer));
+    }
+    if let Some(ready) = std::env::var_os("MIMSHEL_TEST_READY") {
+        std::fs::write(ready, b"ok").unwrap();
+        return;
     }
     // No frame requests or redraw loop: these surfaces must become truly idle.
     std::thread::sleep(Duration::from_secs(30));
