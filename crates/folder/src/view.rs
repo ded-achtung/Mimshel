@@ -1346,7 +1346,7 @@ impl FolderView {
             Key::PageDown => redraw_if(self.scroll_by(page)),
             Key::Return => self.open_selected(),
             Key::BackSpace => self.go_back(),
-            Key::F(5) => return Action::Load,
+            Key::F(5) => Action::Load,
             Key::F2 => match self.selected[..] {
                 [i] => match self.items.get(i) {
                     Some(item) => Action::Rename(item.path.clone()),
@@ -2640,7 +2640,7 @@ mod tests {
             let mut scanned = item(".текст — 1.md", Kind::File);
             scanned.path = file.clone();
             v.set_items(vec![scanned]);
-            assert_eq!(v.selected_paths(), [file.clone()]);
+            assert_eq!(v.selected_paths().as_slice(), std::slice::from_ref(&file));
         }
         v.start_input(Input::Path);
         assert!(v.paste_text(".."));
