@@ -21,3 +21,20 @@ pub mod report;
 mod sys;
 pub mod terminal;
 pub mod themes;
+
+/// Progress output must never abort a restore or trigger the panic reporter
+/// when a reader such as head has already exited.
+pub fn cli_output(args: std::fmt::Arguments<'_>) {
+    use std::io::{self, Write};
+    if let Err(error) = io::stdout().lock().write_fmt(args)
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        let _ = writeln!(io::stderr().lock(), "Ошибка вывода команды: {error}");
+    }
+}
+
+#[macro_export]
+macro_rules! cli_println {
+    () => { $crate::cli_output(format_args!("\n")) };
+    ($($arg:tt)*) => { $crate::cli_output(format_args!("{}\n",format_args!($($arg)*))) };
+}

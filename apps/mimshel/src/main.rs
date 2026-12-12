@@ -25,6 +25,7 @@ mod transfer_job;
 mod transfer_ui;
 mod ui;
 
+use mimshel_setup::cli_println as println;
 use std::collections::HashMap;
 use std::time::Instant;
 

@@ -9,6 +9,7 @@
 //! перезапускает части Xfce. A copy made with Mimshel's parts on is finished
 //! by applying its own settings again (`parts::apply`).
 
+use crate::cli_println as println;
 use std::path::{Path, PathBuf};
 
 use mimshel_core::config::Config;

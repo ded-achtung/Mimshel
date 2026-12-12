@@ -8,6 +8,7 @@
 //! уведомления), и только потом запускаются прежние программы, если части
 //! возвращены им: служба к этому времени уже отпустила их имена.
 
+use crate::cli_println as println;
 use std::path::Path;
 
 use mimshel_core::config::{Config, DockHide};

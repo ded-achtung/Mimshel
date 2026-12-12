@@ -135,3 +135,29 @@ fn private_report_from_fake_home() {
     assert!(system.contains("Kernel:"));
     assert!(system.contains("[look] scale (effective): 1.5"));
 }
+
+#[test]
+fn closing_the_reader_of_a_restore_plan_does_not_report_a_crash() {
+    let home = tempfile::tempdir().unwrap();
+    let saved = home
+        .path()
+        .join(".local/share/mimshel/backups/20261212-120000-original");
+    fs::create_dir_all(saved.join("had")).unwrap();
+    fs::write(saved.join("plank.dconf"), "").unwrap();
+    for file in ["gtk-4.0", "plank.desktop"] {
+        fs::write(saved.join("had").join(file), "no").unwrap();
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_mimshel"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["restore", "--dry-run"])
+        .stdout(writer)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!home.path().join(".local/state/mimshel/crashes").exists());
+    assert_eq!(fs::read_dir(saved.parent().unwrap()).unwrap().count(), 1);
+}

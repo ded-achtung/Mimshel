@@ -1391,6 +1391,7 @@ dependencies = [
  "mimshel-x11",
  "pam",
  "rustix 0.38.44",
+ "tempfile",
  "tiny-skia",
  "toml_edit",
  "zeroize",

@@ -2,6 +2,7 @@
 //! `mimshel apply`, `mimshel config`. Сама работа — в `crates/setup`.
 
 use mimshel_core::config::{self, PARTS, SETTINGS, set_value, setting_value};
+use mimshel_setup::cli_println as println;
 use mimshel_setup::doctor::{Check, apply_names, checks, fix_parts};
 use mimshel_setup::parts::{APPLY_PARTS, apply};
 
@@ -48,7 +49,7 @@ pub fn doctor(fix: bool) -> i32 {
         .filter(|c| !c.ok)
         .collect();
     for c in &left {
-        print!("всё ещё не так: ");
+        mimshel_setup::cli_output(format_args!("всё ещё не так: "));
         print_check(c);
     }
     if left.is_empty() {
@@ -63,7 +64,7 @@ pub fn doctor(fix: bool) -> i32 {
 /// The exit code is `doctor`'s: 0 — all is well, 1 — something is not.
 pub fn doctor_json() -> i32 {
     let found = checks(&load_config(), config_path().as_deref());
-    print!("{}", mimshel_setup::doctor::json(&found));
+    mimshel_setup::cli_output(format_args!("{}", mimshel_setup::doctor::json(&found)));
     i32::from(found.iter().any(|c| !c.ok))
 }
 
