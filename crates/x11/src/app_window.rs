@@ -35,6 +35,7 @@ impl Display {
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
             | EventMask::POINTER_MOTION
+            | EventMask::FOCUS_CHANGE
             | EventMask::LEAVE_WINDOW
             | EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY;
@@ -114,6 +115,40 @@ impl Display {
 }
 
 impl AppWindow {
+    /// Inhibit global bindings only for the focused shortcut editor. The
+    /// settings event loop ends this on a chord, cancellation or timeout.
+    pub fn capture_shortcut(&self, d: &Display, enable: bool) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        use x11rb::{
+            CURRENT_TIME,
+            protocol::xproto::{GrabMode, GrabStatus},
+        };
+        if enable {
+            if d.conn.get_input_focus()?.reply()?.focus != self.window {
+                return Ok(false);
+            }
+            let status = d
+                .conn
+                .grab_keyboard(
+                    false,
+                    self.window,
+                    CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .reply()?
+                .status;
+            if status != GrabStatus::SUCCESS {
+                return Ok(false);
+            }
+            d.recording.store(true, Ordering::Release);
+        } else {
+            d.recording.store(false, Ordering::Release);
+            d.conn.ungrab_keyboard(CURRENT_TIME)?.check()?;
+        }
+        Ok(true)
+    }
+
     pub fn id(&self) -> u32 {
         self.window
     }

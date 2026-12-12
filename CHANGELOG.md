@@ -25,9 +25,12 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 - Choose a theme, accent and spacing from previews in System Settings.
   Ctrl+F finds matching controls and colors. Use the arrow keys and Enter
   to open a result. An arrow marks pages that open another window.
-- Settings now has links to Xfce shortcuts and autostart,
-  and a Devices page with CPU, memory, GPU, sound input and output and
-  power profiles where supported. Device discovery runs in the background.
+- On X11, Keyboard Shortcuts shows Xfce actions on an interactive keyboard.
+  Select an action and click keys or record a chord. Save checks for conflicts
+  across programs and the window manager. Escape cancels the edit.
+- Settings now links to Xfce autostart and shows CPU, memory, GPU, sound
+  input and output and power profiles on the Devices page where supported.
+  Device discovery runs in the background.
 - On Xfwm, enable the optional Keyboard shortcuts to tile windows with
   Super+arrows and Super+Home, End, Page Up or Page Down. Super+1 through
   Super+4 select available workspaces. Occupied shortcuts are skipped.

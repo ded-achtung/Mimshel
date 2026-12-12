@@ -6,6 +6,7 @@
 
 mod appearance;
 mod navigation;
+mod shortcuts;
 mod symbols;
 
 use mimshel_core::theme::{alpha, current as theme};
@@ -78,6 +79,11 @@ fn status_style() -> Style {
 /// What a click or a key asks the window to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    ReadShortcuts,
+    Rebind(
+        mimshel_core::shortcuts::Binding,
+        mimshel_core::shortcuts::Chord,
+    ),
     Nothing,
     Redraw,
     /// Write `key = value` (as `mimshel set` takes it) and apply it.
@@ -95,6 +101,7 @@ pub enum Action {
 /// A place in the window that reacts to the pointer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
+    Shortcut(shortcuts::Target),
     Find,
     Clear,
     Page(usize),
@@ -124,6 +131,7 @@ pub struct SettingsView {
     values: HashMap<String, String>,
     env: Env,
     pages: Vec<Page>,
+    shortcuts: shortcuts::Editor,
     /// The page shown.
     page: usize,
     size: (u32, u32),
@@ -205,6 +213,7 @@ impl SettingsView {
             values,
             env,
             pages,
+            shortcuts: shortcuts::Editor::default(),
             page: 0,
             size: SIZE,
             scroll: 0.0,
@@ -304,6 +313,10 @@ impl SettingsView {
 
     /// The window already wakes once a second for display confirmations.
     pub fn tick(&mut self) -> Action {
+        if self.shortcuts.tick() {
+            self.version += 1;
+            return Action::Redraw;
+        }
         if self.applied_ticks == 0 {
             return Action::Nothing;
         }
@@ -372,11 +385,13 @@ impl SettingsView {
             "sound" => "volume microphone headphones громкость микрофон наушники звук",
             "bluetooth" => "headphones наушники блютуз bluetooth",
             "displays" => "screen display monitor частота разрешение экран монитор",
-            "keyboard" | "shortcuts" => "keys клавиши раскладка горячие",
+            "keyboard" => "keys клавиши раскладка",
+            "shortcuts" => "keys горячие клавиши комбинации клавиатура hotkeys",
             "power" => "battery батарея питание энергия",
             _ => "",
         };
         aliases.contains(&q)
+            || (page.kind == PageKind::Shortcuts && self.shortcuts.matches(self.lang, &q))
             || matches!(&page.kind,PageKind::Rows(groups) if groups.iter().any(|g|
             g.title.as_ref().is_some_and(|s|s.to_lowercase().contains(&q)) ||
             g.rows.iter().any(|r| Self::matches_row(r,&q))))
@@ -399,6 +414,11 @@ impl SettingsView {
     fn result(&self) -> Option<usize> {
         self.search_cursor
             .filter(|&i| self.pages.get(i).is_some_and(|p| self.matches_page(p)))
+            .or_else(|| {
+                self.pages
+                    .iter()
+                    .position(|p| p.title.to_lowercase() == self.query.text().trim().to_lowercase())
+            })
             .or_else(|| self.pages.iter().position(|p| self.matches_page(p)))
     }
 
@@ -421,6 +441,7 @@ impl SettingsView {
 
     fn reset_query(&mut self) {
         self.query.clear();
+        self.shortcuts.reveal = true;
         self.search_cursor = None;
         self.reveal_side = true;
         self.finding = false;
@@ -429,6 +450,7 @@ impl SettingsView {
     }
 
     fn select(&mut self, page: usize) {
+        self.shortcuts.reset();
         self.page = page;
         self.jump_to = None;
         self.reveal_side = true;
@@ -510,8 +532,10 @@ impl SettingsView {
             return Action::Redraw;
         }
         match hit {
+            Some(Hit::Shortcut(target)) => self.shortcut_click(target),
             Some(Hit::Inline(row, option)) => self.choose(row, option),
             Some(Hit::Find) => {
+                self.shortcuts.reset();
                 self.finding = true;
                 self.version += 1;
                 Action::Redraw
@@ -520,7 +544,10 @@ impl SettingsView {
                 self.reset_query();
                 Action::Redraw
             }
-            Some(Hit::Page(i)) => self.find_result(i),
+            Some(Hit::Page(i)) => {
+                self.stop_recording(false);
+                self.find_result(i)
+            }
             Some(Hit::Control(i)) => {
                 let Some(row) = self.rows().get(i).map(|r| (*r).clone()) else {
                     return Action::Nothing;
@@ -542,6 +569,14 @@ impl SettingsView {
                         Action::Redraw
                     }
                     // An action, not a value: always sent.
+                    Control::Button(_) if row.key == "keyboard.shortcuts" => {
+                        self.reset_query();
+                        if let Some(i) = self.pages.iter().position(|p| p.id == "shortcuts") {
+                            self.find_result(i)
+                        } else {
+                            Action::Nothing
+                        }
+                    }
                     Control::Button(_) => Action::Set(row.key, String::new()),
                     Control::None => Action::Nothing,
                     Control::Text => {
@@ -672,6 +707,9 @@ impl SettingsView {
                 _ => Action::Nothing,
             };
         }
+        if let Some(action) = self.shortcut_key(k) {
+            return action;
+        }
         if let Some((_, field)) = &mut self.editing {
             return match k.key {
                 Key::Return => {
@@ -777,7 +815,7 @@ impl SettingsView {
                 Action::Close
             }
             Key::PageUp | Key::PageDown if self.open.is_none() => {
-                let step = (self.size.1 as f32 - TITLE_H - 36.).max(40.);
+                let step = (self.size.1 as f32 - self.list_top() - 36.).max(40.);
                 self.scroll = (self.scroll + if k.key == Key::PageDown { step } else { -step })
                     .clamp(0., (self.content_h - self.size.1 as f32).max(0.));
                 Action::Redraw
@@ -829,6 +867,7 @@ impl SettingsView {
             self.size,
             self.version,
         );
+        self.shortcuts.reveal |= fresh;
         if self.reveal_side || fresh || self.side_drawn.as_ref() != Some(&side) {
             self.reveal_side |= fresh;
             self.side_hits.clear();
@@ -904,6 +943,9 @@ impl SettingsView {
         let mut requested_scroll = None;
         let mut popup = None;
         match &page.kind {
+            PageKind::Shortcuts => {
+                y = self.draw_shortcuts(pm, fonts) - self.scroll;
+            }
             PageKind::Rows(groups) => {
                 let mut index = 0;
                 for group in groups {

@@ -15,7 +15,7 @@ pub(super) struct Scroll {
 
 impl SettingsView {
     fn scroll_geometry(&self, side: bool) -> Option<(f32, f32, f32, f32)> {
-        let start = if side { SEARCH_H } else { TITLE_H };
+        let start = if side { SEARCH_H } else { self.list_top() };
         let (offset, full) = if side {
             (self.side_scroll, self.side_h)
         } else {
@@ -40,7 +40,7 @@ impl SettingsView {
     pub(super) fn grab_scroll(&mut self, x: f32, y: f32) -> bool {
         let side = x < SIDEBAR_W;
         let edge = if side { SIDEBAR_W } else { self.size.0 as f32 };
-        if edge - x > 10. || y < if side { SEARCH_H } else { TITLE_H } {
+        if edge - x > 10. || y < if side { SEARCH_H } else { self.list_top() } {
             return false;
         }
         let Some((pos, height, ratio, range)) = self.scroll_geometry(side) else {

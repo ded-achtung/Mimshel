@@ -12,6 +12,7 @@ use crate::Action;
 use mimshel_widgets::field::{Edit, TextField};
 
 pub struct SearchPanel {
+    shortcut: Option<mimshel_core::shortcuts::Chord>,
     /// Interface language for the placeholder (default: Russian).
     pub language: mimshel_core::i18n::Language,
     apps: Vec<App>,
@@ -33,6 +34,7 @@ impl SearchPanel {
     pub fn new(apps: Vec<App>) -> SearchPanel {
         let prepared = crate::prepare_all(&apps);
         SearchPanel {
+            shortcut: mimshel_core::shortcuts::Chord::parse("<Super>space"),
             language: mimshel_core::i18n::Language::Ru,
             apps,
             prepared,
@@ -94,16 +96,24 @@ impl SearchPanel {
         (WIDTH, h)
     }
 
+    pub fn set_shortcut(&mut self, keys: &str) {
+        self.shortcut = mimshel_core::shortcuts::Chord::parse(keys);
+    }
+
+    pub fn is_shortcut(&self, k: KeyPress) -> bool {
+        self.shortcut.is_some() && self.shortcut == mimshel_core::shortcuts::Chord::from_press(k)
+    }
+
     pub fn key(&mut self, k: KeyPress) -> Action {
+        if self.is_shortcut(k) {
+            return Action::Close;
+        }
         match k.key {
             Key::Escape if !self.field.is_empty() => {
                 self.reset();
                 Action::Redraw
             }
             Key::Escape => Action::Close,
-            // Повторное Super+Пробел закрывает, как Cmd+Пробел на Mac: пока окно
-            // открыто, клавиатура у него, и до Xfce это нажатие не доходит.
-            Key::Char(' ') if k.logo => Action::Close,
             Key::Return => match self.results.get(self.selected) {
                 Some(&i) => Action::Launch(Box::new(self.apps[i].clone())),
                 None => Action::Nothing,

@@ -679,6 +679,13 @@ impl Ui<'_> {
             self.platform.sync()?;
             std::thread::sleep(SETTLE);
         }
+        // An open launcher holds the keyboard. Use the same shortcuts as
+        // the desktop for closing it and switching to the other launcher.
+        use mimshel_setup::{paths, shortcuts::preferred};
+        self.search
+            .set_shortcut(&preferred(paths::SEARCH_SHORTCUT.keys));
+        self.apps_panel
+            .set_shortcut(&preferred(paths::APPS_SHORTCUT.keys));
         match panel {
             Panel::Search => self.show_search(),
             Panel::Apps => self.show_apps(),
@@ -1187,6 +1194,14 @@ impl Ui<'_> {
         let Some(panel) = self.shown else {
             return Ok(());
         };
+        if let Event::Key(k) = ev {
+            if panel == Panel::Search && self.apps_panel.is_shortcut(k) {
+                return self.toggle(Panel::Apps);
+            }
+            if panel == Panel::Apps && self.search.is_shortcut(k) {
+                return self.toggle(Panel::Search);
+            }
+        }
         let action = match (panel, ev) {
             (Panel::Search, Event::Key(k)) => self.search.key(k),
             (Panel::Apps, Event::Key(k)) => self.apps_panel.key(k),
@@ -1211,13 +1226,6 @@ impl Ui<'_> {
             }
             _ => Action::Nothing,
         };
-        // Из «Поиска» Super+A сразу открывает «Программы» и наоборот.
-        if let Event::Key(k) = ev
-            && k.logo
-            && let Some(other) = switch_to(panel, k)
-        {
-            return self.toggle(other);
-        }
         match action {
             Action::Nothing => {}
             Action::Redraw => self.redraw()?,
@@ -1235,15 +1243,6 @@ impl Ui<'_> {
             }
         }
         Ok(())
-    }
-}
-
-/// Сочетание другого окна: Super+Пробел в «Программах», Super+A в «Поиске».
-fn switch_to(panel: Panel, k: KeyPress) -> Option<Panel> {
-    match (panel, k.key) {
-        (Panel::Search, Key::Char('a')) => Some(Panel::Apps),
-        (Panel::Apps, Key::Char(' ')) => Some(Panel::Search),
-        _ => None,
     }
 }
 

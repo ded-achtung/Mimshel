@@ -40,6 +40,7 @@ const NOT_ON_WAYLAND: &str = "not available on Wayland yet";
 /// calls has its Wayland side.
 const WAYLAND_LACKS: &[Capability] = &[
     Capability::ScreenLock,
+    Capability::ShortcutCapture,
     Capability::Workspaces,
     Capability::WindowProperties,
     Capability::PointerPosition,
@@ -674,6 +675,16 @@ macro_rules! on_window {
 }
 
 impl AppWindow {
+    /// Wayland will need the compositor's shortcut inhibitor for this surface.
+    pub fn capture_shortcut(&self, d: &Display, enable: bool) -> Result<bool> {
+        let display = d.x11(Capability::ShortcutCapture)?;
+        if let AppWindow::X11(w) = self {
+            w.capture_shortcut(display, enable)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn id(&self) -> u32 {
         match self {
             AppWindow::X11(w) => w.id(),

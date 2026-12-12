@@ -577,11 +577,13 @@ impl Plan<'_> {
             "string",
             &format!("{bin} lock"),
         );
-        // Super+L — как в большинстве систем; Ctrl+Alt+L у Xfce остаётся.
-        // xflock4 сам вызывает LockCommand.
+        // Respect the user's lock key and keep Xfce's other bindings intact.
         xset(
             "xfce4-keyboard-shortcuts",
-            &format!("/commands/custom/{}", crate::lock::LOCK_SHORTCUT),
+            &format!(
+                "/commands/custom/{}",
+                crate::shortcuts::preferred(crate::lock::LOCK_SHORTCUT)
+            ),
             "string",
             crate::lock::LOCK_SHORTCUT_COMMAND,
         );
@@ -722,7 +724,7 @@ impl Plan<'_> {
         for s in SHORTCUTS {
             let shell = c.part(s.part) == Some(true);
             let command = shortcut_command(&self.paths, s, shell);
-            let prop = format!("/commands/custom/{}", s.keys);
+            let prop = format!("/commands/custom/{}", crate::shortcuts::preferred(s.keys));
             xset("xfce4-keyboard-shortcuts", &prop, "string", &command);
             // «Часики» у курсора ждут окна от самой команды; окно Mimshel
             // открывает служба, и они крутились бы зря.

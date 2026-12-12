@@ -18,6 +18,7 @@ pub mod parts;
 pub mod paths;
 pub mod png_icons;
 pub mod report;
+pub mod shortcuts;
 mod sys;
 pub mod terminal;
 pub mod themes;

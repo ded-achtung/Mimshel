@@ -194,6 +194,12 @@ fn validate(src: &Path) -> io::Result<()> {
     }
     if modern || src.join("files").try_exists()? || src.join("had/mimeapps.list").try_exists()? {
         for (name, _) in kept_files() {
+            // Backups predating configurable shortcuts have no marker.
+            if matches!(name, "shortcut-keys" | "window-keys")
+                && !src.join("had").join(name).try_exists()?
+            {
+                continue;
+            }
             if mark(name)? && !src.join("files").join(name).is_file() {
                 return Err(invalid());
             }
@@ -238,8 +244,10 @@ fn save(dest: &Path) -> io::Result<()> {
 
 /// Single files kept in a copy besides the settings trees: (name in the
 /// copy, where the file lives).
-fn kept_files() -> [(&'static str, PathBuf); 2] {
+fn kept_files() -> [(&'static str, PathBuf); 4] {
     [
+        ("shortcut-keys", crate::shortcuts::path()),
+        ("window-keys", crate::window_keys::marker()),
         ("mimeapps.list", home().join(".config/mimeapps.list")),
         (
             "cursor-index.theme",
@@ -392,7 +400,10 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
         home().join(".local/bin/macos-look").display().to_string(),
         "rofi -show drun".to_string(),
     ];
-    for key in SHORTCUTS.iter().map(|s| s.keys) {
+    for key in SHORTCUTS
+        .iter()
+        .map(|s| crate::shortcuts::preferred(s.keys))
+    {
         let prop = format!("/commands/custom/{key}");
         if xget("xfce4-keyboard-shortcuts", &prop)
             .is_some_and(|c| ours.iter().any(|o| c.starts_with(o.as_str())))
@@ -403,14 +414,12 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
             }
         }
     }
-    let lock_prop = format!("/commands/custom/{}", crate::lock::LOCK_SHORTCUT);
+    let lock_keys = crate::shortcuts::preferred(crate::lock::LOCK_SHORTCUT);
+    let lock_prop = format!("/commands/custom/{lock_keys}");
     if xget("xfce4-keyboard-shortcuts", &lock_prop).as_deref()
         == Some(crate::lock::LOCK_SHORTCUT_COMMAND)
     {
-        step(&format!(
-            "сбросить сочетание {}",
-            crate::lock::LOCK_SHORTCUT
-        ));
+        step(&format!("сбросить сочетание {lock_keys}"));
         if !dry {
             xreset("xfce4-keyboard-shortcuts", &lock_prop);
         }

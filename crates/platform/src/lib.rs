@@ -40,12 +40,14 @@ pub enum Capability {
     PointerPosition,
     /// A picture of the screen or of a window.
     ScreenCapture,
+    /// Temporarily suppress desktop shortcuts in a focused settings window.
+    ShortcutCapture,
     /// Covering the screen and holding all input: the lock screen.
     ScreenLock,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 11] = [
         Capability::DesktopLayer,
         Capability::ScreenArea,
         Capability::DragAndDrop,
@@ -55,6 +57,7 @@ impl Capability {
         Capability::Workspaces,
         Capability::PointerPosition,
         Capability::ScreenCapture,
+        Capability::ShortcutCapture,
         Capability::ScreenLock,
     ];
 }
@@ -88,6 +91,12 @@ pub enum Event {
         window: u32,
     },
     Key(KeyPress),
+    /// An unshifted symbol during an explicit, time-limited shortcut edit.
+    Shortcut {
+        press: KeyPress,
+        symbol: &'static str,
+    },
+    ShortcutFocusLost,
     Button {
         window: u32,
         x: i16,

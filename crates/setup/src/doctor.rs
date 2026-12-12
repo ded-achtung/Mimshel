@@ -581,13 +581,14 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
         Text::none(),
     );
     for s in SHORTCUTS {
+        let keys = crate::shortcuts::preferred(s.keys);
         let want = shortcut_command(&paths, s, cfg.part(s.part) == Some(true));
         add(
             "menu",
-            msg("doctor.shortcut", &[s.keys, &want]),
+            msg("doctor.shortcut", &[&keys, &want]),
             xget(
                 "xfce4-keyboard-shortcuts",
-                &format!("/commands/custom/{}", s.keys),
+                &format!("/commands/custom/{keys}"),
             )
             .as_deref()
                 == Some(&*want),
@@ -617,18 +618,16 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
             == Some(&*format!("{} lock", shell_word(&paths.shell_bin))),
         Text::plain("mimshel apply lock"),
     );
+    let lock_keys = crate::shortcuts::preferred(crate::lock::LOCK_SHORTCUT);
     add(
         "lock",
         msg(
             "doctor.shortcut",
-            &[
-                crate::lock::LOCK_SHORTCUT,
-                crate::lock::LOCK_SHORTCUT_COMMAND,
-            ],
+            &[&lock_keys, crate::lock::LOCK_SHORTCUT_COMMAND],
         ),
         xget(
             "xfce4-keyboard-shortcuts",
-            &format!("/commands/custom/{}", crate::lock::LOCK_SHORTCUT),
+            &format!("/commands/custom/{lock_keys}"),
         )
         .as_deref()
             == Some(crate::lock::LOCK_SHORTCUT_COMMAND),

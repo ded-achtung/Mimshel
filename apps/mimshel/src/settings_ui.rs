@@ -12,9 +12,11 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use mimshel_core::i18n::{Language, t};
+use mimshel_core::shortcuts::{Binding, Chord};
 use mimshel_icons::Icons;
 use mimshel_settings::{Action, Env, LINKS, SettingsView, view};
 use mimshel_setup::displays::{self, Output};
+use mimshel_setup::shortcuts;
 use mimshel_setup::themes;
 use mimshel_text::Fonts;
 use tiny_skia::Pixmap;
@@ -36,6 +38,11 @@ const CLOCKS: [&str; 5] = [
 ];
 
 enum Msg {
+    Shortcuts(Result<Vec<Binding>, &'static str>),
+    Rebound(
+        Result<Binding, &'static str>,
+        Result<Vec<Binding>, &'static str>,
+    ),
     Devices(mimshel_settings::Devices),
     X(Event),
     Thumb(String, Pixmap),
@@ -53,6 +60,8 @@ enum Msg {
 
 /// Work for the worker thread, done one after another.
 enum Job {
+    ReadShortcuts,
+    Rebind(Binding, Chord),
     Set(String, String),
     /// Keep the display settings on the screen (Xfce's profile).
     SaveDisplays,
@@ -96,7 +105,10 @@ fn window(
 ) -> crate::platform::Result<()> {
     let lang = config.language;
     let outputs = displays::outputs();
-    let mut view = SettingsView::new(lang, all_values(&config), env(&config, &outputs));
+    let mut environment = env(&config, &outputs);
+    environment.shortcuts &= d.can(crate::platform::Capability::ShortcutCapture);
+    let native_shortcuts = environment.shortcuts;
+    let mut view = SettingsView::new(lang, all_values(&config), environment);
     if let Some(page) = page {
         view.show_page(page);
     }
@@ -123,6 +135,11 @@ fn window(
         });
     }
     let jobs = worker(tx.clone());
+    if native_shortcuts {
+        let _ = jobs.send(Job::ReadShortcuts);
+    }
+    let mut capturing = false;
+    let mut pending_close = false;
     let devices = device_reader(tx.clone());
     let _ = devices.try_send(());
     request_thumbs(&view, d.scale(), &tx);
@@ -191,7 +208,28 @@ fn window(
         let batch: Vec<Msg> = std::iter::once(first).chain(rx.try_iter()).collect();
         for msg in batch {
             let action = match msg {
+                Msg::Shortcuts(bindings) => {
+                    view.set_shortcuts(bindings, None);
+                    Action::Redraw
+                }
+                Msg::Rebound(result, bindings) => {
+                    view.set_status(None);
+                    view.set_shortcuts(bindings, result.as_ref().ok());
+                    if let Err(problem) = result {
+                        view.shortcut_problem(problem);
+                    }
+                    if pending_close {
+                        Action::Close
+                    } else {
+                        Action::Redraw
+                    }
+                }
                 Msg::X(ev) => match ev {
+                    Event::ShortcutFocusLost => {
+                        view.stop_recording(false);
+                        Action::Redraw
+                    }
+                    Event::Shortcut { press, symbol } => view.record_key(press, symbol),
                     Event::Expose { .. } | Event::Configure { .. } => {
                         exposed = true;
                         Action::Redraw
@@ -214,6 +252,9 @@ fn window(
                     Action::Redraw
                 }
                 Msg::Applied(key, result) => {
+                    if native_shortcuts && key == "keyboard.snap" {
+                        let _ = jobs.send(Job::ReadShortcuts);
+                    }
                     if key.starts_with("device.") {
                         let _ = devices.try_send(());
                     }
@@ -285,11 +326,27 @@ fn window(
                     Action::Redraw
                 }
             };
+            if capturing != view.recording_shortcut() {
+                capturing = view.recording_shortcut();
+                if !win.capture_shortcut(d, capturing)? {
+                    view.stop_recording(true);
+                    capturing = false;
+                }
+                dirty = true;
+            }
             if !health_asked && view.page_id() == "health" {
                 health_asked = true;
                 request_health(&tx, Duration::ZERO);
             }
             match action {
+                Action::ReadShortcuts => {
+                    let _ = jobs.send(Job::ReadShortcuts);
+                    dirty = true;
+                }
+                Action::Rebind(old, next) => {
+                    let _ = jobs.send(Job::Rebind(old, next));
+                    dirty = true;
+                }
                 Action::Nothing => {}
                 Action::Redraw => dirty = true,
                 // One display change at a time, each confirmed before the
@@ -343,7 +400,11 @@ fn window(
                         }
                     }
                 }
+                Action::Close if view.saving_shortcut() => pending_close = true,
                 Action::Close => {
+                    if capturing {
+                        win.capture_shortcut(d, false)?;
+                    }
                     // Closed while trying display settings: not kept.
                     drop(trying);
                     win.destroy(d)?;
@@ -440,6 +501,14 @@ fn worker(tx: Sender<Msg>) -> Sender<Job> {
     std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
             let msg = match job {
+                Job::ReadShortcuts => Msg::Shortcuts(shortcuts::list()),
+                Job::Rebind(old, next) => {
+                    let result = shortcuts::rebind(&old, &next).map(|()| Binding {
+                        keys: next.accelerator(),
+                        ..old
+                    });
+                    Msg::Rebound(result, shortcuts::list())
+                }
                 Job::Set(key, value) if key.starts_with("device.") => {
                     let result = system::set_device(&key, &value);
                     Msg::Applied(key, result)
@@ -589,6 +658,7 @@ fn env(config: &mimshel_core::config::Config, outputs: &[Output]) -> Env {
             .collect(),
         // Our own pages need xrandr and setxkbmap; without them the Xfce
         // dialogs stay.
+        shortcuts: themes::installed("xfconf-query"),
         system: themes::installed("xrandr") && themes::installed("setxkbmap"),
         monitors: system::monitors(outputs),
         layouts: mimshel_setup::keyboards::available_layouts(),
@@ -631,6 +701,9 @@ pub fn snapshot(page: &str, file: &str) -> crate::platform::Result<()> {
         all_values(&config),
         env(&config, &displays::outputs()),
     );
+    if page == "shortcuts" {
+        view.set_shortcuts(shortcuts::list(), None);
+    }
     if page == "devices" {
         view.set_devices(system::devices());
     }

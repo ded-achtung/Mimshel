@@ -43,6 +43,7 @@ pub struct Group {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PageKind {
+    Shortcuts,
     Rows(Vec<Group>),
     /// Wallpaper thumbnails: `(value, label)`, then «Choose a picture…».
     Wallpaper(Vec<(String, String)>),
@@ -101,6 +102,8 @@ pub struct Env {
     pub links: Vec<&'static str>,
     /// Our own Displays and Keyboard pages instead of Xfce's dialogs.
     pub system: bool,
+    /// A native shortcut editor is supported here.
+    pub shortcuts: bool,
     pub monitors: Vec<Monitor>,
     /// Keyboard layouts that can be added: `(code, description)`.
     pub layouts: Vec<(String, String)>,
@@ -606,7 +609,21 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             keyboard(lang, values, env),
         ));
     }
+    if env.shortcuts {
+        out.push(Page {
+            system: true,
+            ..page(
+                "shortcuts",
+                "preferences-desktop-keyboard-shortcuts",
+                "settings.shortcuts",
+                PageKind::Shortcuts,
+            )
+        });
+    }
     for (id, icon, title, command) in LINKS {
+        if *id == "shortcuts" && env.shortcuts {
+            continue;
+        }
         if env.links.contains(id) && !(env.system && REPLACED.contains(id)) {
             let command = command.iter().map(|s| s.to_string()).collect();
             let mut link = page(id, icon, title, PageKind::Link(command));
@@ -870,7 +887,7 @@ fn keyboard(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec<
         tr("settings.layout_switch"),
         Control::Choice(switches),
     ));
-    vec![
+    let mut groups = vec![
         Group {
             title: Some(tr("settings.layouts")),
             rows: layouts,
@@ -908,7 +925,7 @@ fn keyboard(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec<
             title: None,
             rows: vec![
                 Row {
-                    hint: Some(tr("settings.snap_hint")),
+                    hint: Some(tr("keys.snap_note")),
                     ..row(
                         "keyboard.snap".into(),
                         tr("settings.snap"),
@@ -919,14 +936,22 @@ fn keyboard(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec<
                     )
                 },
                 Row {
-                    label: tr("settings.workspaces"),
-                    key: "keyboard.workspaces".into(),
-                    control: Control::None,
-                    hint: Some("Super + 1 / 2 / 3 / 4".into()),
+                    label: tr("settings.shortcuts"),
+                    key: "keyboard.shortcuts".into(),
+                    control: Control::Button(tr("keys.open")),
+                    hint: None,
                 },
             ],
         },
-    ]
+    ];
+    if !env.shortcuts && !env.links.contains(&"shortcuts") {
+        groups
+            .last_mut()
+            .unwrap()
+            .rows
+            .retain(|row| row.key != "keyboard.shortcuts");
+    }
+    groups
 }
 
 /// `options` with the current value in it: a value set by hand (a theme

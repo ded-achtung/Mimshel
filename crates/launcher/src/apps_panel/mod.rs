@@ -72,6 +72,7 @@ impl Layout {
 }
 
 pub struct AppsPanel {
+    shortcut: Option<mimshel_core::shortcuts::Chord>,
     /// Interface language for the placeholder (default: Russian).
     pub language: mimshel_core::i18n::Language,
     apps: Vec<App>,
@@ -95,6 +96,7 @@ impl AppsPanel {
     pub fn new(apps: Vec<App>, screen: (u32, u32), grid: Grid) -> AppsPanel {
         let prepared = crate::prepare_all(&apps);
         let mut l = AppsPanel {
+            shortcut: mimshel_core::shortcuts::Chord::parse("<Super>a"),
             language: mimshel_core::i18n::Language::Ru,
             apps,
             prepared,
@@ -158,7 +160,18 @@ impl AppsPanel {
         self.shown.iter().map(|&i| &self.apps[i])
     }
 
+    pub fn set_shortcut(&mut self, keys: &str) {
+        self.shortcut = mimshel_core::shortcuts::Chord::parse(keys);
+    }
+
+    pub fn is_shortcut(&self, k: KeyPress) -> bool {
+        self.shortcut.is_some() && self.shortcut == mimshel_core::shortcuts::Chord::from_press(k)
+    }
+
     pub fn key(&mut self, k: KeyPress) -> Action {
+        if self.is_shortcut(k) {
+            return Action::Close;
+        }
         let cols = self.grid.columns as isize;
         match k.key {
             Key::Escape if !self.field.is_empty() => {
@@ -166,8 +179,6 @@ impl AppsPanel {
                 Action::Redraw
             }
             Key::Escape => Action::Close,
-            // Повторное Super+A закрывает (клавиатура у окна, до Xfce не дойдёт).
-            Key::Char('a') if k.logo => Action::Close,
             Key::Return => self.launch_selected(),
             Key::Right => self.move_selection(1),
             Key::Left => self.move_selection(-1),

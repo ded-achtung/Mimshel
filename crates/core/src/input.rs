@@ -52,11 +52,18 @@ impl KeyPress {
     }
 }
 
-/// Буква сочетания по месту на клавиатуре: в русской раскладке Ctrl+Ф —
-/// это Ctrl+A, Ctrl+С — Ctrl+C и так далее (ЙЦУКЕН → QWERTY).
+const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.\x60";
+
+/// Secondary keycap legend on a Russian keyboard.
+pub fn russian_legend(c: char) -> Option<char> {
+    EN.chars()
+        .position(|k| k == c.to_ascii_lowercase())
+        .and_then(|i| RU.chars().nth(i))
+}
+
+/// Physical shortcut key, independent of the current US/Russian layout.
 pub fn latin(c: char) -> char {
-    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбю";
-    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.";
     let c = c.to_lowercase().next().unwrap_or(c);
     RU.chars()
         .position(|r| r == c)

@@ -22,17 +22,32 @@ const KEYS: &[(&str, &str)] = &[
     ("Page_Up", "tile_up_right_key"),
     ("Page_Down", "tile_down_right_key"),
 ];
-fn marker() -> PathBuf {
+pub(crate) fn marker() -> PathBuf {
     Paths::new().data.join("window-keys")
 }
+fn current(key: &str) -> String {
+    crate::shortcuts::preferred(&format!("<Super>{key}"))
+}
+
+pub(crate) fn original(keys: &str, action: &str) -> Option<String> {
+    let saved = read(&marker());
+    KEYS.iter()
+        .find(|(key, name)| {
+            *name == action && saved.lines().any(|k| k == *key) && current(key) == keys
+        })
+        .map(|(key, _)| format!("<Super>{key}"))
+}
+
 fn prop(key: &str) -> String {
-    format!("/xfwm4/custom/<Super>{key}")
+    format!("/xfwm4/custom/{}", current(key))
 }
 fn unassigned(properties: &str, key: &str) -> bool {
-    let suffix = format!("/<Super>{key}");
+    use mimshel_core::shortcuts::Chord;
+    let chord = Chord::parse(&current(key));
     !properties
         .lines()
-        .any(|line| line.trim().ends_with(&suffix))
+        .filter_map(|line| line.trim().rsplit('/').next().and_then(Chord::parse))
+        .any(|other| Some(&other) == chord.as_ref())
 }
 pub fn active() -> bool {
     !read(&marker()).trim().is_empty()

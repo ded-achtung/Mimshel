@@ -172,6 +172,7 @@ pub struct Display {
     /// only for that, the rest of them is dropped (`watch_stacking` keeps them).
     new_windows: AtomicBool,
     stacking: AtomicBool,
+    recording: AtomicBool,
     /// Масштаб (`mimshel_render::scale` при подключении): размеры окон и
     /// координаты мыши снаружи — в точках, серверу — в пикселях.
     scale: f32,
@@ -216,6 +217,7 @@ impl Display {
             undrawn: Mutex::new(HashMap::new()),
             new_windows: AtomicBool::new(false),
             stacking: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
             scale: mimshel_render::scale(),
         })
     }
@@ -399,10 +401,32 @@ impl Display {
 
     fn translate(&self, ev: XEvent) -> Event {
         match ev {
+            XEvent::FocusOut(e)
+                if self.recording.load(std::sync::atomic::Ordering::Acquire)
+                    && e.mode != x11rb::protocol::xproto::NotifyMode::GRAB
+                    && e.mode != x11rb::protocol::xproto::NotifyMode::UNGRAB =>
+            {
+                Event::ShortcutFocusLost
+            }
             XEvent::KeyPress(e) => {
                 let state = u16::from(e.state);
                 let keymap = self.keymap.lock().unwrap_or_else(|p| p.into_inner());
                 let key = keymap.key(e.detail, state);
+                let press = KeyPress {
+                    key,
+                    shift: state & 0x1 != 0,
+                    ctrl: state & 0x4 != 0,
+                    alt: state & 0x8 != 0,
+                    logo: state & 0x40 != 0,
+                };
+                if self.recording.load(std::sync::atomic::Ordering::Acquire) {
+                    // Resolve before Shift and group selection, so Ctrl+Shift+1
+                    // and a Russian layout both name the physical base key.
+                    let symbol = Keysym::new(keymap.keysym(e.detail, 0).0)
+                        .name()
+                        .unwrap_or("");
+                    return Event::Shortcut { press, symbol };
+                }
                 if mimshel_core::names::flag("DEBUG_KEYS") {
                     let (sym, _) = keymap.keysym(e.detail, state);
                     eprintln!(
@@ -411,13 +435,7 @@ impl Display {
                         (state >> 13) & 0x3
                     );
                 }
-                Event::Key(KeyPress {
-                    key,
-                    shift: state & 0x1 != 0,
-                    ctrl: state & 0x4 != 0,
-                    alt: state & 0x8 != 0,
-                    logo: state & 0x40 != 0,
-                })
+                Event::Key(press)
             }
             XEvent::ButtonPress(e) => Event::Button {
                 window: e.event,

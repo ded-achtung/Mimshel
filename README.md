@@ -44,6 +44,10 @@ CPU when idle.
 - **Dock** — pin and reorder apps, window previews, Trash, magnification,
   auto-hide; the right-click menu can make an app always start on the
   **discrete NVIDIA GPU** (apps that ask for it, like Blender, do so automatically).
+- **Keyboard shortcuts** on X11 — run `mimshel settings shortcuts` to select
+  an existing application, window or workspace shortcut. Click the on-screen
+  keys or choose Change and press the new combination. Save applies it in
+  Xfce. Escape cancels. Conflicting combinations are marked before saving.
 - **Search** (Super+Space) and **Apps** (Super+A) windows — they find apps even
   when typed in the wrong keyboard layout.
 - **Desktop** — wallpapers drawn by the program, file icons, drag and drop to and
