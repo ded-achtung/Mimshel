@@ -290,6 +290,58 @@ pub fn new_text_file(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Only one pending rename of a path, including across windows and the desktop.
+/// The guard releases the path on every exit, even if the worker fails to start.
+struct PendingRename(PathBuf);
+static RENAMING: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+impl PendingRename {
+    fn start(path: PathBuf) -> Option<Self> {
+        RENAMING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.clone())
+            .then(|| Self(path))
+    }
+}
+impl Drop for PendingRename {
+    fn drop(&mut self) {
+        RENAMING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+pub fn rename_async(
+    path: PathBuf,
+    name: String,
+    done: impl FnOnce(PathBuf, Option<PathBuf>) + Send + 'static,
+) -> bool {
+    let Some(guard) = PendingRename::start(path) else {
+        return false;
+    };
+    match std::thread::Builder::new()
+        .name("file-rename".into())
+        .spawn(move || {
+            let target = match rename(&guard.0, &name) {
+                Ok(target) => Some(target),
+                Err(message) => {
+                    error(&message);
+                    None
+                }
+            };
+            done(guard.0.clone(), target);
+        }) {
+        Ok(_) => true,
+        Err(e) => {
+            error(&e.to_string());
+            false
+        }
+    }
+}
+
 /// Переименовать файл в той же папке. Ошибка — словами для окна.
 pub fn rename(path: &Path, new: &str) -> Result<PathBuf, String> {
     if new.is_empty() || matches!(new, "." | "..") || new.contains('/') {
@@ -307,24 +359,7 @@ pub fn rename(path: &Path, new: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
-    // The disk work has a limit: this is called on the thread that draws,
-    // and a share whose server is gone would hold it for ever.
-    let path = path.to_path_buf();
-    let new = new.to_string();
-    mimshel_folder::disk::within(RENAME_LIMIT, move || rename_on_disk(&path, target, &new))
-        .unwrap_or_else(|| {
-            Err(mimshel_core::i18n::t(
-                mimshel_core::i18n::language_from_config(),
-                "desktop.disk_silent",
-            )
-            .into())
-        })
-}
-
-/// How long a rename may take before the window says the disk is silent.
-const RENAME_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn rename_on_disk(path: &Path, target: PathBuf, new: &str) -> Result<PathBuf, String> {
+    // Already on a worker. Wait for the actual result even on a slow share.
     match std::fs::symlink_metadata(&target) {
         Ok(_) => {
             return Err(mimshel_core::i18n::t(
@@ -703,6 +738,16 @@ pub fn spawn(args: &[&str], dir: Option<&Path>) {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn pending_rename_excludes_only_the_same_path() {
+        let path = PathBuf::from("/sample/one");
+        let guard = PendingRename::start(path.clone()).unwrap();
+        assert!(PendingRename::start(path.clone()).is_none());
+        assert!(PendingRename::start("/sample/two".into()).is_some());
+        drop(guard);
+        assert!(PendingRename::start(path).is_some());
+    }
 
     #[test]
     fn moves_involving_gvfs_never_use_plain_rename() {

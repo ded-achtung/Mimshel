@@ -38,6 +38,11 @@ const POLL: Duration = Duration::from_millis(250);
 
 /// Что приходит окнам папок из потоков.
 pub enum FolderMsg {
+    Renamed {
+        window: u32,
+        path: PathBuf,
+        target: Option<PathBuf>,
+    },
     AddressChecked {
         window: u32,
         request: u64,
@@ -283,6 +288,16 @@ impl FolderUi {
 
     pub fn message(&mut self, d: &Display, fonts: &mut Fonts, msg: FolderMsg) -> Result<()> {
         match msg {
+            FolderMsg::Renamed {
+                window,
+                path,
+                target,
+            } => {
+                if let Some(w) = self.find(window) {
+                    w.view.rename_done(&path, target);
+                    w.dirty = true;
+                }
+            }
             FolderMsg::AddressChecked {
                 window,
                 request,
@@ -942,13 +957,17 @@ impl FolderUi {
             RenameResult::Commit(name) => {
                 let path = rename.path.clone();
                 self.close_rename(d)?;
-                match desktop_files::rename(&path, &name) {
-                    Ok(target) => {
-                        if let Some(w) = self.find(window) {
-                            w.view.select_later(target);
-                        }
-                    }
-                    Err(e) => desktop_files::error(&e),
+                let tx = self.tx.clone();
+                if desktop_files::rename_async(path.clone(), name, move |path, target| {
+                    let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Renamed {
+                        window,
+                        path,
+                        target,
+                    })));
+                }) && let Some(w) = self.find(window)
+                {
+                    w.view.rename_started(path);
+                    w.dirty = true;
                 }
             }
         }

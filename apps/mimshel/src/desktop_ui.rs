@@ -58,6 +58,10 @@ pub enum DesktopCommand {
 
 /// Что приходит столу из его потоков.
 pub enum DesktopMsg {
+    Renamed {
+        path: PathBuf,
+        target: PathBuf,
+    },
     /// Обои во весь экран (в пикселях) для этого значения настройки и
     /// сколько они рисовались.
     Wallpaper(String, Pixmap, Duration),
@@ -336,6 +340,17 @@ impl DesktopUi {
                     self.apply(d, &path);
                 }
                 self.open_picker(d)?;
+            }
+            DesktopMsg::Renamed { path, target } => {
+                if let (Some(old), Some(name)) = (path.file_name(), target.file_name()) {
+                    self.grid
+                        .rename_saved(&old.to_string_lossy(), &name.to_string_lossy());
+                    desktop_files::save_places(self.grid.saved());
+                }
+                self.grid.select_path(&target);
+                self.pending_select =
+                    Some(target).filter(|p| self.grid.selected().is_none_or(|i| i.path != *p));
+                self.full_dirty = true;
             }
             DesktopMsg::Files(items) => {
                 self.grid.set_items(items);
@@ -861,16 +876,13 @@ impl DesktopUi {
             RenameResult::Commit(name) => {
                 let path = rename.path.clone();
                 self.close_rename(d)?;
-                match desktop_files::rename(&path, &name) {
-                    Ok(target) => {
-                        if let Some(old) = path.file_name() {
-                            self.grid.rename_saved(&old.to_string_lossy(), &name);
-                            desktop_files::save_places(self.grid.saved());
-                        }
-                        self.pending_select = Some(target);
+                let tx = self.tx.clone();
+                desktop_files::rename_async(path, name, move |path, target| {
+                    if let Some(target) = target {
+                        let _ =
+                            tx.send(Msg::Desktop(Box::new(DesktopMsg::Renamed { path, target })));
                     }
-                    Err(e) => desktop_files::error(&e),
-                }
+                });
             }
         }
         Ok(())

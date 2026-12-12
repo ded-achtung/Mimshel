@@ -455,6 +455,12 @@ pub fn t(lang: Language, key: &str) -> &str {
             "没有文件夹访问权限",
             "沒有資料夾存取權限",
         ),
+        "folder.renaming" => (
+            "Renaming…",
+            "Переименование…",
+            "正在重命名…",
+            "正在重新命名…",
+        ),
         "folder.path_timeout" => (
             "The drive did not respond in time",
             "Диск не ответил вовремя",
@@ -1272,6 +1278,7 @@ pub const KEYS: &[&str] = &[
     "folder.copy",
     "folder.path_missing",
     "folder.path_denied",
+    "folder.renaming",
     "folder.path_timeout",
     "folder.path_failed",
     "folder.path_invalid",

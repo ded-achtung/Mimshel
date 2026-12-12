@@ -254,6 +254,7 @@ pub struct FolderView {
     drop_target: Option<usize>,
     /// Значок, который переименовывают: подпись не рисуется (поверх — поле).
     renaming: Option<PathBuf>,
+    pending_renames: std::collections::HashSet<PathBuf>,
     /// Список папки прочитан (до того — не «Папка пуста»).
     loaded: bool,
     /// Свободное место на диске папки, байт.
@@ -304,6 +305,7 @@ impl FolderView {
             sb_hover: false,
             drop_target: None,
             renaming: None,
+            pending_renames: Default::default(),
             loaded: false,
             free: None,
             show_hidden: false,
@@ -434,6 +436,25 @@ impl FolderView {
         self.pending_select = Some(path);
     }
 
+    pub fn rename_started(&mut self, path: PathBuf) {
+        self.pending_renames.insert(path);
+    }
+
+    pub fn rename_done(&mut self, path: &Path, target: Option<PathBuf>) {
+        if !self.pending_renames.remove(path) {
+            return;
+        }
+        if let Some(target) = target {
+            // The watcher may already have delivered the new directory contents.
+            if let Some(i) = self.items.iter().position(|item| item.path == target) {
+                self.select(Some(i));
+                self.ensure_visible(i);
+            } else {
+                self.select_later(target);
+            }
+        }
+    }
+
     pub fn set_renaming(&mut self, path: Option<PathBuf>) {
         self.renaming = path;
     }
@@ -495,6 +516,7 @@ impl FolderView {
 
     /// Только что перешли: список ещё не прочитан, поиск сброшен.
     fn entered(&mut self) {
+        self.pending_renames.clear();
         self.all.clear();
         self.items.clear();
         self.selected.clear();
@@ -1373,6 +1395,9 @@ impl FolderView {
 
     /// The contents of the folder or the current selection.
     fn status(&self) -> String {
+        if !self.pending_renames.is_empty() {
+            return mimshel_core::i18n::t(self.language, "folder.renaming").into();
+        }
         let items = self.selected_items();
         match &items[..] {
             [] => {
@@ -2356,6 +2381,18 @@ mod tests {
         assert_eq!(plural(3, ["папка", "папки", "папок"]), "папки");
         assert_eq!(plural(11, ["папка", "папки", "папок"]), "папок");
         assert_eq!(plural(22, ["файл", "файла", "файлов"]), "файла");
+    }
+
+    #[test]
+    fn late_rename_does_not_change_another_folder() {
+        let mut v = view(4);
+        let old = PathBuf::from("/дом/old.txt");
+        v.rename_started(old.clone());
+        assert!(v.status().contains("Переимен"));
+        v.navigate("/дом/Папка".into());
+        v.rename_done(&old, Some("/дом/new.txt".into()));
+        assert!(v.pending_select.is_none());
+        assert!(v.pending_renames.is_empty());
     }
 
     #[test]
