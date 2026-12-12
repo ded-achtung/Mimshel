@@ -953,15 +953,39 @@ mod tests {
         let v = values(&Config::default());
         let env = Env {
             links: LINKS.iter().map(|l| l.0).collect(),
+            devices: Devices {
+                hardware: vec![
+                    ("cpu", "A".into()),
+                    ("memory", "16 GiB".into()),
+                    ("gpu", "B".into()),
+                ],
+                choices: ["profile", "input", "output"]
+                    .into_iter()
+                    .map(|id| (id, Vec::new()))
+                    .collect(),
+                ..Devices::default()
+            },
             ..Env::default()
         };
         let all = pages(Language::Ru, &v, &env);
         for page in &all {
             if let PageKind::Rows(groups) = &page.kind {
                 for row in groups.iter().flat_map(|g| &g.rows) {
-                    // The Status page's rows are actions and plain text.
+                    // Device actions and readouts are independent of config.toml.
+                    let device = page.id == "devices"
+                        && matches!(
+                            row.key.as_str(),
+                            "device.refresh"
+                                | "device.cpu"
+                                | "device.memory"
+                                | "device.gpu"
+                                | "device.input"
+                                | "device.output"
+                                | "device.profile"
+                        );
                     assert!(
-                        row.key.starts_with("health.")
+                        device
+                            || (page.id == "health" && row.key.starts_with("health."))
                             || mimshel_core::config::SETTINGS
                                 .iter()
                                 .any(|(k, _)| *k == row.key),
@@ -972,7 +996,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(all.len(), 9 + LINKS.len());
+        assert_eq!(all.len(), 10 + LINKS.len());
     }
 
     /// The rows of the Status page for this result of the checks.
