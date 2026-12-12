@@ -257,6 +257,7 @@ pub struct FolderView {
     pending_renames: std::collections::HashSet<PathBuf>,
     /// Список папки прочитан (до того — не «Папка пуста»).
     loaded: bool,
+    read_error: Option<std::io::ErrorKind>,
     /// Свободное место на диске папки, байт.
     free: Option<u64>,
     show_hidden: bool,
@@ -307,6 +308,7 @@ impl FolderView {
             renaming: None,
             pending_renames: Default::default(),
             loaded: false,
+            read_error: None,
             free: None,
             show_hidden: false,
             input: None,
@@ -384,7 +386,12 @@ impl FolderView {
 
     /// Новый список файлов папки (сразу после перехода и после перемен).
     /// Выделение остаётся на тех же файлах.
-    pub fn set_items(&mut self, mut items: Vec<Item>) {
+    pub fn set_items(&mut self, items: Vec<Item>) {
+        self.set_listing(items, None);
+    }
+
+    pub fn set_listing(&mut self, mut items: Vec<Item>, error: Option<std::io::ErrorKind>) {
+        self.read_error = error;
         for item in &mut items {
             if let Some((_, icon)) = self.special.iter().find(|(p, _)| *p == item.path) {
                 item.icons.insert(0, (*icon).to_string());
@@ -523,6 +530,7 @@ impl FolderView {
         self.anchor = None;
         self.scroll = 0.0;
         self.loaded = false;
+        self.read_error = None;
         self.press = None;
         self.band = None;
         self.pending_select = None;
@@ -916,24 +924,28 @@ impl FolderView {
         }
     }
 
+    fn path_error(error: std::io::ErrorKind) -> &'static str {
+        use std::io::ErrorKind;
+        match error {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => "folder.path_missing",
+            ErrorKind::PermissionDenied => "folder.path_denied",
+            ErrorKind::TimedOut => "folder.path_timeout",
+            _ => "folder.path_failed",
+        }
+    }
+
     pub fn address_checked(
         &mut self,
         request: u64,
         result: Result<crate::disk::Address, std::io::ErrorKind>,
     ) -> Action {
-        use std::io::ErrorKind;
         if self.address_state != AddressState::Checking(request) {
             return Action::Nothing;
         }
         let crate::disk::Address { dir, file } = match result {
             Ok(address) => address,
             Err(error) => {
-                self.address_state = AddressState::Error(match error {
-                    ErrorKind::NotFound | ErrorKind::NotADirectory => "folder.path_missing",
-                    ErrorKind::PermissionDenied => "folder.path_denied",
-                    ErrorKind::TimedOut => "folder.path_timeout",
-                    _ => "folder.path_failed",
-                });
+                self.address_state = AddressState::Error(Self::path_error(error));
                 return Action::Redraw;
             }
         };
@@ -1287,6 +1299,7 @@ impl FolderView {
                 'n' if k.shift => Action::NewFolder,
                 'n' => Action::NewWindow,
                 'w' => Action::Close,
+                'r' => Action::Load,
                 'h' => {
                     self.show_hidden = !self.show_hidden;
                     Action::ToggleHidden
@@ -1333,6 +1346,7 @@ impl FolderView {
             Key::PageDown => redraw_if(self.scroll_by(page)),
             Key::Return => self.open_selected(),
             Key::BackSpace => self.go_back(),
+            Key::F(5) => return Action::Load,
             Key::F2 => match self.selected[..] {
                 [i] => match self.items.get(i) {
                     Some(item) => Action::Rename(item.path.clone()),
@@ -1395,6 +1409,17 @@ impl FolderView {
 
     /// The contents of the folder or the current selection.
     fn status(&self) -> String {
+        if let Some(error) = self.read_error {
+            let key = if self.all.is_empty() {
+                "folder.retry_read"
+            } else {
+                "folder.partial_read"
+            };
+            return mimshel_core::i18n::t(self.language, key).replace(
+                "{error}",
+                mimshel_core::i18n::t(self.language, Self::path_error(error)),
+            );
+        }
         if !self.pending_renames.is_empty() {
             return mimshel_core::i18n::t(self.language, "folder.renaming").into();
         }
@@ -1526,7 +1551,9 @@ impl FolderView {
     fn draw_items(&self, pm: &mut Canvas, fonts: &mut Fonts, icons: &mut Icons) {
         let (cx, cy, cw, ch) = self.content();
         if self.loaded && self.items.is_empty() {
-            let text = if self.search.is_empty() {
+            let text = if let Some(error) = self.read_error {
+                mimshel_core::i18n::t(self.language, Self::path_error(error))
+            } else if self.search.is_empty() {
                 match self.language.resolve() {
                     mimshel_core::i18n::Language::En => "Folder is empty",
                     mimshel_core::i18n::Language::Zh => "文件夹为空",
@@ -2393,6 +2420,22 @@ mod tests {
         v.rename_done(&old, Some("/дом/new.txt".into()));
         assert!(v.pending_select.is_none());
         assert!(v.pending_renames.is_empty());
+    }
+
+    #[test]
+    fn unavailable_and_partial_listing_can_be_retried() {
+        let mut v = view(3);
+        v.set_listing(Vec::new(), Some(std::io::ErrorKind::PermissionDenied));
+        assert!(v.status().contains("Нет доступа"));
+        assert_eq!(v.key(KeyPress::plain(Key::F(5))), Action::Load);
+        v.set_listing(
+            vec![item("name", Kind::File)],
+            Some(std::io::ErrorKind::Other),
+        );
+        assert!(v.status().contains("неполный"));
+        assert_eq!(v.items().len(), 1);
+        v.set_items(Vec::new());
+        assert!(!v.status().contains("F5"));
     }
 
     #[test]

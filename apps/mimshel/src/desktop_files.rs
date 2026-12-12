@@ -9,7 +9,7 @@ use inotify::{Inotify, WatchMask};
 use std::collections::{HashMap, HashSet};
 
 use mimshel_apps::entry::DesktopEntry;
-use mimshel_desktop::files::{Item, Kind, MimeDb, free_name, scan, trusted_launcher};
+use mimshel_desktop::files::{Item, Kind, MimeDb, free_name, listing, trusted_launcher};
 use mimshel_desktop::icon_grid::Slot;
 
 use crate::desktop_ui::DesktopMsg;
@@ -84,10 +84,11 @@ pub fn watch(dir: PathBuf, tx: Sender<Msg>) {
             // yet, it is being renamed): keep what is shown. An empty list
             // made the desktop forget where every icon was placed, and the
             // next save made that permanent.
-            if std::fs::read_dir(&dir).is_err() {
+            let scan = listing(&dir, &mime, locale.as_ref(), false);
+            if scan.error.is_some() {
                 return true;
             }
-            let items = scan(&dir, &mime, locale.as_ref());
+            let items = scan.items;
             tx.send(Msg::Desktop(Box::new(DesktopMsg::Files(items))))
                 .is_ok()
         };

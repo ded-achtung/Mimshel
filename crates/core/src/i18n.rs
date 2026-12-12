@@ -455,6 +455,18 @@ pub fn t(lang: Language, key: &str) -> &str {
             "没有文件夹访问权限",
             "沒有資料夾存取權限",
         ),
+        "folder.retry_read" => (
+            "{error} · F5 to retry",
+            "{error} · F5 — повторить",
+            "{error} · F5 重试",
+            "{error} · F5 重試",
+        ),
+        "folder.partial_read" => (
+            "Partial listing · {error} · F5 to retry",
+            "Список неполный · {error} · F5 — повторить",
+            "列表不完整 · {error} · F5 重试",
+            "清單不完整 · {error} · F5 重試",
+        ),
         "folder.renaming" => (
             "Renaming…",
             "Переименование…",
@@ -1278,6 +1290,8 @@ pub const KEYS: &[&str] = &[
     "folder.copy",
     "folder.path_missing",
     "folder.path_denied",
+    "folder.retry_read",
+    "folder.partial_read",
     "folder.renaming",
     "folder.path_timeout",
     "folder.path_failed",

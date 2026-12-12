@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use mimshel_core::config::Config;
-use mimshel_desktop::files::{Item, Kind, MimeDb, scan, scan_with};
+use mimshel_desktop::files::{Item, Kind, MimeDb, listing};
 use mimshel_desktop::rename_box::{RenameBox, RenameResult};
 use mimshel_folder::view::{DEFAULT_SIZE, MIN_SIZE};
 use mimshel_folder::view::{Hit, Layout};
@@ -53,6 +53,8 @@ pub enum FolderMsg {
         window: u32,
         dir: PathBuf,
         items: Vec<Item>,
+        error: Option<std::io::ErrorKind>,
+        watch_id: Arc<AtomicBool>,
         /// Свободное место на диске папки, байт.
         free: Option<u64>,
     },
@@ -330,6 +332,8 @@ impl FolderUi {
                 window,
                 dir,
                 items,
+                error,
+                watch_id,
                 free,
             } => {
                 if mimshel_core::names::flag("TIMING")
@@ -342,8 +346,9 @@ impl FolderUi {
                 }
                 if let Some(w) = self.find(window)
                     && w.view.dir() == dir
+                    && Arc::ptr_eq(&w.stop, &watch_id)
                 {
-                    w.view.set_items(items);
+                    w.view.set_listing(items, error);
                     w.view.set_free(free);
                     w.dirty = true;
                 }
@@ -1120,7 +1125,8 @@ pub fn snapshot(dir: &Path, file: &str) -> Result<()> {
     );
     view.set_language(config.language);
     let locale = mimshel_apps::Locale::from_env();
-    view.set_items(scan(dir, &MimeDb::load(), locale.as_ref()));
+    let scan = listing(dir, &MimeDb::load(), locale.as_ref(), false);
+    view.set_listing(scan.items, scan.error);
     let start = std::time::Instant::now();
     view.render(&mut fonts, &mut icons);
     eprintln!("Рисование: первый раз {:?}", start.elapsed());
@@ -1446,12 +1452,18 @@ fn watch(
     std::thread::spawn(move || {
         let locale = mimshel_apps::Locale::from_env();
         let send = |tx: &Sender<Msg>| {
-            let items = scan_with(&dir, &mime, locale.as_ref(), hidden);
+            let scan = listing(&dir, &mime, locale.as_ref(), hidden);
             let msg = FolderMsg::Files {
                 window,
                 dir: dir.clone(),
-                items,
-                free: free_space(&dir),
+                items: scan.items,
+                error: scan.error,
+                watch_id: stop.clone(),
+                free: if scan.error.is_none() {
+                    free_space(&dir)
+                } else {
+                    None
+                },
             };
             tx.send(Msg::Folder(Box::new(msg))).is_ok()
         };

@@ -132,13 +132,30 @@ pub fn scan(dir: &Path, mime: &MimeDb, locale: Option<&Locale>) -> Vec<Item> {
     scan_with(dir, mime, locale, false)
 }
 
-/// То же; `hidden` — показывать и скрытые (окно папки, Ctrl+H).
+/// A failed read and an empty directory are different UI states.
+pub struct Listing {
+    pub items: Vec<Item>,
+    pub error: Option<std::io::ErrorKind>,
+}
+
 pub fn scan_with(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool) -> Vec<Item> {
-    let mut items: Vec<Item> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
+    listing(dir, mime, locale, hidden).items
+}
+
+pub fn listing(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool) -> Listing {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            return Listing {
+                items: Vec::new(),
+                error: Some(e.kind()),
+            };
+        }
+    };
+    let mut error = None;
+    let mut items: Vec<Item> = entries
+        .filter_map(|entry| {
+            let e = entry.map_err(|e| error = Some(e.kind())).ok()?;
             let file_name = e.file_name().to_string_lossy().into_owned();
             if file_name.starts_with('.') && !hidden {
                 return None;
@@ -200,7 +217,7 @@ pub fn scan_with(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: boo
             .cmp(&(b.kind != Kind::Folder))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    items
+    Listing { items, error }
 }
 
 /// A launcher is trusted when its file has the execute bit: a downloaded
@@ -340,6 +357,20 @@ pub fn free_name(dir: &Path, name: impl AsRef<std::ffi::OsStr>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_distinguishes_unavailable_from_empty() {
+        let path = std::env::temp_dir().join(format!("mimshel-empty-{}", std::process::id()));
+        let mime = MimeDb::load();
+        std::fs::create_dir(&path).unwrap();
+        let data = listing(&path, &mime, None, false);
+        assert!(data.items.is_empty() && data.error.is_none());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            listing(&path, &mime, None, false).error,
+            Some(std::io::ErrorKind::NotFound)
+        );
+    }
 
     #[test]
     fn launchers_on_a_stick_are_not_trusted() {
