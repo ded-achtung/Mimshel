@@ -21,14 +21,19 @@ pub fn apply(c: &Config) {
         light: c.appearance == "light",
         compact: c.density == "compact",
         motion: c.motion,
-        accent: match c.accent.as_str() {
-            "violet" => [134, 82, 218, 255],
-            "teal" => [0, 137, 123, 255],
-            "amber" => [182, 103, 10, 255],
-            _ => [40, 119, 224, 255],
-        },
+        accent: accent_color(&c.accent),
     })
 }
+/// Use the same colors for the shell and the settings palette.
+pub fn accent_color(name: &str) -> Rgba {
+    match name {
+        "violet" => [134, 82, 218, 255],
+        "teal" => [0, 137, 123, 255],
+        "amber" => [182, 103, 10, 255],
+        _ => [40, 119, 224, 255],
+    }
+}
+
 pub fn current() -> Theme {
     ACTIVE.get()
 }

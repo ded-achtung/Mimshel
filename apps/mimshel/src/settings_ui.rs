@@ -227,10 +227,12 @@ fn window(
                     mimshel_core::theme::apply(&config);
                     view.set_values(config.language, all_values(&config));
                     let lang = view.language();
-                    view.set_status(Some(match result {
-                        Ok(()) => t(lang, "settings.applied").to_string(),
-                        Err(e) => t(lang, "settings.failed").replace("{e}", &e),
-                    }));
+                    match result {
+                        Ok(()) => view.applied(),
+                        Err(e) => {
+                            view.set_status(Some(t(lang, "settings.failed").replace("{e}", &e)))
+                        }
+                    }
                     if key == "look.wallpaper" {
                         request_thumbs(&view, d.scale(), &tx);
                     }
@@ -266,7 +268,7 @@ fn window(
                             Action::Redraw
                         }
                     }
-                    None => Action::Nothing,
+                    None => view.tick(),
                 },
                 Msg::Picked(Some(path)) => {
                     let _ = jobs.send(Job::Set("look.wallpaper".to_string(), path));

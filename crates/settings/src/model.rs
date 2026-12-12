@@ -286,44 +286,62 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
                 .collect(),
         )
     };
+    let section = |label: &str, rows| Group {
+        title: Some(tr(label)),
+        rows,
+    };
     let appearance = vec![
+        group(vec![named(
+            "look.appearance",
+            "settings.appearance_mode",
+            &["dark", "light"],
+        )]),
         group(vec![
-            choice("look.language", "settings.language", languages),
-            choice("look.scale", "settings.scale", scales),
-        ]),
-        group(vec![
-            named(
-                "look.appearance",
-                "settings.appearance_mode",
-                &["dark", "light"],
-            ),
             named(
                 "look.accent",
                 "settings.accent",
                 &["blue", "teal", "violet", "amber"],
             ),
             named("look.density", "settings.density", &["regular", "compact"]),
-            switch("look.motion", "settings.motion", "true", "false"),
-            switch("look.pause_video", "settings.pause_video", "true", "false"),
         ]),
-        group(vec![
-            choice(
-                "look.gtk_theme",
-                "settings.gtk_theme",
-                names(&env.gtk_themes),
-            ),
-            choice(
-                "look.icon_theme",
-                "settings.icon_theme",
-                names(&env.icon_themes),
-            ),
-            choice(
-                "look.cursor_theme",
-                "settings.cursor_theme",
-                names(&env.cursor_themes),
-            ),
-            row("look.font", "settings.font", Control::Text),
-        ]),
+        section(
+            "settings.group.locale",
+            vec![
+                choice("look.language", "settings.language", languages),
+                choice("look.scale", "settings.scale", scales),
+            ],
+        ),
+        section(
+            "settings.effects",
+            vec![
+                switch("look.motion", "settings.motion", "true", "false"),
+                Row {
+                    hint: Some(tr("settings.video_help")),
+                    ..switch("look.pause_video", "settings.pause_video", "true", "false")
+                },
+            ],
+        ),
+        section(
+            "settings.group.programs",
+            vec![
+                choice(
+                    "look.gtk_theme",
+                    "settings.gtk_theme",
+                    names(&env.gtk_themes),
+                ),
+                choice(
+                    "look.icon_theme",
+                    "settings.icon_theme",
+                    names(&env.icon_themes),
+                ),
+                choice(
+                    "look.cursor_theme",
+                    "settings.cursor_theme",
+                    names(&env.cursor_themes),
+                ),
+                row("look.font", "settings.font", Control::Text),
+            ],
+        ),
         group(vec![png]),
     ];
 
@@ -379,7 +397,10 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             Control::Slider { min: 24, max: 128 },
         )]),
         group(magnify),
-        group(vec![choice("dock.hide", "settings.dock_hide", hide)]),
+        group(vec![Row {
+            hint: (value("dock.hide") != "never").then(|| tr("settings.dock_hint")),
+            ..choice("dock.hide", "settings.dock_hide", hide)
+        }]),
     ];
 
     let lock = vec![
@@ -416,7 +437,10 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
     }];
 
     let terminal = vec![group(vec![
-        row("apps.terminal", "settings.terminal_command", Control::Text),
+        Row {
+            hint: Some(tr("settings.term_hint")),
+            ..row("apps.terminal", "settings.terminal_command", Control::Text)
+        },
         switch("terminal.osc52", "settings.osc52", "allow", "off"),
     ])];
 
@@ -530,7 +554,7 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
                     opts,
                 ));
             }
-            groups.push(group(rows));
+            groups.push(section("settings.group.input", rows));
         }
         let info = env
             .devices
@@ -1131,7 +1155,11 @@ mod tests {
         let PageKind::Rows(groups) = &all[0].kind else {
             panic!("appearance has rows");
         };
-        let scale = &groups[0].rows[1];
+        let scale = groups
+            .iter()
+            .flat_map(|g| &g.rows)
+            .find(|r| r.key == "look.scale")
+            .expect("scale setting");
         let Control::Choice(options) = &scale.control else {
             panic!("scale is a choice");
         };

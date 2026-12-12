@@ -22,7 +22,10 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 - The dock shows window counts, transfer progress and progress from apps
   using LauncherEntry. Dock animation follows the primary X11 display up to
   165 Hz. The event loop handles animation and thumbnail timers.
-- Settings now has search (Ctrl+F), links to Xfce shortcuts and autostart,
+- Choose a theme, accent and spacing from previews in System Settings.
+  Ctrl+F finds matching controls and colors. Use the arrow keys and Enter
+  to open a result. An arrow marks pages that open another window.
+- Settings now has links to Xfce shortcuts and autostart,
   and a Devices page with CPU, memory, GPU, sound input and output and
   power profiles where supported. Device discovery runs in the background.
 - On Xfwm, enable the optional Keyboard shortcuts to tile windows with
