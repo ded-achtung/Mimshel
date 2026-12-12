@@ -43,6 +43,7 @@ pub struct Group {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PageKind {
+    Health,
     Shortcuts,
     Rows(Vec<Group>),
     /// Wallpaper thumbnails: `(value, label)`, then «Choose a picture…».
@@ -75,19 +76,21 @@ pub struct Monitor {
     pub preferred: Option<String>,
 }
 
-/// The result of `mimshel doctor` as the Status page shows it.
+/// One localized result. A passing check never needs repair instructions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HealthCheck {
+    pub part: &'static str,
+    pub label: String,
+    pub ok: bool,
+    pub hint: String,
+}
+
+/// A single completed run, shared by the summary and the expandable list.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Health {
-    /// How many checks were made.
-    pub checks: usize,
-    /// The parts with failed checks and how many failed in each
-    /// (`doctor`'s part names: `look`, `lock`, `install`…).
-    pub failed: Vec<(String, usize)>,
-    /// Mimshel can mend some of it by applying those parts again.
+    pub checks: Vec<HealthCheck>,
+    pub checked_at: String,
     pub fixable: bool,
-    /// Every failed check, in the language of the window: the part it
-    /// belongs to, what was checked, and what to do about it (may be empty).
-    pub details: Vec<(String, String, String)>,
 }
 
 /// What the pages offer that depends on the machine.
@@ -109,9 +112,6 @@ pub struct Env {
     pub layouts: Vec<(String, String)>,
     /// Layout switch options: `(XKB option, label)`.
     pub switches: Vec<(String, String)>,
-    /// The checks of the setup; `None` — not made yet (they take a second
-    /// or two and run when the Status page is first shown).
-    pub health: Option<Health>,
     pub devices: Devices,
 }
 
@@ -530,7 +530,7 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             "health",
             "dialog-information",
             "settings.health",
-            PageKind::Rows(health(lang, env.health.as_ref())),
+            PageKind::Health,
         ),
     ];
     // Reserve the page while discovery runs so a direct link works
@@ -632,116 +632,6 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
         }
     }
     out
-}
-
-/// The Status page: what `mimshel doctor` found, by part, with a button to
-/// check again and one to mend what `mimshel apply` can mend. The rows are
-/// actions (`health.check`, `health.fix`) or plain text; none is a setting.
-fn health(lang: Language, health: Option<&Health>) -> Vec<Group> {
-    let tr = |key: &str| t(lang, key).to_string();
-    let count = |key: &str, n: usize| tr(key).replace("{n}", &n.to_string());
-    let Some(health) = health else {
-        return vec![Group {
-            title: None,
-            rows: vec![Row {
-                key: "health.checking".to_string(),
-                label: tr("settings.health_checking"),
-                hint: None,
-                control: Control::None,
-            }],
-        }];
-    };
-    let failed: usize = health.failed.iter().map(|(_, n)| n).sum();
-    let summary = Row {
-        key: "health.check".to_string(),
-        label: if failed == 0 {
-            tr("settings.health_ok")
-        } else {
-            count("settings.health_failed", failed).replace("{total}", &health.checks.to_string())
-        },
-        hint: (failed == 0).then(|| count("settings.health_passed", health.checks)),
-        control: Control::Button(tr("settings.health_check")),
-    };
-    let mut groups = vec![Group {
-        title: None,
-        rows: vec![summary],
-    }];
-    if failed == 0 {
-        return groups;
-    }
-    // One box per part with its failed checks; a part whose checks did not
-    // come along (an older caller) gets one line with their number.
-    for (part, n) in &health.failed {
-        let (label, advice) = health_part(part);
-        let mut rows: Vec<Row> = health
-            .details
-            .iter()
-            .filter(|(of, ..)| of == part)
-            .enumerate()
-            .map(|(i, (_, what, hint))| Row {
-                key: format!("health.check.{part}.{i}"),
-                label: what.clone(),
-                hint: (!hint.is_empty()).then(|| hint.clone()),
-                control: Control::None,
-            })
-            .collect();
-        if rows.is_empty() {
-            rows.push(Row {
-                key: format!("health.part.{part}"),
-                label: count("settings.health_problems", *n),
-                hint: advice.map(tr),
-                control: Control::None,
-            });
-        }
-        groups.push(Group {
-            title: Some(label.map_or_else(|| part.clone(), tr)),
-            rows,
-        });
-    }
-    if health.fixable {
-        groups.push(Group {
-            title: None,
-            rows: vec![Row {
-                key: "health.fix".to_string(),
-                label: tr("settings.health_fix_label"),
-                hint: Some(tr("settings.health_fix_hint")),
-                control: Control::Button(tr("settings.health_fix")),
-            }],
-        });
-    }
-    groups
-}
-
-/// A `doctor` part as the Status page names it, and what to do about it
-/// when applying again cannot mend it.
-fn health_part(part: &str) -> (Option<&'static str>, Option<&'static str>) {
-    match part {
-        "env" => (Some("settings.health_part_env"), None),
-        "install" => (
-            Some("settings.health_part_install"),
-            Some("settings.health_advice_install"),
-        ),
-        "look" => (Some("settings.appearance"), None),
-        "wallpaper" => (Some("settings.wallpaper"), None),
-        "panel" => (Some("settings.menubar"), None),
-        "notify" => (Some("settings.health_part_notify"), None),
-        "desktop" => (Some("settings.health_part_desktop"), None),
-        "folders" => (Some("settings.health_part_folders"), None),
-        "menu" => (Some("settings.health_part_menu"), None),
-        "lock" => (Some("settings.lock"), None),
-        "power" => (Some("settings.power"), None),
-        "dock" => (Some("settings.dock"), None),
-        "mimshel" => (Some("settings.health_part_service"), None),
-        "config" => (
-            Some("settings.health_part_config"),
-            Some("settings.health_advice_config"),
-        ),
-        "build" => (
-            Some("settings.health_part_build"),
-            Some("settings.health_advice_build"),
-        ),
-        _ => (None, None),
-    }
 }
 
 /// One box per monitor: resolution, refresh rate, rotation — and with
@@ -1034,7 +924,6 @@ mod tests {
                         );
                     assert!(
                         device
-                            || (page.id == "health" && row.key.starts_with("health."))
                             || mimshel_core::config::SETTINGS
                                 .iter()
                                 .any(|(k, _)| *k == row.key),
@@ -1048,128 +937,11 @@ mod tests {
         assert_eq!(all.len(), 10 + LINKS.len());
     }
 
-    /// The rows of the Status page for this result of the checks.
-    fn health_rows(health: Option<Health>) -> Vec<Row> {
-        let env = Env {
-            health,
-            ..Env::default()
-        };
-        let all = pages(Language::En, &values(&Config::default()), &env);
-        let page = all.iter().find(|p| p.id == "health").expect("the page");
-        let PageKind::Rows(groups) = &page.kind else {
-            panic!("the Status page has rows");
-        };
-        groups.iter().flat_map(|g| g.rows.clone()).collect()
-    }
-
     #[test]
-    fn status_page_before_and_after_the_checks() {
-        // Not checked yet: one line, nothing to press.
-        let rows = health_rows(None);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].control, Control::None);
-
-        // All is well: the summary with «Check again», nothing to fix.
-        let rows = health_rows(Some(Health {
-            checks: 60,
-            failed: Vec::new(),
-            fixable: false,
-            details: Vec::new(),
-        }));
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].key, "health.check");
-        assert!(matches!(rows[0].control, Control::Button(_)));
-        assert_eq!(rows[0].hint.as_deref(), Some("Checks passed: 60"));
-    }
-
-    #[test]
-    fn status_page_lists_failed_checks_by_part_and_offers_the_fix() {
-        let failed = vec![
-            ("lock".to_string(), 2),
-            ("install".to_string(), 1),
-            ("later-part".to_string(), 1),
-        ];
-        let details = vec![
-            (
-                "lock".to_string(),
-                "the lock command → mimshel lock".to_string(),
-                "mimshel apply lock".to_string(),
-            ),
-            (
-                "install".to_string(),
-                "package zenity".to_string(),
-                "./install.sh in the project folder".to_string(),
-            ),
-            (
-                "lock".to_string(),
-                "xss-lock is running".to_string(),
-                String::new(),
-            ),
-        ];
-        let env = Env {
-            health: Some(Health {
-                checks: 60,
-                failed: failed.clone(),
-                fixable: true,
-                details,
-            }),
-            ..Env::default()
-        };
-        let all = pages(Language::En, &values(&Config::default()), &env);
-        let page = all.iter().find(|p| p.id == "health").expect("the page");
-        let PageKind::Rows(groups) = &page.kind else {
-            panic!("the Status page has rows");
-        };
-        assert_eq!(groups[0].rows[0].label, "Needs attention: 4 of 60 checks");
-        // A box per part, in the order the parts failed, with its checks.
-        type Lines<'a> = Vec<(&'a str, Option<&'a str>)>;
-        let boxes: Vec<(Option<&str>, Lines)> = groups[1..groups.len() - 1]
-            .iter()
-            .map(|g| {
-                (
-                    g.title.as_deref(),
-                    g.rows
-                        .iter()
-                        .map(|r| (r.label.as_str(), r.hint.as_deref()))
-                        .collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            boxes,
-            [
-                (
-                    Some("Lock Screen"),
-                    vec![
-                        (
-                            "the lock command → mimshel lock",
-                            Some("mimshel apply lock")
-                        ),
-                        ("xss-lock is running", None),
-                    ]
-                ),
-                (
-                    Some("Packages, themes and fonts"),
-                    vec![("package zenity", Some("./install.sh in the project folder"))]
-                ),
-                // A part the page has no name for, and no checks came for it.
-                (Some("later-part"), vec![("Problems: 1", None)]),
-            ]
-        );
-        let last = groups.last().unwrap();
-        assert!(matches!(
-            last.rows.last().map(|r| (&*r.key, &r.control)),
-            Some(("health.fix", Control::Button(_)))
-        ));
-
-        // Nothing `apply` can mend: no «Fix».
-        let rows = health_rows(Some(Health {
-            checks: 60,
-            failed,
-            fixable: false,
-            details: Vec::new(),
-        }));
-        assert!(rows.iter().all(|r| r.key != "health.fix"));
+    fn diagnostics_have_their_own_page_before_the_first_result() {
+        let all = pages(Language::En, &values(&Config::default()), &Env::default());
+        let page = all.iter().find(|p| p.id == "health").unwrap();
+        assert_eq!(page.kind, PageKind::Health);
     }
 
     #[test]

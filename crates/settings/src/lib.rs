@@ -9,6 +9,7 @@ pub mod model;
 pub mod view;
 
 pub use model::{
-    Control, Devices, Env, Group, Health, LINKS, Monitor, Page, PageKind, Row, pages, values,
+    Control, Devices, Env, Group, Health, HealthCheck, LINKS, Monitor, Page, PageKind, Row, pages,
+    values,
 };
 pub use view::{Action, SettingsView};

@@ -68,30 +68,40 @@ pub fn doctor_json() -> i32 {
     i32::from(found.iter().any(|c| !c.ok))
 }
 
-/// What the Status page of the settings window shows: the checks counted,
-/// the failures by part, and whether `apply` can mend any of them.
+/// Collect every result once. The UI can expand successful checks without
+/// re-running diagnostics or parsing terminal output.
 pub fn health() -> mimshel_settings::Health {
+    use mimshel_core::i18n::Language;
     let config = load_config();
     let lang = config.language.resolve();
     let found = checks(&config, config_path().as_deref());
+    let format = match lang {
+        Language::Ru => "+%d.%m.%Y, %H:%M",
+        _ => "+%Y-%m-%d, %H:%M",
+    };
+    let checked_at = std::process::Command::new("date")
+        .arg(format)
+        .output()
+        .ok()
+        .filter(|v| v.status.success())
+        .map(|v| String::from_utf8_lossy(&v.stdout).trim().to_owned())
+        .unwrap_or_default();
     mimshel_settings::Health {
-        details: found
+        checked_at,
+        fixable: fix_parts(&found).is_some_and(|parts| !apply_names(&parts).is_empty()),
+        checks: found
             .iter()
-            .filter(|c| !c.ok)
-            .map(|c| {
-                (
-                    c.part.to_string(),
-                    c.what_text.in_lang(lang),
-                    c.hint_text.in_lang(lang),
-                )
+            .map(|c| mimshel_settings::HealthCheck {
+                part: c.part,
+                label: c.what_text.in_lang(lang),
+                ok: c.ok,
+                hint: if c.ok {
+                    String::new()
+                } else {
+                    c.hint_text.in_lang(lang)
+                },
             })
             .collect(),
-        checks: found.len(),
-        failed: mimshel_setup::doctor::failed_by_part(&found)
-            .into_iter()
-            .map(|(part, count)| (part.to_string(), count))
-            .collect(),
-        fixable: fix_parts(&found).is_some_and(|parts| !apply_names(&parts).is_empty()),
     }
 }
 

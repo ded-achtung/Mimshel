@@ -5,6 +5,7 @@
 //! [`Action`]s here and writes the settings.
 
 mod appearance;
+mod diagnostics;
 mod navigation;
 mod shortcuts;
 mod symbols;
@@ -79,6 +80,8 @@ fn status_style() -> Style {
 /// What a click or a key asks the window to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    CheckHealth,
+    FixHealth,
     ReadShortcuts,
     Rebind(
         mimshel_core::shortcuts::Binding,
@@ -101,6 +104,7 @@ pub enum Action {
 /// A place in the window that reacts to the pointer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
+    Health(diagnostics::Target),
     Shortcut(shortcuts::Target),
     Find,
     Clear,
@@ -131,6 +135,7 @@ pub struct SettingsView {
     values: HashMap<String, String>,
     env: Env,
     pages: Vec<Page>,
+    diagnostics: diagnostics::State,
     shortcuts: shortcuts::Editor,
     /// The page shown.
     page: usize,
@@ -213,6 +218,7 @@ impl SettingsView {
             values,
             env,
             pages,
+            diagnostics: diagnostics::State::default(),
             shortcuts: shortcuts::Editor::default(),
             page: 0,
             size: SIZE,
@@ -280,14 +286,6 @@ impl SettingsView {
     /// The id of the page shown.
     pub fn page_id(&self) -> &'static str {
         self.pages.get(self.page).map_or("", |p| p.id)
-    }
-
-    /// What `mimshel doctor` found, for the Status page; `None` — being
-    /// checked again.
-    pub fn set_health(&mut self, health: Option<crate::model::Health>) {
-        self.env.health = health;
-        let values = std::mem::take(&mut self.values);
-        self.set_values(self.lang, values);
     }
 
     /// «Keep these display settings?» with `seconds` left, or gone.
@@ -381,7 +379,7 @@ impl SettingsView {
             "devices" => {
                 "devices наушники звук громкость батарея оборудование микрофон питание audio battery"
             }
-            "health" => "status diagnostics состояние проверка",
+            "health" => "status diagnostics doctor состояние проверка ошибки проблемы",
             "sound" => "volume microphone headphones громкость микрофон наушники звук",
             "bluetooth" => "headphones наушники блютуз bluetooth",
             "displays" => "screen display monitor частота разрешение экран монитор",
@@ -391,6 +389,7 @@ impl SettingsView {
             _ => "",
         };
         aliases.contains(&q)
+            || (page.kind == PageKind::Health && self.diagnostics.matches(self.lang, &q))
             || (page.kind == PageKind::Shortcuts && self.shortcuts.matches(self.lang, &q))
             || matches!(&page.kind,PageKind::Rows(groups) if groups.iter().any(|g|
             g.title.as_ref().is_some_and(|s|s.to_lowercase().contains(&q)) ||
@@ -430,6 +429,9 @@ impl SettingsView {
         }
         self.select(i);
         let q = self.query.text().trim().to_lowercase();
+        if self.page_id() == "health" {
+            self.diagnostics.find(self.lang, &q);
+        }
         if !q.is_empty() {
             self.jump_to = self
                 .rows()
@@ -450,6 +452,7 @@ impl SettingsView {
     }
 
     fn select(&mut self, page: usize) {
+        self.diagnostics.leave();
         self.shortcuts.reset();
         self.page = page;
         self.jump_to = None;
@@ -532,6 +535,7 @@ impl SettingsView {
             return Action::Redraw;
         }
         match hit {
+            Some(Hit::Health(target)) => self.health_click(target),
             Some(Hit::Shortcut(target)) => self.shortcut_click(target),
             Some(Hit::Inline(row, option)) => self.choose(row, option),
             Some(Hit::Find) => {
@@ -706,6 +710,9 @@ impl SettingsView {
                 Key::Escape => Action::Revert,
                 _ => Action::Nothing,
             };
+        }
+        if let Some(action) = self.health_key(k) {
+            return action;
         }
         if let Some(action) = self.shortcut_key(k) {
             return action;
@@ -943,6 +950,9 @@ impl SettingsView {
         let mut requested_scroll = None;
         let mut popup = None;
         match &page.kind {
+            PageKind::Health => {
+                y = self.draw_health(pm, fonts);
+            }
             PageKind::Shortcuts => {
                 y = self.draw_shortcuts(pm, fonts) - self.scroll;
             }
@@ -1093,7 +1103,7 @@ impl SettingsView {
             };
             let room = w - 2. * PAD - title_width - 20.;
             let mw = self.texts.measure(fonts, msg, &info);
-            if mw <= room {
+            if mw <= room && page.kind != PageKind::Health {
                 self.texts
                     .draw(fonts, pm, msg, &info, w - PAD - mw, 22., None);
                 if success && mw + 26. < room {
@@ -1127,6 +1137,9 @@ impl SettingsView {
                 r.3 = (r.3 - (TITLE_H - r.1)).max(0.);
                 r.1 = TITLE_H;
             }
+        }
+        if page.kind == PageKind::Health {
+            self.health_header(pm, fonts, title_width);
         }
         if let Some(left) = self.confirm {
             self.draw_confirm(pm, fonts, left);

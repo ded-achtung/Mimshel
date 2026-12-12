@@ -155,9 +155,8 @@ fn window(
     let mut trying = Trying(None);
     // A display change is at the worker and has not answered yet.
     let mut display_job = false;
-    // The checks of the setup have been asked for: they run when the
-    // Status page is first shown, not for every window.
-    let mut health_asked = false;
+    // Refresh on entry, including after a change made on another page.
+    let mut health_visible = false;
 
     let mut dirty = true;
     // The last frame sent (pixel size and RGBA), and whether the window
@@ -269,6 +268,7 @@ fn window(
                     view.set_values(config.language, all_values(&config));
                     let lang = view.language();
                     match result {
+                        Ok(()) if key == "health.fix" => view.set_status(None),
                         Ok(()) => view.applied(),
                         Err(e) => {
                             view.set_status(Some(t(lang, "settings.failed").replace("{e}", &e)))
@@ -281,9 +281,15 @@ fn window(
                         // The service and the panel need a moment to come up
                         // before the checks can tell whether it helped.
                         view.set_health(None);
-                        request_health(&tx, Duration::from_secs(3));
+                        if !pending_close {
+                            request_health(&tx, Duration::from_secs(3));
+                        }
                     }
-                    Action::Redraw
+                    if pending_close && key == "health.fix" {
+                        Action::Close
+                    } else {
+                        Action::Redraw
+                    }
                 }
                 Msg::Tried(before) => {
                     display_job = false;
@@ -334,10 +340,13 @@ fn window(
                 }
                 dirty = true;
             }
-            if !health_asked && view.page_id() == "health" {
-                health_asked = true;
+            let visible = view.page_id() == "health";
+            if visible && !health_visible && !view.checking_health() {
+                view.set_health(None);
                 request_health(&tx, Duration::ZERO);
+                dirty = true;
             }
+            health_visible = visible;
             match action {
                 Action::ReadShortcuts => {
                     let _ = jobs.send(Job::ReadShortcuts);
@@ -356,14 +365,11 @@ fn window(
                 // may not show at all.
                 Action::Set(key, _)
                     if key.starts_with("display.") && (display_job || trying.0.is_some()) => {}
-                // The Status page's buttons are actions, not settings.
-                Action::Set(key, _) if key == "health.check" => {
-                    view.set_health(None);
+                Action::CheckHealth => {
                     request_health(&tx, Duration::ZERO);
                     dirty = true;
                 }
-                Action::Set(key, _) if key == "health.fix" => {
-                    view.set_status(Some(t(view.language(), "settings.restarting").to_string()));
+                Action::FixHealth => {
                     let _ = jobs.send(Job::Fix);
                     dirty = true;
                 }
@@ -400,7 +406,9 @@ fn window(
                         }
                     }
                 }
-                Action::Close if view.saving_shortcut() => pending_close = true,
+                Action::Close if view.saving_shortcut() || view.repairing_health() => {
+                    pending_close = true
+                }
                 Action::Close => {
                     if capturing {
                         win.capture_shortcut(d, false)?;
@@ -664,7 +672,6 @@ fn env(config: &mimshel_core::config::Config, outputs: &[Output]) -> Env {
         layouts: mimshel_setup::keyboards::available_layouts(),
         switches: system::switches(config.language),
         devices: Default::default(),
-        health: None,
     }
 }
 

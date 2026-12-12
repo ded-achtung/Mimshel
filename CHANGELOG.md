@@ -25,6 +25,9 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 - Choose a theme, accent and spacing from previews in System Settings.
   Ctrl+F finds matching controls and colors. Use the arrow keys and Enter
   to open a result. An arrow marks pages that open another window.
+- Diagnostics shows the last check time, totals by component and expandable
+  results. Issues appear first with repair hints. Choose All checks to see
+  passing items. Repair requires confirmation and runs the checks again.
 - On X11, Keyboard Shortcuts shows Xfce actions on an interactive keyboard.
   Select an action and click keys or record a chord. Save checks for conflicts
   across programs and the window manager. Escape cancels the edit.
