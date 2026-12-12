@@ -143,6 +143,7 @@ x11rb::atom_manager! {
         _NET_WM_STRUT_PARTIAL,
         _NET_WORKAREA,
         _NET_CURRENT_DESKTOP,
+        _NET_NUMBER_OF_DESKTOPS,
         _NET_FRAME_EXTENTS,
         _GTK_FRAME_EXTENTS,
     }
@@ -449,7 +450,10 @@ impl Display {
                         Property::ClientList
                     }
                     x if x == a._NET_ACTIVE_WINDOW => Property::ActiveWindow,
-                    x if x == a._NET_WORKAREA || x == a._NET_CURRENT_DESKTOP => Property::WorkArea,
+                    x if x == a._NET_WORKAREA => Property::WorkArea,
+                    x if x == a._NET_CURRENT_DESKTOP || x == a._NET_NUMBER_OF_DESKTOPS => {
+                        Property::Workspace
+                    }
                     x if x == a._NET_WM_STATE || x == a.WM_STATE => Property::State,
                     x if x == a._NET_WM_NAME || x == u32::from(AtomEnum::WM_NAME) => {
                         Property::Title

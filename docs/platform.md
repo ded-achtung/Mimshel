@@ -143,6 +143,12 @@ window by its app id alone. Our own app windows are in the list too, under
 other ids than their parts use; `active_window` gives a part's own id when
 that window has the keyboard.
 
+The menu bar uses `Workspaces` for the current desktop and workspace count.
+X11 reads the root properties when the bar starts and on changes. A button
+sends an activation request to the window manager. Its reply through the
+current desktop property determines which button is highlighted. Wayland
+will need a workspace group for the primary output.
+
 - A part that offers something which needs one of these asks
   `Display::can(Capability)` — **what the screen can do, never which screen
   it is** — and does not show a control with nothing behind it.

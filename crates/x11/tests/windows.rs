@@ -175,6 +175,17 @@ fn isolated_x11_popup_and_dock() -> Result<()> {
     // отправленное раньше уже выполнено.
     observer.get_input_focus()?.reply()?;
     assert_eq!(d.workarea(), Some((0, 28, 800, 472)));
+    assert_eq!(d.workspaces(), None);
+    let count = observer
+        .intern_atom(false, b"_NET_NUMBER_OF_DESKTOPS")?
+        .reply()?
+        .atom;
+    for (n, expected) in [(4, Some((1, 4))), (1, None), (0, None)] {
+        observer
+            .change_property32(PropMode::REPLACE, d.root(), count, AtomEnum::CARDINAL, &[n])?
+            .check()?;
+        assert_eq!(d.workspaces(), expected);
+    }
     Ok(())
 }
 

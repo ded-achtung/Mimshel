@@ -600,6 +600,7 @@ pub fn t(lang: Language, key: &str) -> &str {
             "在文件夹中搜索",
             "在資料夾中搜尋",
         ),
+        "menubar.workspace" => ("Desktop", "Рабочий стол", "工作区", "工作區"),
         "menubar.sound_unnamed" => ("Unnamed", "Без названия", "未命名", "未命名"),
         "action.about_title" => (
             "About This Computer",
@@ -1429,6 +1430,7 @@ pub const KEYS: &[&str] = &[
     "crash.kept_build",
     "dock.remove",
     "folder.search_placeholder",
+    "menubar.workspace",
     "menubar.sound_unnamed",
     "action.about_title",
     "action.restart_title",

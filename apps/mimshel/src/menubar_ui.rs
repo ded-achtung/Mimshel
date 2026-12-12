@@ -176,6 +176,7 @@ impl MenubarUi {
     /// built at open time).
     pub fn set_language(&mut self, lang: mimshel_core::i18n::Language) {
         self.language = lang;
+        self.bar.language = lang;
         self.dirty = true;
         // The clock now, not at the next minute.
         *self
@@ -260,6 +261,8 @@ impl MenubarUi {
             language: config.language,
         };
         d.watch_desktop()?;
+        ui.bar.language = config.language;
+        ui.bar.workspaces = d.workspaces();
         d.watch_keyboard()?;
         ui.read_layouts(d);
         ui.bar.app_name = ui.app_name(d);
@@ -496,7 +499,7 @@ impl MenubarUi {
             | Event::Expose { window } => window == self.window.id() || window == self.popup.id(),
             Event::Key(_) => self.popup_open(),
             Event::Property { window, what } => {
-                d.is_screen(window) && what == Property::ActiveWindow
+                d.is_screen(window) && matches!(what, Property::ActiveWindow | Property::Workspace)
             }
             Event::Configure { window } => d.is_screen(window),
             Event::KeyboardGroup(_) | Event::KeyboardLayouts => true,
@@ -727,6 +730,15 @@ impl MenubarUi {
                     // of one without a name to remember it by.
                     Some((p, px)) if Bar::movable(p) => self.click_part(d, fonts, p, px, was)?,
                     Some((p, _)) if Some(p) == was => {}
+                    Some((Part::Workspace(index), _)) => {
+                        if self
+                            .bar
+                            .workspaces
+                            .is_some_and(|(active, count)| index != active && index < count)
+                        {
+                            d.switch_workspace(index)?;
+                        }
+                    }
                     Some((Part::Clock, px)) => self.open_calendar(d, px)?,
                     Some((Part::Apple, px)) => self.open_apple(d, fonts, px)?,
                     Some((Part::Control, px)) => self.open_control(d, px)?,
@@ -742,6 +754,16 @@ impl MenubarUi {
                 }
             }
             Event::Expose { .. } => self.dirty = true,
+            Event::Property {
+                what: Property::Workspace,
+                ..
+            } => {
+                let workspaces = d.workspaces();
+                if self.bar.workspaces != workspaces {
+                    self.bar.workspaces = workspaces;
+                    self.dirty = true;
+                }
+            }
             Event::Property { .. } => {
                 let name = self.app_name(d);
                 if name != self.bar.app_name {

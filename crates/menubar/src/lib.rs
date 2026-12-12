@@ -11,6 +11,7 @@ mod control;
 mod network;
 mod sound;
 pub mod status;
+mod workspace;
 
 pub use apple::{AppleItem, apple_menu, parse_menu};
 pub use bluetooth::{BluetoothAction, BluetoothPanel};
@@ -45,6 +46,10 @@ pub enum Part {
     /// Пункт управления.
     Control,
     Clock,
+    /// Numbered buttons carry the window manager's zero-based index.
+    Workspace(u32),
+    WorkspaceLabel,
+    WorkspaceSummary,
 }
 
 /// Строка меню: что в ней показано.
@@ -71,6 +76,9 @@ pub struct Bar {
     /// Показывать значок Пункта управления.
     pub control: bool,
     pub clock: String,
+    pub language: mimshel_core::i18n::Language,
+    /// The current zero-based workspace and the size of its group.
+    pub workspaces: Option<(u32, u32)>,
     /// Подсвеченная часть — та, чьё меню открыто.
     pub open: Option<Part>,
     /// Icons moved into the Control Center: not drawn in the bar.
@@ -115,6 +123,8 @@ impl Bar {
             tray: Vec::new(),
             control: false,
             clock: String::new(),
+            language: mimshel_core::i18n::Language::En,
+            workspaces: None,
             open: None,
             hidden: Vec::new(),
         }
@@ -181,7 +191,8 @@ impl Bar {
             right -= icon_w;
             out.push((Part::Tray(i), right, icon_w));
         }
-        // Меню программы, которые не влезли до значков справа, не показываем.
+        let right = self.place_workspaces(fonts, &mut out, left, right);
+        // Keep only application menus that fit before the workspace indicator and tray.
         let mut i = menus_from;
         while i < out.len() {
             if matches!(out[i].0, Part::Menu(_)) && out[i].1 + out[i].2 > right - 8.0 {
@@ -235,6 +246,9 @@ impl Bar {
                 }
             };
             match part {
+                Part::WorkspaceLabel | Part::Workspace(_) | Part::WorkspaceSummary => {
+                    self.draw_workspace(&mut pm, fonts, part, x, pw)
+                }
                 Part::Apple => icon(&mut pm, &self.icon),
                 Part::Tray(i) => {
                     if let Some(img) = self.tray.get(i) {
@@ -414,6 +428,54 @@ mod tests {
             b.part_at(&mut fonts, lx + 2.0).map(|p| p.0),
             Some(Part::Layout)
         );
+    }
+
+    #[test]
+    fn current_workspace_is_marked_and_buttons_are_stable() {
+        let mut b = bar();
+        b.language = mimshel_core::i18n::Language::Ru;
+        let mut fonts = Fonts::new("Inter");
+        let mut icons = Icons::with_dirs("none", vec![], vec![]);
+        b.workspaces = Some((0, 4));
+        let parts = b.parts(&mut fonts);
+        let x = |part| parts.iter().find(|p| p.0 == part).unwrap().1;
+        let p = parts.iter().find(|p| p.0 == Part::Workspace(3)).unwrap();
+        assert!(((x(Part::WorkspaceLabel) + p.1 + p.2) - b.width as f32).abs() <= 1.0);
+        for active in 0..4 {
+            b.workspaces = Some((active, 4));
+            assert_eq!(b.parts(&mut fonts), parts);
+            let image = b.render(&mut fonts, &mut icons);
+            for j in 0..4 {
+                let part = Part::Workspace(j);
+                let px = x(part);
+                assert_eq!(b.part_at(&mut fonts, px + 12.0), Some((part, px)));
+                let pixel = image.pixel((px + 6.0) as u32, 14).unwrap();
+                assert_eq!(pixel.blue() > 160, j == active);
+                assert!(!Bar::movable(part));
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_summary_fits_between_menus_and_status() {
+        let mut b = bar();
+        let mut fonts = Fonts::new("Inter");
+        b.menus = (0..12).map(|i| format!("Menu {i}")).collect();
+        b.width = 490;
+        for pair in [(1, 4), (14, 20), (0, u32::MAX)] {
+            b.workspaces = Some(pair);
+            let mut parts = b.parts(&mut fonts);
+            assert!(parts.iter().any(|p| p.0 == Part::WorkspaceSummary));
+            assert!(!parts.iter().any(|p| matches!(p.0, Part::Workspace(_))));
+            parts.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert!(parts.windows(2).all(|p| p[0].1 + p[0].2 <= p[1].1 + 0.01));
+        }
+        b.workspaces = None;
+        let plain = b.parts(&mut fonts);
+        for pair in [(0, 1), (3, 2), (0, 0)] {
+            b.workspaces = Some(pair);
+            assert_eq!(b.parts(&mut fonts), plain);
+        }
     }
 
     #[test]

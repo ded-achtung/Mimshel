@@ -393,7 +393,7 @@ impl DesktopUi {
             Event::Configure { window } => d.is_screen(window),
             Event::Property {
                 window,
-                what: Property::WorkArea | Property::ClientList,
+                what: Property::WorkArea | Property::Workspace | Property::ClientList,
             } => d.is_screen(window),
             _ => false,
         }
@@ -411,7 +411,7 @@ impl DesktopUi {
         }
         if let Event::Property {
             window,
-            what: Property::WorkArea,
+            what: Property::WorkArea | Property::Workspace,
         } = ev
             && d.is_screen(window)
         {

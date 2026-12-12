@@ -40,6 +40,7 @@ const NOT_ON_WAYLAND: &str = "not available on Wayland yet";
 /// calls has its Wayland side.
 const WAYLAND_LACKS: &[Capability] = &[
     Capability::ScreenLock,
+    Capability::Workspaces,
     Capability::WindowProperties,
     Capability::PointerPosition,
     Capability::ScreenCapture,
@@ -138,6 +139,17 @@ impl Display {
             Backend::X11(x) => x.monitors(),
             Backend::Wayland(w) => w.monitors(),
         }
+    }
+
+    /// Current index and count. Wayland will need the compositor's
+    /// workspace group for the primary output.
+    pub fn workspaces(&self) -> Option<(u32, u32)> {
+        x11_or!(self, Workspaces, None, |x| x.workspaces())
+    }
+
+    /// Ask the compositor to activate the workspace at this zero-based index.
+    pub fn switch_workspace(&self, index: u32) -> Result<()> {
+        x11_or!(self, Workspaces, Ok(()), |x| x.switch_workspace(index))
     }
 
     /// Usable output area in points. Wayland: output minus exclusive zones.

@@ -206,6 +206,31 @@ impl Display {
         )
     }
 
+    /// Zero-based selection and total on this screen. Queue both reads
+    /// together. A manager can briefly publish inconsistent values while
+    /// removing a workspace, so wait for the next event in that case.
+    pub fn workspaces(&self) -> Option<(u32, u32)> {
+        let read = |atom| {
+            self.conn
+                .get_property(false, self.root, atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+        };
+        let current = read(self.atoms._NET_CURRENT_DESKTOP)?;
+        let count = read(self.atoms._NET_NUMBER_OF_DESKTOPS)?;
+        let current = current.reply().ok()?.value32()?.next()?;
+        let count = count.reply().ok()?.value32()?.next()?;
+        (current < count).then_some((current, count))
+    }
+
+    /// The window manager confirms a switch with a root property event.
+    pub fn switch_workspace(&self, index: u32) -> Result<()> {
+        self.client_message(
+            self.root,
+            self.atoms._NET_CURRENT_DESKTOP,
+            [index, 0, 0, 0, 0],
+        )
+    }
+
     /// Доступная рабочая область по EWMH в физических пикселях. У xfwm4 она
     /// учитывает резервы панелей и Dock. Нет свойства — вызывающий применит
     /// прежние безопасные отступы.

@@ -34,6 +34,8 @@ pub enum Capability {
     WindowProperties,
     /// The keyboard layouts and switching between them.
     KeyboardLayouts,
+    /// Observe the workspace set and request a different current workspace.
+    Workspaces,
     /// Where the pointer is when it is over no window of ours.
     PointerPosition,
     /// A picture of the screen or of a window.
@@ -43,13 +45,14 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Capability; 9] = [
+    pub const ALL: [Capability; 10] = [
         Capability::DesktopLayer,
         Capability::ScreenArea,
         Capability::DragAndDrop,
         Capability::OtherWindows,
         Capability::WindowProperties,
         Capability::KeyboardLayouts,
+        Capability::Workspaces,
         Capability::PointerPosition,
         Capability::ScreenCapture,
         Capability::ScreenLock,
@@ -64,6 +67,8 @@ pub enum Property {
     /// The active window.
     ActiveWindow,
     WorkArea,
+    /// The current workspace or the number of workspaces changed.
+    Workspace,
     /// Minimized, maximized and the like.
     State,
     Title,

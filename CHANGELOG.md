@@ -6,6 +6,9 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 
 ### 0.0.8 alpha
 
+- On X11 the menu bar highlights the current desktop. Click a number
+  to switch workspaces. When space is tight it shows the current number
+  and total. The indicator disappears when there is only one workspace.
 - Appearance now offers light and dark colors, four accents, compact spacing
   and an animation switch. The file manager, settings, dock, popups, on-screen
   indicators and notifications use the shared colors.
