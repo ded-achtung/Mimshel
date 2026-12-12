@@ -972,7 +972,9 @@ impl SettingsView {
                                 8.0,
                             );
                         }
-                        let hint_y = y + theme().density(48., 40.) - 11.;
+                        // Even in compact mode the first hint must start below
+                        // the 28-point dropdown or input, including its border.
+                        let hint_y = y + theme().density(38., 34.);
                         for (line, hint) in hints[n].iter().enumerate() {
                             self.texts.draw(
                                 fonts,

@@ -1091,7 +1091,7 @@ pub fn t(lang: Language, key: &str) -> &str {
         ),
         "settings.dock_hint" => (
             "Move the pointer to the bottom edge to bring the Dock back.",
-            "Подведите курсор к нижнему краю экрана, чтобы вернуть док.",
+            "Чтобы вернуть док, наведите курсор на нижний край экрана.",
             "将指针移到屏幕底部可显示程序坞。",
             "將游標移到螢幕底部可顯示 Dock。",
         ),
@@ -1170,7 +1170,7 @@ pub fn t(lang: Language, key: &str) -> &str {
         "settings.hide_never" => ("Never", "Никогда", "从不", "永不"),
         "settings.hide_smart" => (
             "When a window covers it",
-            "Когда окно перекрывает док",
+            "Если окно поверх дока",
             "当窗口遮挡时",
             "當視窗遮住時",
         ),
