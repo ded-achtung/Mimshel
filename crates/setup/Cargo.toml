@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sha2 = "0.10"
+tempfile = "3"
 mimshel-core = { path = "../core" }
 mimshel-lock = { path = "../lock" }
 mimshel-wallpaper = { path = "../wallpaper" }

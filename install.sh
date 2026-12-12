@@ -47,6 +47,7 @@ if command -v rustup >/dev/null && command -v cargo >/dev/null; then
 fi
 PKGS=(
     git base-devel "${RUST_PKG[@]}" clang  # сборка (clang — для привязки к PAM)
+    dconf                        # сохранение и откат настроек Plank
     pam                          # проверка пароля на экране блокировки
     sassc                        # сборка темы окон Colloid
     inter-font                   # шрифт

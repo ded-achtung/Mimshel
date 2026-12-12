@@ -1569,6 +1569,8 @@ dependencies = [
  "mimshel-lock",
  "mimshel-text",
  "mimshel-wallpaper",
+ "sha2",
+ "tempfile",
  "tiny-skia",
 ]
 

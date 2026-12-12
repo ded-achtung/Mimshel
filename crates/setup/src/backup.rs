@@ -12,10 +12,12 @@
 use std::path::{Path, PathBuf};
 
 use mimshel_core::config::Config;
+use sha2::{Digest, Sha256};
+use std::{fs, io};
 
 use crate::paths::{Paths, SHORTCUTS};
 use crate::sys::{
-    home, is_managed, kill, kill_daemon, output_any, read, run, running, spawn, xget, xreset,
+    home, is_managed, kill, kill_daemon, output, read, run, running, spawn, xget, xreset,
 };
 
 /// Папка копий. Прежняя (от macos-look) при первом обращении переезжает сюда.
@@ -38,12 +40,20 @@ fn xfconf_dir() -> PathBuf {
 
 /// Копии по порядку (самая первая — «как было»).
 pub fn list() -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = std::fs::read_dir(backup_dir())
+    list_in(&backup_dir())
+}
+
+fn list_in(root: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| {
+            !p.file_name()
+                .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
+        })
+        .filter(|p| validate(p).is_ok())
         .collect();
     all.sort();
     all
@@ -51,17 +61,156 @@ pub fn list() -> Vec<PathBuf> {
 
 /// Сохранить копию; `label` — пометка в имени папки.
 pub fn make(label: &str) -> std::io::Result<PathBuf> {
-    let stamp = output_any(&["date", "+%Y%m%d-%H%M%S"]);
-    let dest = backup_dir().join(format!("{}-{label}", stamp.trim()));
-    std::fs::create_dir_all(&dest)?;
+    let stamp = output(&["date", "+%Y%m%d-%H%M%S-%N"])
+        .ok_or_else(|| io::Error::other("не удалось получить дату"))?;
+    publish(&backup_dir(), stamp.trim(), label, save)
+}
+
+// Only a completed snapshot is visible. Non-empty destinations are never
+// replaced by rename(2), even if two processes select the same name.
+fn publish(
+    root: &Path,
+    stamp: &str,
+    label: &str,
+    save: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    if label.contains(['/', '\n', '\r', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "некорректная метка копии",
+        ));
+    }
+    fs::create_dir_all(root)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempdir_in(root)?;
+    let src = temp.path();
+    save(src)?;
+    fs::write(src.join("version"), "1")?;
+    fs::write(src.join("sha256"), digest(src)?)?;
+    validate(src)?;
+    for index in 1..=10000 {
+        let suffix = if index == 1 {
+            String::new()
+        } else {
+            format!("-{index}")
+        };
+        let dest = root.join(format!("{stamp}-{label}{suffix}"));
+        if dest.try_exists()? {
+            continue;
+        }
+        match fs::rename(src, &dest) {
+            Ok(()) => {
+                let _ = temp.keep();
+                return Ok(dest);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "нет свободного имени для копии",
+    ))
+}
+
+// Include file names, kinds, contents and symlink targets. Never follow links
+// within saved settings, which may legitimately point outside the backup.
+fn digest(root: &Path) -> io::Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+    fn add(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    fn visit(dir: &Path, hash: &mut Sha256, top: bool) -> io::Result<()> {
+        let mut files = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+        files.sort_by_key(|e| e.file_name());
+        for e in files {
+            if top && e.file_name() == "sha256" {
+                continue;
+            }
+            add(hash, e.file_name().as_bytes());
+            let kind = e.file_type()?;
+            if kind.is_symlink() {
+                hash.update(b"L");
+                add(hash, fs::read_link(e.path())?.as_os_str().as_bytes());
+            } else if kind.is_dir() {
+                hash.update(b"D");
+                visit(&e.path(), hash, false)?;
+                add(hash, b"");
+            } else if kind.is_file() {
+                hash.update(b"F");
+                let mut file = fs::File::open(e.path())?;
+                hash.update(file.metadata()?.len().to_le_bytes());
+                io::copy(&mut file, hash)?;
+            } else {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+    let mut hash = Sha256::new();
+    visit(root, &mut hash, true)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "неполная или повреждённая резервная копия",
+    )
+}
+
+fn validate(src: &Path) -> io::Result<()> {
+    if !src.symlink_metadata()?.is_dir() || !src.join("plank.dconf").is_file() {
+        return Err(invalid());
+    }
+    fs::read_to_string(src.join("plank.dconf"))?;
+    let mark = |name: &str| -> io::Result<bool> {
+        match fs::read_to_string(src.join("had").join(name))?.trim() {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            _ => Err(invalid()),
+        }
+    };
+    // These are written last, also in the two older formats.
+    mark("plank.desktop")?;
+    mark("gtk-4.0")?;
+    let version = src.join("version");
+    let checksum = src.join("sha256");
+    let modern = version.try_exists()? || checksum.try_exists()?;
+    if modern
+        && (fs::read_to_string(version)? != "1" || fs::read_to_string(checksum)? != digest(src)?)
+    {
+        return Err(invalid());
+    }
+    if modern || src.join("files").try_exists()? || src.join("had/mimeapps.list").try_exists()? {
+        for (name, _) in kept_files() {
+            if mark(name)? && !src.join("files").join(name).is_file() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save(dest: &Path) -> io::Result<()> {
     copy_tree(&xfconf_dir(), &dest.join("xfconf"))?;
-    let plank = output_any(&["dconf", "dump", "/net/launchpad/plank/"]);
+    let plank = output(&["dconf", "dump", "/net/launchpad/plank/"])
+        .ok_or_else(|| io::Error::other("не удалось сохранить настройки Plank через dconf"))?;
     std::fs::write(dest.join("plank.dconf"), plank)?;
     copy_tree(&home().join(".config/plank"), &dest.join("plank-config"))?;
     let shell_config = mimshel_core::config::path().unwrap_or_else(|| {
         mimshel_core::names::dir_in(&home().join(".config")).join("config.toml")
     });
-    if shell_config.exists() {
+    if shell_config.try_exists()? {
         std::fs::copy(&shell_config, dest.join("shell-config.toml"))?;
     }
     std::fs::create_dir_all(dest.join("had"))?;
@@ -69,7 +218,7 @@ pub fn make(label: &str) -> std::io::Result<PathBuf> {
     // file manager the one for folders) and the default cursor theme.
     std::fs::create_dir_all(dest.join("files"))?;
     for (name, path) in kept_files() {
-        let had = path.is_file();
+        let had = path.try_exists()? && path.is_file();
         if had {
             std::fs::copy(&path, dest.join("files").join(name))?;
         }
@@ -79,11 +228,11 @@ pub fn make(label: &str) -> std::io::Result<PathBuf> {
         Paths::new().autostart.join("plank.desktop"),
         home().join(".config/gtk-4.0"),
     ] {
-        let had = f.exists() || f.is_symlink();
+        let had = f.try_exists()? || f.is_symlink();
         let name = f.file_name().unwrap_or_default();
         std::fs::write(dest.join("had").join(name), if had { "yes" } else { "no" })?;
     }
-    Ok(dest)
+    Ok(())
 }
 
 /// Single files kept in a copy besides the settings trees: (name in the
@@ -113,6 +262,7 @@ pub fn find(prefix: Option<&str>) -> Option<PathBuf> {
 /// Вернуть настройки из копии `src`. `dry` — только рассказать, что будет
 /// сделано. Перед откатом сохраняется копия «before-restore».
 pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
+    validate(src)?;
     let step = |what: &str| println!("{}{what}", if dry { "  будет: " } else { "▶ " });
     let name = src.file_name().unwrap_or_default().to_string_lossy();
     step(&format!(
@@ -135,10 +285,12 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
     }
     step("вернуть настройки Plank (dconf и значки)");
     if !dry {
-        run(&["dconf", "reset", "-f", "/net/launchpad/plank/"]);
-        let dump = read(&src.join("plank.dconf"));
+        let dump = fs::read_to_string(src.join("plank.dconf"))?;
+        if !run(&["dconf", "reset", "-f", "/net/launchpad/plank/"]) {
+            return Err(io::Error::other("не удалось сбросить настройки Plank"));
+        }
         if !dump.trim().is_empty() {
-            load_dconf(&dump);
+            load_dconf(&dump)?;
         }
         let plank = home().join(".config/plank");
         if src.join("plank-config").is_dir() {
@@ -329,23 +481,28 @@ fn managed(dirs: &[&Path]) -> Vec<PathBuf> {
     out
 }
 
-fn load_dconf(dump: &str) {
+fn load_dconf(dump: &str) -> io::Result<()> {
     use std::io::Write;
-    if let Ok(mut child) = crate::sys::command("dconf")
+    let mut child = crate::sys::command("dconf")
         .args(["load", "/net/launchpad/plank/"])
         .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(dump.as_bytes());
-        }
-        let _ = child.wait();
+        .spawn()?;
+    let result = child
+        .stdin
+        .take()
+        .ok_or_else(invalid)?
+        .write_all(dump.as_bytes());
+    let status = child.wait()?;
+    result?;
+    if !status.success() {
+        return Err(io::Error::other("не удалось восстановить настройки Plank"));
     }
+    Ok(())
 }
 
 /// Скопировать папку целиком (ссылки — ссылками). Нет папки — нечего копировать.
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if !src.is_dir() {
+    if !src.try_exists()? {
         return Ok(());
     }
     std::fs::create_dir_all(dst)?;
@@ -428,6 +585,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_complete_backups_can_be_restored() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sample = |d: &Path| -> io::Result<()> {
+            fs::create_dir_all(d.join("had"))?;
+            fs::create_dir_all(d.join("files"))?;
+            fs::write(d.join("plank.dconf"), "")?;
+            for key in [
+                "gtk-4.0",
+                "plank.desktop",
+                "mimeapps.list",
+                "cursor-index.theme",
+            ] {
+                fs::write(d.join("had").join(key), "no")?;
+            }
+            Ok(())
+        };
+        let result = publish(root, "1", "failed", |d| {
+            sample(d)?;
+            Err(invalid())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        fs::create_dir(root.join("0-incomplete")).unwrap();
+        assert!(restore(&root.join("0-incomplete"), true).is_err());
+        sample(&root.join(".pending-crash")).unwrap();
+        let a = publish(root, "2", "daily", sample).unwrap();
+        let b = publish(root, "2", "daily", sample).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(list_in(root), [a.clone(), b.clone()]);
+        fs::write(a.join("plank.dconf"), "corrupted").unwrap();
+        assert_eq!(list_in(root), [b]);
+        let old = root.join("1-old");
+        sample(&old).unwrap();
+        assert!(validate(&old).is_ok());
+        fs::write(old.join("had/mimeapps.list"), "yes").unwrap();
+        assert!(validate(&old).is_err());
     }
 
     #[test]
