@@ -201,9 +201,11 @@ impl Job {
     }
 
     pub fn item(&self, src: &Path, dest: &Path) {
+        // Metadata on a remote filesystem may block. Do not hold the UI lock.
+        let is_dir = src.is_dir();
         let mut state = self.handle.state.lock().unwrap_or_else(|p| p.into_inner());
         state.row.name = src.file_name().unwrap_or_default().to_string_lossy().into();
-        state.row.is_dir = src.is_dir();
+        state.row.is_dir = is_dir;
         state.row.folder = dest
             .parent()
             .and_then(Path::file_name)
@@ -300,20 +302,8 @@ impl Job {
                 .finished
                 .plus(expected.map_or(Amount::default(), Manifest::amount));
         }
-        if staging.is_some() {
-            // Publishing is a same-directory rename; --no-clobber handles races on
-            // the final name. A zero status alone does not mean the rename happened.
-            let status = Command::new("mv")
-                .args(["--no-clobber", "-T", "--"])
-                .arg(&partial)
-                .arg(dest)
-                .status()?;
-            if !status.success()
-                || fs::symlink_metadata(&partial).is_ok()
-                || fs::symlink_metadata(dest).is_err()
-            {
-                return Ok(false);
-            }
+        if staging.is_some() && !publish(&partial, dest)? {
+            return Ok(false);
         }
         if moving {
             // Stop is disabled before publishing and throughout source removal.
@@ -388,8 +378,36 @@ fn dying_with_us(cmd: &Command) -> Command {
     out
 }
 
+/// Keep the final name protected even if another transfer wins the race.
+fn publish(partial: &Path, dest: &Path) -> io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    match renameat_with(CWD, partial, CWD, dest, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) => Ok(false),
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+            // Some filesystems lack RENAME_NOREPLACE. GNU mv can skip a
+            // collision with status zero, so verify that the source is gone.
+            let status = Command::new("mv")
+                .args(["--no-clobber", "-T", "--"])
+                .arg(partial)
+                .arg(dest)
+                .status()?;
+            Ok(status.success()
+                && fs::symlink_metadata(partial)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && fs::symlink_metadata(dest).is_ok())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn run_child(cmd: &mut Command, control: &Handle) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
     let mut child = cmd.spawn()?;
+    let pidfd = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).ok();
+    let mut delay = 1;
     loop {
         if control.stopped() {
             // Reap before cleanup: the child must never write into a removed tree.
@@ -412,7 +430,15 @@ fn run_child(cmd: &mut Command, control: &Handle) -> io::Result<bool> {
                 return Err(error);
             }
         }
-        std::thread::sleep(Duration::from_millis(30));
+        // Wake immediately on exit. The timeout only bounds Stop latency.
+        if let Some(fd) = &pidfd
+            && poll(&mut [PollFd::new(fd, PollFlags::IN)], 30).is_ok()
+        {
+            continue;
+        }
+        // Older kernels or sandbox policies can prevent opening a pidfd.
+        std::thread::sleep(Duration::from_millis(delay));
+        delay = (delay * 2).min(30);
     }
 }
 
@@ -793,6 +819,29 @@ mod tests {
         let mut cmd = Command::new("cp");
         cmd.args(["--no-clobber", "-T", "-a"]);
         cmd
+    }
+
+    #[test]
+    fn separate_small_files_keep_contents_and_do_not_overwrite() {
+        let temp = Temp::new();
+        let pairs: Vec<_> = (0..12)
+            .map(|i| {
+                let file = temp.join(&format!("source-{i}"));
+                fs::write(&file, [i; 500]).unwrap();
+                (file, temp.join(&format!("copy-{i}")))
+            })
+            .collect();
+        let mut job = Job::new(&pairs, false);
+        job.count(&pairs);
+        for (i, (src, dest)) in pairs.iter().enumerate() {
+            job.item(src, dest);
+            assert!(job.copy_item(&mut copy(), src, dest, i, false).unwrap());
+            assert_eq!(fs::read(dest).unwrap(), fs::read(src).unwrap());
+        }
+        assert!(!publish(&pairs[1].0, &pairs[0].1).unwrap());
+        assert_eq!(fs::read(&pairs[0].1).unwrap(), [0; 500]);
+        assert!(pairs[1].0.exists());
+        assert!(temp.staging().is_empty());
     }
 
     fn stopped_transfer(moving: bool, direct: bool) {

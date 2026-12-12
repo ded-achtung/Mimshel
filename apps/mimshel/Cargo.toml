@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rustix = { version = "0.38", default-features = false, features = ["std", "event", "process", "fs"] }
 mimshel-render = { path = "../../crates/render" }
 mimshel-core = { path = "../../crates/core" }
 mimshel-apps = { path = "../../crates/apps" }

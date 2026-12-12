@@ -1390,6 +1390,7 @@ dependencies = [
  "mimshel-widgets",
  "mimshel-x11",
  "pam",
+ "rustix 0.38.44",
  "tiny-skia",
  "toml_edit",
  "zeroize",
