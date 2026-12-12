@@ -81,9 +81,13 @@ You need EndeavourOS or Arch Linux with the Xfce desktop in an X11 session. In a
 terminal:
 
 ```sh
-git clone https://github.com/ded-achtung/Mimshel.git
+git clone --branch v0.0.7-alpha https://github.com/ded-achtung/Mimshel.git
 cd Mimshel && ./install.sh
 ```
+
+The command checks out the published alpha tag. To test newer development
+changes, select the branch or commit you want explicitly. Run `mimshel --version`
+to see the build commit. A `-dirty` suffix means the checkout had local changes.
 
 The installer asks for your sudo password. It installs the packages, the Colloid
 icons, window theme and cursor, builds Mimshel into `~/.local/bin/mimshel` and

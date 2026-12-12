@@ -7,6 +7,7 @@ const ARCHIVE_REVISION: &str = "$Format:%H$";
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .current_dir(root)
+        .arg("--no-optional-locks")
         .args(args)
         .output()
         .ok()?;
@@ -52,13 +53,45 @@ fn checkout_revision(root: &Path) -> Option<String> {
     git(root, &["rev-parse", "--verify", "HEAD"])
 }
 
+fn dirty_checkout(root: &Path) -> bool {
+    // Watch source roots, including untracked modules. Watching the workspace
+    // itself would also track target/ and rerun this script after every build.
+    watch_git_path(root, "index");
+    let Some(files) = git(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    ) else {
+        return false;
+    };
+    let roots: std::collections::BTreeSet<_> = files
+        .split_terminator('\0')
+        .filter_map(|file| Path::new(file).components().next())
+        .map(|component| root.join(component.as_os_str()))
+        .collect();
+    for path in roots {
+        if path.exists() && !path.as_os_str().as_encoded_bytes().contains(&b'\n') {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    git(root, &["status", "--porcelain", "--untracked-files=normal"]).is_some_and(|s| !s.is_empty())
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
-    let revision = checkout_revision(&root).unwrap_or_else(|| ARCHIVE_REVISION.to_owned());
+    let checkout = checkout_revision(&root);
+    let dirty = checkout.is_some() && dirty_checkout(&root);
+    let revision = checkout.unwrap_or_else(|| ARCHIVE_REVISION.to_owned());
     let mut version = std::env::var("CARGO_PKG_VERSION").unwrap();
     if revision.len() >= 12 && revision.bytes().all(|c| c.is_ascii_hexdigit()) {
-        version.push_str(&format!(" ({})", &revision[..12]));
+        let suffix = if dirty { "-dirty" } else { "" };
+        version.push_str(&format!(" ({}{suffix})", &revision[..12]));
     }
     println!("cargo:rustc-env=MIMSHEL_BUILD_VERSION={version}");
 }

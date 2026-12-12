@@ -43,9 +43,13 @@ x11rb, с D-Bus — zbus. Wayland пока не поддерживается: с
 Нужна EndeavourOS или Arch Linux с рабочим столом Xfce (сеанс X11). В терминале Xfce:
 
 ```sh
-git clone https://github.com/ded-achtung/Mimshel.git
+git clone --branch v0.0.7-alpha https://github.com/ded-achtung/Mimshel.git
 cd Mimshel && ./install.sh
 ```
+
+Команда устанавливает опубликованную альфа-версию по тегу. Для проверки новых
+изменений выберите нужную ветку или коммит. Команда `mimshel --version` показывает
+коммит сборки. Суффикс `-dirty` означает, что при сборке были локальные изменения.
 
 Установщик спросит пароль sudo. Он ставит пакеты, значки, тему окон и курсор
 Colloid, собирает Mimshel в `~/.local/bin/mimshel` и включает все его части, включая
