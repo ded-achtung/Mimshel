@@ -54,6 +54,8 @@ CPU when idle.
   Choose **3 fingers** or **4 fingers** to change the bindings. The 3 and 4
   keys also switch groups. Four-finger swipes left, right and down have
   no action until you assign one.
+  In Apps or the window overview, **Show desktop** closes the panel and
+  keeps the desktop visible. Repeat the gesture on the desktop to restore windows.
   Pinch and spread zoom in compatible apps. The default pair preserves
   application pinch handling and uses Ctrl+wheel for unclaimed gestures.
   XInput 2.4 handles gestures on X11. Xfce saves supported pointer and

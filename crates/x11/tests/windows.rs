@@ -21,6 +21,100 @@ impl Drop for Server {
     }
 }
 
+fn check_fullscreen_launcher(d: &Display) -> Result<()> {
+    use x11rb::protocol::xproto::{EventMask, GrabMode, GrabStatus};
+    use x11rb::{CURRENT_TIME, NONE};
+    let (other, screen) = RustConnection::connect(None)?;
+    let root = other.setup().roots[screen].root;
+    let popup = d.create_popup("test-launcher")?;
+    popup.show_fullscreen(d)?;
+    d.sync()?;
+    let geometry = other.get_geometry(popup.id())?.reply()?;
+    assert_eq!((geometry.width, geometry.height), d.screen_pixels());
+    assert_eq!(other.query_pointer(root)?.reply()?.child, popup.id());
+    // A core pointer grab blocks passive XI2 swipe grabs, even for the same
+    // client. Check the actual server state before injecting any gesture.
+    let pointer = || -> Result<GrabStatus> {
+        let status = other
+            .grab_pointer(
+                false,
+                root,
+                EventMask::BUTTON_PRESS,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                NONE,
+                NONE,
+                CURRENT_TIME,
+            )?
+            .reply()?
+            .status;
+        if status == GrabStatus::SUCCESS {
+            other.ungrab_pointer(CURRENT_TIME)?.check()?;
+        }
+        Ok(status)
+    };
+    assert_eq!(pointer()?, GrabStatus::SUCCESS);
+    assert_eq!(
+        other
+            .grab_keyboard(false, root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
+            .reply()?
+            .status,
+        GrabStatus::ALREADY_GRABBED
+    );
+    popup.hide(d)?;
+    popup.show(d, 10, 20, 200, 100)?;
+    d.sync()?;
+    assert_eq!(pointer()?, GrabStatus::ALREADY_GRABBED);
+    popup.hide(d)?;
+    d.sync()?;
+    assert_eq!(pointer()?, GrabStatus::SUCCESS);
+    Ok(())
+}
+
+fn check_desktop_requests(d: &Display) -> Result<()> {
+    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, EventMask};
+    let (wm, screen) = RustConnection::connect(None)?;
+    let root = wm.setup().roots[screen].root;
+    let atom = wm
+        .intern_atom(false, b"_NET_SHOWING_DESKTOP")?
+        .reply()?
+        .atom;
+    wm.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+    )?
+    .check()?;
+    for (showing, restore, expected) in [
+        (0, false, Some(1)),
+        (1, false, None),
+        (1, true, Some(0)),
+        (0, true, Some(1)),
+    ] {
+        wm.change_property32(
+            PropMode::REPLACE,
+            root,
+            atom,
+            AtomEnum::CARDINAL,
+            &[showing],
+        )?
+        .check()?;
+        d.show_desktop(restore)?;
+        d.sync()?;
+        wm.get_input_focus()?.reply()?;
+        let mut requests = Vec::new();
+        while let Some(event) = wm.poll_for_event()? {
+            if let x11rb::protocol::Event::ClientMessage(ev) = event
+                && ev.type_ == atom
+            {
+                requests.push(ev.data.as_data32()[0]);
+            }
+        }
+        assert_eq!(requests, expected.as_slice());
+    }
+    wm.delete_property(root, atom)?.check()?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "нужен Xvfb; CI запускает отдельно"]
 fn isolated_x11_popup_and_dock() -> Result<()> {
@@ -80,7 +174,8 @@ fn isolated_x11_popup_and_dock() -> Result<()> {
     // ownership and releasing grabs when gestures are disabled.
     let mut pad = mimshel_core::trackpad::Trackpad::default();
     d.watch_trackpad(&pad)?;
-    pad.bindings[5] = mimshel_core::trackpad::Action::Search;
+    pad.bindings[mimshel_core::trackpad::Gesture::Pinch as usize] =
+        mimshel_core::trackpad::Action::Search;
     d.watch_trackpad(&pad)?;
     pad.enabled = false;
     d.watch_trackpad(&pad)?;
@@ -88,6 +183,9 @@ fn isolated_x11_popup_and_dock() -> Result<()> {
     pad.enabled = true;
     second.watch_trackpad(&pad)?;
     drop(second);
+    d.watch_trackpad(&mimshel_core::trackpad::Trackpad::default())?;
+    check_fullscreen_launcher(&d)?;
+    check_desktop_requests(&d)?;
     let (observer, _) = RustConnection::connect(None)?;
     let popup = d.create_popup("integration-popup")?;
     // The last size is past the 2 MB from which a picture goes through

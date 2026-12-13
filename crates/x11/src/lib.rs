@@ -605,18 +605,17 @@ pub struct Popup {
 const LOCK_BACKGROUND: u32 = 0xFF1C_1C20;
 
 impl Popup {
-    /// Показывает окно в заданном месте и забирает себе клавиатуру и мышь.
-    pub fn show(&self, d: &Display, x: i16, y: i16, w: u16, h: u16) -> Result<()> {
+    /// Full-screen launchers receive clicks on their own window. A core
+    /// pointer grab here would swallow XI2 gestures before the root sees them.
+    pub fn show_fullscreen(&self, d: &Display) -> Result<()> {
+        let (w, h) = d.screen_size();
+        self.show_with_keyboard(d, 0, 0, w, h)
+    }
+
+    fn show_with_keyboard(&self, d: &Display, x: i16, y: i16, w: u16, h: u16) -> Result<()> {
         d.refresh_keymap()?;
-        self.set_geometry(d, x, y, w, h)?;
-        d.conn.map_window(self.window)?;
-        d.conn.configure_window(
-            self.window,
-            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-        )?;
-        d.conn.flush()?;
-        // Пока держат горячую клавишу, клавиатура ещё занята тем, кто её поймал,
-        // поэтому пробуем несколько раз (до ~1 с).
+        self.show_passive(d, x, y, w, h)?;
+        // The shortcut owner may still hold the keyboard until key release.
         for _ in 0..100 {
             let status = d
                 .conn
@@ -634,6 +633,12 @@ impl Popup {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        Ok(())
+    }
+
+    /// A smaller popup also needs clicks outside its bounds.
+    pub fn show(&self, d: &Display, x: i16, y: i16, w: u16, h: u16) -> Result<()> {
+        self.show_with_keyboard(d, x, y, w, h)?;
         let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
         d.conn
             .grab_pointer(

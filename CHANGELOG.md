@@ -14,6 +14,8 @@ Kept since the first public alpha. **Mimshel** became the project name after the
   Pointer and scrolling controls use the device's Xfce preferences.
 - Swipe up with three fingers or run `mimshel overview` to choose an open
   window. The overview keeps thumbnails only while it is open.
+- Apps and the window overview now accept trackpad swipes while open.
+  Returning to the desktop from either panel keeps minimized windows hidden.
 
 - On X11 the menu bar highlights the current desktop. Click a number
   to switch workspaces. When space is tight it shows the current number

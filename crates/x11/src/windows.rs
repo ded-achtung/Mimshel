@@ -222,10 +222,13 @@ impl Display {
         (current < count).then_some((current, count))
     }
 
-    /// Let the window manager maintain and restore its own set of hidden windows.
-    pub fn toggle_desktop(&self) -> Result<()> {
+    /// Restore minimized windows only on a second gesture from the desktop itself.
+    pub fn show_desktop(&self, restore_if_shown: bool) -> Result<()> {
         let atom = self.atoms._NET_SHOWING_DESKTOP;
         let showing = self.cardinals(self.root, atom, AtomEnum::CARDINAL).first() == Some(&1);
+        if showing && !restore_if_shown {
+            return Ok(());
+        }
         self.client_message(self.root, atom, [u32::from(!showing), 0, 0, 0, 0])
     }
 

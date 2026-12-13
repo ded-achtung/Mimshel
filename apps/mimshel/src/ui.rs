@@ -683,8 +683,9 @@ impl Ui<'_> {
             PadAction::Overview => self.toggle(Panel::Overview),
             PadAction::Off => Ok(()),
             PadAction::Desktop => {
+                let restore_if_shown = self.shown.is_none();
                 self.hide()?;
-                self.platform.toggle_desktop()
+                self.platform.show_desktop(restore_if_shown)
             }
             PadAction::Previous | PadAction::Next => {
                 if let Some((current, count)) = self.platform.workspaces() {
@@ -756,8 +757,7 @@ impl Ui<'_> {
                 let frame = self
                     .overview
                     .render(self.platform, &mut self.fonts, self.language)?;
-                let (w, h) = self.platform.screen_size();
-                self.overview_popup.show(self.platform, 0, 0, w, h)?;
+                self.overview_popup.show_fullscreen(self.platform)?;
                 self.overview_popup.present(self.platform, &frame)?;
                 self.frame = Some(frame);
                 self.shown = Some(Panel::Overview);
@@ -801,7 +801,7 @@ impl Ui<'_> {
             .apps_panel
             .render(&background, scale, &mut self.fonts, &mut self.icons);
         let render_time = start.elapsed();
-        self.apps_popup.show(self.platform, 0, 0, w, h)?;
+        self.apps_popup.show_fullscreen(self.platform)?;
         self.apps_popup.present(self.platform, &frame)?;
         eprintln!(
             "Программы: снимок {shot_time:?}, размытие {:?}, рисование {:?}, вывод {:?}",

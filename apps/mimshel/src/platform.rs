@@ -161,8 +161,9 @@ impl Display {
         x11_or!(self, Trackpad, Ok(()), |x| x.zoom_at_pointer(enlarge))
     }
 
-    pub fn toggle_desktop(&self) -> Result<()> {
-        x11_or!(self, Workspaces, Ok(()), |x| x.toggle_desktop())
+    pub fn show_desktop(&self, restore_if_shown: bool) -> Result<()> {
+        x11_or!(self, Workspaces, Ok(()), |x| x
+            .show_desktop(restore_if_shown))
     }
 
     /// Ask the compositor to activate the workspace at this zero-based index.
@@ -787,6 +788,15 @@ impl Popup {
             Popup::X11(p) => p.id(),
             Popup::Wayland(p) => p.id(),
         }
+    }
+
+    /// Cover the screen and take keyboard focus while leaving gestures available.
+    /// Wayland uses an exclusive layer-shell keyboard like the other launchers.
+    pub fn show_fullscreen(&self, d: &Display) -> Result<()> {
+        on_backend!(self, Popup, d, |p, disp| p.show_fullscreen(disp), {
+            let (w, h) = disp.screen_size();
+            p.show(disp, 0, 0, w, h)
+        })
     }
 
     /// Show and take keyboard and pointer input. Wayland: a popup grab
