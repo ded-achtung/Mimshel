@@ -282,6 +282,7 @@ fn audio_options(out: &str) -> Vec<(String, String)> {
 pub fn devices() -> mimshel_settings::Devices {
     use std::fs::read_to_string;
     let mut info = mimshel_settings::Devices::default();
+    info.values.extend(mimshel_setup::trackpad::values());
     if let Ok(data) = read_to_string("/proc/cpuinfo")
         && let Some(cpu) = data
             .lines()
@@ -348,6 +349,9 @@ pub fn devices() -> mimshel_settings::Devices {
 
 pub fn set_device(key: &str, value: &str) -> Result<(), String> {
     let result = match key {
+        _ if key.starts_with("device.pad.") => {
+            mimshel_setup::trackpad::set(&key["device.pad.".len()..], value).map(|_| String::new())
+        }
         "device.output" if !value.starts_with('-') => output("pactl", &["set-default-sink", value]),
         "device.input" if !value.starts_with('-') => {
             output("pactl", &["set-default-source", value])

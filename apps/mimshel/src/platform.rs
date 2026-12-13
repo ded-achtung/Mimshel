@@ -41,6 +41,7 @@ const NOT_ON_WAYLAND: &str = "not available on Wayland yet";
 const WAYLAND_LACKS: &[Capability] = &[
     Capability::ScreenLock,
     Capability::ShortcutCapture,
+    Capability::Trackpad,
     Capability::Workspaces,
     Capability::WindowProperties,
     Capability::PointerPosition,
@@ -146,6 +147,22 @@ impl Display {
     /// workspace group for the primary output.
     pub fn workspaces(&self) -> Option<(u32, u32)> {
         x11_or!(self, Workspaces, None, |x| x.workspaces())
+    }
+
+    pub fn trackpad_capable(&self) -> bool {
+        x11_or!(self, Trackpad, false, |x| x.trackpad_capable())
+    }
+
+    pub fn watch_trackpad(&self, pad: &mimshel_core::trackpad::Trackpad) -> Result<()> {
+        x11_or!(self, Trackpad, Ok(()), |x| x.watch_trackpad(pad))
+    }
+
+    pub fn zoom_at_pointer(&self, enlarge: bool) -> Result<()> {
+        x11_or!(self, Trackpad, Ok(()), |x| x.zoom_at_pointer(enlarge))
+    }
+
+    pub fn toggle_desktop(&self) -> Result<()> {
+        x11_or!(self, Workspaces, Ok(()), |x| x.toggle_desktop())
     }
 
     /// Ask the compositor to activate the workspace at this zero-based index.

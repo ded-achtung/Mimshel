@@ -149,6 +149,12 @@ pub(super) fn badge(pm: &mut Canvas, id: &str, x: f32, y: f32) {
             }
             block(pm, 7., 13.4, 8., 1.3, 0.6);
         }
+        "trackpad" => {
+            frame(pm, 2.8, 4.8, 16.4, 12.4, 2.4);
+            for (dx, dy) in [(7., 10.4), (11., 9.1), (15., 10.4)] {
+                block(pm, dx - 1., dy - 1.6, 2., 4., 1.);
+            }
+        }
         "mouse" => {
             frame(pm, 5.7, 3., 10.6, 16., 5.);
             block(pm, 10.25, 6., 1.5, 4., 0.7);

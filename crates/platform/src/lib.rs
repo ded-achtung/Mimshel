@@ -42,12 +42,14 @@ pub enum Capability {
     ScreenCapture,
     /// Temporarily suppress desktop shortcuts in a focused settings window.
     ShortcutCapture,
+    /// Observe trackpad gestures and handle application zoom.
+    Trackpad,
     /// Covering the screen and holding all input: the lock screen.
     ScreenLock,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 11] = [
+    pub const ALL: [Capability; 12] = [
         Capability::DesktopLayer,
         Capability::ScreenArea,
         Capability::DragAndDrop,
@@ -58,6 +60,7 @@ impl Capability {
         Capability::PointerPosition,
         Capability::ScreenCapture,
         Capability::ShortcutCapture,
+        Capability::Trackpad,
         Capability::ScreenLock,
     ];
 }
@@ -90,6 +93,7 @@ pub enum Event {
     Drawn {
         window: u32,
     },
+    Gesture(mimshel_core::trackpad::Gesture),
     Key(KeyPress),
     /// An unshifted symbol during an explicit, time-limited shortcut edit.
     Shortcut {

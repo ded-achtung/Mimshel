@@ -9,6 +9,7 @@ mod diagnostics;
 mod navigation;
 mod shortcuts;
 mod symbols;
+mod trackpad;
 
 use mimshel_core::theme::{alpha, current as theme};
 use std::collections::HashMap;
@@ -104,6 +105,9 @@ pub enum Action {
 /// A place in the window that reacts to the pointer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
+    PadTab(usize),
+    Replay,
+    Preview(usize),
     Health(diagnostics::Target),
     Shortcut(shortcuts::Target),
     Find,
@@ -137,6 +141,7 @@ pub struct SettingsView {
     pages: Vec<Page>,
     diagnostics: diagnostics::State,
     shortcuts: shortcuts::Editor,
+    pad: trackpad::Preview,
     /// The page shown.
     page: usize,
     size: (u32, u32),
@@ -220,6 +225,7 @@ impl SettingsView {
             pages,
             diagnostics: diagnostics::State::default(),
             shortcuts: shortcuts::Editor::default(),
+            pad: trackpad::Preview::default(),
             page: 0,
             size: SIZE,
             scroll: 0.0,
@@ -384,6 +390,7 @@ impl SettingsView {
             "bluetooth" => "headphones наушники блютуз bluetooth",
             "displays" => "screen display monitor частота разрешение экран монитор",
             "keyboard" => "keys клавиши раскладка",
+            "trackpad" => "тачпад тачпат трекпад жесты touchpad gestures swipe pinch",
             "shortcuts" => "keys горячие клавиши комбинации клавиатура hotkeys",
             "power" => "battery батарея питание энергия",
             _ => "",
@@ -437,6 +444,19 @@ impl SettingsView {
                 .rows()
                 .iter()
                 .position(|row| Self::matches_row(row, &q));
+            if self.page_id() == "trackpad"
+                && let Some(index) = self.jump_to
+                && let PageKind::Rows(groups) = &self.pages[i].kind
+            {
+                let mut end = 0;
+                if let Some(tab) = groups.iter().position(|g| {
+                    end += g.rows.len();
+                    index < end
+                }) {
+                    self.pad.select(tab);
+                    self.preview_row(index, false);
+                }
+            }
         }
         Action::Redraw
     }
@@ -455,6 +475,9 @@ impl SettingsView {
         self.diagnostics.leave();
         self.shortcuts.reset();
         self.page = page;
+        if self.page_id() == "trackpad" {
+            self.pad.select(0);
+        }
         self.jump_to = None;
         self.reveal_side = true;
         self.popup_cursor = None;
@@ -535,6 +558,12 @@ impl SettingsView {
             return Action::Redraw;
         }
         match hit {
+            Some(Hit::PadTab(tab)) => self.pad_tab(tab),
+            Some(Hit::Replay) => self.replay_pad(),
+            Some(Hit::Preview(i)) => {
+                self.preview_row(i, true);
+                Action::Redraw
+            }
             Some(Hit::Health(target)) => self.health_click(target),
             Some(Hit::Shortcut(target)) => self.shortcut_click(target),
             Some(Hit::Inline(row, option)) => self.choose(row, option),
@@ -553,6 +582,7 @@ impl SettingsView {
                 self.find_result(i)
             }
             Some(Hit::Control(i)) => {
+                self.preview_row(i, false);
                 let Some(row) = self.rows().get(i).map(|r| (*r).clone()) else {
                     return Action::Nothing;
                 };
@@ -648,6 +678,11 @@ impl SettingsView {
         let hit = self.hit(x, y);
         let clear_cursor = self.open.is_some() && self.popup_cursor.take().is_some();
         if hit != self.hover || clear_cursor {
+            if self.open.is_none()
+                && let Some(Hit::Preview(i) | Hit::Control(i)) = hit
+            {
+                self.preview_row(i, false);
+            }
             self.hover = hit;
             return Action::Redraw;
         }
@@ -821,6 +856,11 @@ impl SettingsView {
             Key::Char(c) if k.ctrl && matches!(mimshel_core::input::latin(c), 'w' | 'q') => {
                 Action::Close
             }
+            Key::Left | Key::Right
+                if self.page_id() == "trackpad" && !self.finding && self.open.is_none() =>
+            {
+                self.pad_tab((self.pad.tab + if k.key == Key::Right { 1 } else { 2 }) % 3)
+            }
             Key::PageUp | Key::PageDown if self.open.is_none() => {
                 let step = (self.size.1 as f32 - self.list_top() - 36.).max(40.);
                 self.scroll = (self.scroll + if k.key == Key::PageDown { step } else { -step })
@@ -958,7 +998,15 @@ impl SettingsView {
             }
             PageKind::Rows(groups) => {
                 let mut index = 0;
-                for group in groups {
+                let pad = page.id == "trackpad";
+                if pad {
+                    y = self.draw_pad(pm, fonts, y);
+                }
+                for (tab, group) in groups.iter().enumerate() {
+                    if pad && tab != self.pad.tab {
+                        index += group.rows.len();
+                        continue;
+                    }
                     if let Some(title) = &group.title {
                         self.texts.draw(
                             fonts,
@@ -1038,6 +1086,18 @@ impl SettingsView {
                                 Some(w - 2. * PAD - 28.),
                             );
                         }
+                        if pad && matches!(row.control, Control::Choice(_)) {
+                            let rect = (PAD + 5., y + 3., w - 2. * PAD - 10., heights[n] - 6.);
+                            if self.hover == Some(Hit::Preview(index))
+                                || self.hover == Some(Hit::Control(index))
+                            {
+                                fill(pm, rect, theme().hover(), 8.);
+                            }
+                            self.hits.push((
+                                (SIDEBAR_W + PAD, y, w - 2. * PAD, heights[n]),
+                                Hit::Preview(index),
+                            ));
+                        }
                         if let Some(p) = self.draw_row(pm, fonts, row, index, y, w) {
                             popup = Some(p);
                         }
@@ -1045,6 +1105,25 @@ impl SettingsView {
                         index += 1;
                     }
                     y += GROUP_GAP;
+                }
+                if pad && self.pad.tab == 1 {
+                    for text in self.texts.wrap(
+                        fonts,
+                        t(self.lang, "trackpad.smooth"),
+                        &small_style(),
+                        w - 2. * PAD - 8.,
+                    ) {
+                        self.texts.draw(
+                            fonts,
+                            pm,
+                            &text,
+                            &small_style(),
+                            PAD + 4.,
+                            y,
+                            Some(w - 2. * PAD - 8.),
+                        );
+                        y += HINT_H;
+                    }
                 }
             }
             PageKind::Wallpaper(list) => {
@@ -1233,20 +1312,29 @@ impl SettingsView {
                     7.,
                     1.,
                 );
+                let font = if row.key.starts_with("trackpad.")
+                    && self.texts.measure(fonts, &label, &text_style()) > bw - 34.
+                {
+                    style(12., theme().text(), 400)
+                } else {
+                    text_style()
+                };
                 self.texts.draw(
                     fonts,
                     pm,
                     &label,
-                    &text_style(),
-                    r.0 + 10.0,
-                    r.1 + 5.,
-                    Some(bw - 34.0),
+                    &font,
+                    r.0 + 10.,
+                    r.1 + (CONTROL_H - font.line_height()) / 2.,
+                    Some(bw - 34.),
                 );
                 chevrons(pm, r.0 + bw - 16.0, r.1 + CONTROL_H / 2.0);
-                self.hits.push((
-                    (content_x + PAD, y, w - 2. * PAD, theme().density(48., 40.)),
-                    Hit::Control(index),
-                ));
+                let hit = if row.key.starts_with("trackpad.") {
+                    (content_x + r.0 - 6., y, bw + 12., theme().density(48., 40.))
+                } else {
+                    (content_x + PAD, y, w - 2. * PAD, theme().density(48., 40.))
+                };
+                self.hits.push((hit, Hit::Control(index)));
                 if self.open == Some(index) {
                     popup = Some((index, r.0, r.1 + CONTROL_H + 4.0, bw));
                 }
@@ -2052,6 +2140,57 @@ mod tests {
             .find(|(_, h)| *h == hit)
             .expect("drawn");
         (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    }
+
+    #[test]
+    fn trackpad_tabs_replay_rebind_and_pointer_controls() {
+        let mut v = view();
+        v.show_page("trackpad");
+        v.set_devices(crate::model::Devices {
+            values: [
+                ("device.pad.tap".into(), "1".into()),
+                ("device.pad.scroll".into(), "45".into()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        drawn(&mut v);
+        let (x, y) = at(&v, Hit::Preview(1));
+        assert_eq!(v.press(x, y), Action::Redraw);
+        assert!(v.open.is_none());
+        let (x, y) = at(&v, Hit::Control(1));
+        assert_eq!(v.press(x, y), Action::Redraw);
+        drawn(&mut v);
+        let (x, y) = at(&v, Hit::Option(5));
+        assert_eq!(
+            v.press(x, y),
+            Action::Set("trackpad.three_up".into(), "search".into())
+        );
+        drawn(&mut v);
+        let (x, y) = at(&v, Hit::PadTab(1));
+        v.press(x, y);
+        drawn(&mut v);
+        assert_eq!(v.pad.tab, 1);
+        assert!(!v.hits.iter().any(|h| h.1 == Hit::Control(1)));
+        assert_eq!(
+            v.choose(6, 8),
+            Action::Set("trackpad.pinch".into(), "off".into())
+        );
+        v.key(KeyPress::plain(Key::Right));
+        drawn(&mut v);
+        let i = v
+            .rows()
+            .iter()
+            .position(|row| row.key == "device.pad.tap")
+            .unwrap();
+        let (x, y) = at(&v, Hit::Control(i));
+        assert_eq!(
+            v.press(x, y),
+            Action::Set("device.pad.tap".into(), "0".into())
+        );
+        v.show_page("keyboard");
+        v.show_page("health");
+        assert!(!v.animating_preview());
     }
 
     #[test]

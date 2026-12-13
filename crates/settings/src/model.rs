@@ -107,6 +107,7 @@ pub struct Env {
     pub system: bool,
     /// A native shortcut editor is supported here.
     pub shortcuts: bool,
+    pub trackpad: bool,
     pub monitors: Vec<Monitor>,
     /// Keyboard layouts that can be added: `(code, description)`.
     pub layouts: Vec<(String, String)>,
@@ -620,6 +621,65 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             )
         });
     }
+    {
+        use mimshel_core::trackpad::{Action, Gesture};
+        let binding = |g: Gesture| {
+            let options = Action::ALL
+                .into_iter()
+                .map(|action| {
+                    let name = action.name();
+                    (name.into(), tr(&format!("trackpad.{name}")))
+                })
+                .collect();
+            choice(g.key(), g.key(), options)
+        };
+        let mut gestures = vec![switch(
+            "trackpad.enabled",
+            "trackpad.enabled",
+            "true",
+            "false",
+        )];
+        gestures.extend(Gesture::ALL[..5].iter().copied().map(binding));
+        let hardware =
+            |rows: Vec<Row>| rows.into_iter().filter(|row| values.contains_key(&row.key));
+        let mut zoom = Gesture::ALL[5..]
+            .iter()
+            .copied()
+            .map(binding)
+            .collect::<Vec<_>>();
+        zoom.extend(hardware(vec![
+            row(
+                "device.pad.scroll",
+                "trackpad.scroll",
+                Control::Slider { min: 10, max: 50 },
+            ),
+            switch("device.pad.natural", "trackpad.natural", "1", "0"),
+        ]));
+        let mut pointer = vec![row(
+            "trackpad.sensitivity",
+            "trackpad.sensitivity",
+            Control::Slider { min: 0, max: 100 },
+        )];
+        pointer.extend(hardware(vec![
+            row(
+                "device.pad.speed",
+                "trackpad.speed",
+                Control::Slider { min: 0, max: 100 },
+            ),
+            switch("device.pad.tap", "trackpad.tap", "1", "0"),
+            switch("device.pad.drag", "trackpad.drag", "1", "0"),
+            switch("device.pad.typing", "trackpad.typing", "1", "0"),
+        ]));
+        out.push(Page {
+            system: true,
+            ..page(
+                "trackpad",
+                "input-touchpad",
+                "settings.trackpad",
+                PageKind::Rows(vec![group(gestures), group(zoom), group(pointer)]),
+            )
+        });
+    }
     for (id, icon, title, command) in LINKS {
         if *id == "shortcuts" && env.shortcuts {
             continue;
@@ -934,7 +994,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(all.len(), 10 + LINKS.len());
+        assert_eq!(all.len(), 11 + LINKS.len());
     }
 
     #[test]

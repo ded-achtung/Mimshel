@@ -6,6 +6,12 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 
 ### 0.0.8 alpha
 
+- Trackpad settings now preview and reassign seven gestures on X11.
+  Sensitivity and gesture bindings apply without restarting the shell.
+  Pointer and scrolling controls use the device's Xfce preferences.
+- Swipe up with three fingers or run `mimshel overview` to choose an open
+  window. The overview keeps thumbnails only while it is open.
+
 - On X11 the menu bar highlights the current desktop. Click a number
   to switch workspaces. When space is tight it shows the current number
   and total. The indicator disappears when there is only one workspace.

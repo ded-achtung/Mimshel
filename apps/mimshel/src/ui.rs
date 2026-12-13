@@ -29,7 +29,9 @@ use crate::folder_ui::FolderUi;
 use crate::level_osd::LevelOsd;
 use crate::menubar_ui::MenubarUi;
 use crate::notify_ui::NotifyUi;
+use crate::overview::{Overview, Response};
 use crate::platform::{Display, Event, Key, KeyPress, Popup};
+use mimshel_core::trackpad::{Action as PadAction, Gesture, Trackpad};
 
 pub(crate) type Result<T> = crate::platform::Result<T>;
 
@@ -47,6 +49,7 @@ pub enum Panel {
     Search,
     /// Окно «Программы».
     Apps,
+    Overview,
 }
 
 impl Panel {
@@ -55,6 +58,7 @@ impl Panel {
         match self {
             Panel::Search => "search",
             Panel::Apps => "apps",
+            Panel::Overview => "overview",
         }
     }
 
@@ -64,6 +68,7 @@ impl Panel {
         match s {
             "search" | "spotlight" => Some(Panel::Search),
             "apps" | "launchpad" => Some(Panel::Apps),
+            "overview" => Some(Panel::Overview),
             _ => None,
         }
     }
@@ -500,7 +505,14 @@ pub fn run(once: Option<Panel>) -> Result<()> {
     let fonts = fonts.join().map_err(|_| "сбой при загрузке шрифтов")?;
     step("шрифты");
     let (sw, sh) = platform.screen_size();
+    if daemon && let Err(e) = platform.watch_trackpad(&config.trackpad) {
+        eprintln!("Trackpad: {e}");
+    }
     let mut ui = Ui {
+        trackpad: config.trackpad.clone(),
+        overview: Overview::default(),
+        overview_popup: platform.create_popup("overview")?,
+        language: config.language,
         video: daemon.then(crate::video_pause::Controller::default),
         pause_video: config.pause_video,
         platform: &platform,
@@ -617,6 +629,10 @@ pub fn run(once: Option<Panel>) -> Result<()> {
 }
 
 struct Ui<'a> {
+    trackpad: Trackpad,
+    overview: Overview,
+    overview_popup: Popup,
+    language: mimshel_core::i18n::Language,
     video: Option<crate::video_pause::Controller>,
     pause_video: bool,
     platform: &'a Display,
@@ -650,7 +666,47 @@ struct Ui<'a> {
 }
 
 impl Ui<'_> {
+    fn gesture(&mut self, g: Gesture) -> Result<()> {
+        if !self.trackpad.enabled || mimshel_setup::lock::screen_locked() {
+            return Ok(());
+        }
+        let action = self.trackpad.binding(g);
+        match action {
+            PadAction::Apps => self.toggle(Panel::Apps),
+            PadAction::Search => self.toggle(Panel::Search),
+            PadAction::Overview => self.toggle(Panel::Overview),
+            PadAction::Off => Ok(()),
+            PadAction::Desktop => {
+                self.hide()?;
+                self.platform.toggle_desktop()
+            }
+            PadAction::Previous | PadAction::Next => {
+                if let Some((current, count)) = self.platform.workspaces() {
+                    let target = if action == PadAction::Next {
+                        current + 1
+                    } else {
+                        current.saturating_sub(1)
+                    };
+                    if target < count && target != current {
+                        self.hide()?;
+                        self.platform.switch_workspace(target)?;
+                    }
+                }
+                Ok(())
+            }
+            PadAction::ZoomIn | PadAction::ZoomOut => {
+                if self.shown.is_none() {
+                    self.platform.zoom_at_pointer(action == PadAction::ZoomIn)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn toggle(&mut self, panel: Panel) -> Result<()> {
+        if panel == Panel::Overview && mimshel_setup::lock::screen_locked() {
+            return Ok(());
+        }
         if let Some(dock) = &mut self.dock {
             dock.close_popups(self.platform)?;
         }
@@ -689,6 +745,18 @@ impl Ui<'_> {
         match panel {
             Panel::Search => self.show_search(),
             Panel::Apps => self.show_apps(),
+            Panel::Overview => {
+                self.overview = Overview::open(self.platform);
+                let frame = self
+                    .overview
+                    .render(self.platform, &mut self.fonts, self.language)?;
+                let (w, h) = self.platform.screen_size();
+                self.overview_popup.show(self.platform, 0, 0, w, h)?;
+                self.overview_popup.present(self.platform, &frame)?;
+                self.frame = Some(frame);
+                self.shown = Some(Panel::Overview);
+                Ok(())
+            }
         }
     }
 
@@ -745,6 +813,10 @@ impl Ui<'_> {
         match self.shown {
             Some(Panel::Search) => self.search_popup.hide(self.platform)?,
             Some(Panel::Apps) => self.apps_popup.hide(self.platform)?,
+            Some(Panel::Overview) => {
+                self.overview_popup.hide(self.platform)?;
+                self.overview = Overview::default();
+            }
             None => {}
         }
         self.shown = None;
@@ -765,6 +837,13 @@ impl Ui<'_> {
 
     fn redraw(&mut self) -> Result<()> {
         match self.shown {
+            Some(Panel::Overview) => {
+                let frame = self
+                    .overview
+                    .render(self.platform, &mut self.fonts, self.language)?;
+                self.overview_popup.present(self.platform, &frame)?;
+                self.frame = Some(frame);
+            }
             Some(Panel::Search) => {
                 let frame = self.search.render(&mut self.fonts, &mut self.icons);
                 let old = self.frame.as_ref().map(|f| (f.width(), f.height()));
@@ -849,6 +928,13 @@ impl Ui<'_> {
         *self.config_seen.lock().unwrap_or_else(|p| p.into_inner()) = config_mtime();
         let config = load_config();
         mimshel_core::theme::apply(&config);
+        self.language = config.language;
+        if self.trackpad != config.trackpad {
+            if let Err(e) = self.platform.watch_trackpad(&config.trackpad) {
+                eprintln!("Trackpad: {e}");
+            }
+            self.trackpad = config.trackpad.clone();
+        }
         self.pause_video = config.pause_video;
         self.update_video();
         let lang = config.language;
@@ -1103,6 +1189,39 @@ impl Ui<'_> {
 
     fn event(&mut self, ev: Event) -> Result<()> {
         use crate::platform::Property;
+        if let Event::Gesture(g) = ev {
+            if let Err(e) = self.gesture(g) {
+                eprintln!("Gesture: {e}");
+            }
+            return Ok(());
+        }
+        if self.shown == Some(Panel::Overview) {
+            if let Event::Configure { window, .. } = ev
+                && self.platform.is_screen(window)
+            {
+                self.hide()?;
+            }
+            match self.overview.event(ev) {
+                Response::Close => return self.hide(),
+                Response::Redraw => return self.redraw(),
+                Response::Activate(window) => {
+                    self.hide()?;
+                    return self.platform.activate(window);
+                }
+                Response::Ignore
+                    if matches!(
+                        ev,
+                        Event::Key(_)
+                            | Event::Motion { .. }
+                            | Event::Button { .. }
+                            | Event::Release { .. }
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Response::Ignore => {}
+            }
+        }
         if matches!(
             ev,
             Event::Property {
@@ -1219,6 +1338,7 @@ impl Ui<'_> {
                     let popup = match panel {
                         Panel::Search => &self.search_popup,
                         Panel::Apps => &self.apps_popup,
+                        Panel::Overview => &self.overview_popup,
                     };
                     popup.present(self.platform, frame)?;
                 }
@@ -1305,6 +1425,10 @@ pub fn snapshot(panel: Panel, text: &str, file: &str) -> Result<()> {
     let keys = text.chars().map(|c| KeyPress::plain(Key::Char(c)));
     let start = Instant::now();
     let frame = match panel {
+        Panel::Overview => {
+            let display = Display::connect()?;
+            Overview::open(&display).render(&display, &mut fonts, config.language)?
+        }
         Panel::Search => {
             let mut s = SearchPanel::new(apps);
             s.set_language(config.language);

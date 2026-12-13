@@ -222,6 +222,13 @@ impl Display {
         (current < count).then_some((current, count))
     }
 
+    /// Let the window manager maintain and restore its own set of hidden windows.
+    pub fn toggle_desktop(&self) -> Result<()> {
+        let atom = self.atoms._NET_SHOWING_DESKTOP;
+        let showing = self.cardinals(self.root, atom, AtomEnum::CARDINAL).first() == Some(&1);
+        self.client_message(self.root, atom, [u32::from(!showing), 0, 0, 0, 0])
+    }
+
     /// The window manager confirms a switch with a root property event.
     pub fn switch_workspace(&self, index: u32) -> Result<()> {
         self.client_message(

@@ -11,6 +11,7 @@ mod dock;
 mod keyboard;
 mod selection;
 mod shm;
+mod trackpad;
 mod windows;
 
 pub use app_window::AppWindow;
@@ -142,6 +143,7 @@ x11rb::atom_manager! {
         _NET_WM_STRUT,
         _NET_WM_STRUT_PARTIAL,
         _NET_WORKAREA,
+        _NET_SHOWING_DESKTOP,
         _NET_CURRENT_DESKTOP,
         _NET_NUMBER_OF_DESKTOPS,
         _NET_FRAME_EXTENTS,
@@ -157,6 +159,7 @@ pub struct Display {
     /// Вид пикселей с прозрачностью (32 бита) и палитра для него.
     pub(crate) visual: u32,
     pub(crate) colormap: u32,
+    tracker: Mutex<trackpad::Tracker>,
     keymap: Mutex<Keymap>,
     /// Общая память для больших картинок (см. [`shm`]).
     shm: shm::Shm,
@@ -210,6 +213,7 @@ impl Display {
             screen_size,
             visual,
             colormap,
+            tracker: Mutex::default(),
             keymap,
             shm,
             drop: dnd::DropCell::default(),
@@ -401,6 +405,16 @@ impl Display {
 
     fn translate(&self, ev: XEvent) -> Event {
         match ev {
+            XEvent::XinputGestureSwipeBegin(_)
+            | XEvent::XinputGestureSwipeUpdate(_)
+            | XEvent::XinputGestureSwipeEnd(_)
+            | XEvent::XinputGesturePinchBegin(_)
+            | XEvent::XinputGesturePinchUpdate(_)
+            | XEvent::XinputGesturePinchEnd(_) => self
+                .tracker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .translate(ev),
             XEvent::FocusOut(e)
                 if self.recording.load(std::sync::atomic::Ordering::Acquire)
                     && e.mode != x11rb::protocol::xproto::NotifyMode::GRAB

@@ -203,6 +203,7 @@ pub fn restarts_service(key: &str) -> bool {
             | "look.density"
             | "look.pause_video"
     ) && !key.starts_with("terminal.")
+        && !key.starts_with("trackpad.")
 }
 
 /// Apply a setting already written by [`write_setting`]; the exit code
@@ -225,7 +226,7 @@ pub fn apply_setting_checked(key: &str) -> Result<(), String> {
     // the setting simply takes effect on the next login. The wallpaper
     // also goes to xfdesktop and the lock screen first, as `apply
     // wallpaper` does.
-    if section == "look" && !restarts_service(key) {
+    if matches!(section, "look" | "trackpad") && !restarts_service(key) {
         if name == "wallpaper" {
             mimshel_setup::parts::apply_wallpaper(&load_config());
         }

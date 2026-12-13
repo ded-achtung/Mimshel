@@ -22,6 +22,7 @@ pub mod shortcuts;
 mod sys;
 pub mod terminal;
 pub mod themes;
+pub mod trackpad;
 pub mod window_keys;
 
 /// Progress output must never abort a restore or trigger the panic reporter

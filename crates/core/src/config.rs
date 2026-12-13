@@ -6,6 +6,7 @@
 use toml_edit::{Array, DocumentMut, Value};
 
 use crate::i18n::Language;
+use crate::trackpad::{Action, Gesture, Trackpad};
 
 /// Resolve the settings path without creating or changing the file.
 pub fn path() -> Option<std::path::PathBuf> {
@@ -64,6 +65,7 @@ pub struct Config {
     pub appearance: String,
     pub accent: String,
     pub density: String,
+    pub trackpad: Trackpad,
     pub motion: bool,
     pub pause_video: bool,
     /// Тема окон и программ (GTK и xfwm4), курсор и обои: `space`, `waves`,
@@ -157,6 +159,7 @@ impl Default for Config {
             appearance: "dark".into(),
             accent: "blue".into(),
             density: "regular".into(),
+            trackpad: Trackpad::default(),
             motion: true,
             pause_video: true,
             gtk_theme: "Colloid-Dark".into(),
@@ -393,6 +396,20 @@ impl Config {
         if let Some(v) = get("look", "pause_video").and_then(|i| i.as_bool()) {
             c.pause_video = v;
         }
+        if let Some(v) = get("trackpad", "enabled").and_then(|i| i.as_bool()) {
+            c.trackpad.enabled = v;
+        }
+        if let Some(v) = num("trackpad", "sensitivity") {
+            c.trackpad.sensitivity = v;
+        }
+        for g in Gesture::ALL {
+            if let Some(action) = get("trackpad", &g.key()["trackpad.".len()..])
+                .and_then(|i| i.as_str())
+                .and_then(Action::parse)
+            {
+                c.trackpad.bindings[g as usize] = action;
+            }
+        }
         if let Some(v) = get("look", "motion").and_then(|i| i.as_bool()) {
             c.motion = v;
         }
@@ -562,6 +579,10 @@ folders = {p_folders}
 search_panel = {p_search}
 apps_panel = {p_apps}
 
+[trackpad]
+enabled = {gestures}
+sensitivity = {sensitivity}
+{bindings}
 [look]
 # Шрифт, тема значков, тема окон, курсор и обои (space, waves, aurora —
 # свои, нарисованные программой, или путь к картинке). Применить: mimshel apply look wallpaper
@@ -645,6 +666,16 @@ osc52 = {osc52}
             appearance = s(&self.appearance),
             accent = s(&self.accent),
             density = s(&self.density),
+            gestures = self.trackpad.enabled,
+            sensitivity = self.trackpad.sensitivity,
+            bindings = Gesture::ALL
+                .into_iter()
+                .map(|g| format!(
+                    "{} = {}\n",
+                    &g.key()["trackpad.".len()..],
+                    s(self.trackpad.binding(g).name())
+                ))
+                .collect::<String>(),
             motion = self.motion,
             pause_video = self.pause_video,
             gtk_theme = s(&self.gtk_theme),
@@ -1034,6 +1065,15 @@ pub const SETTINGS: &[(&str, &str)] = &[
         "окна папок (Проводник): \"mimshel\" или \"thunar\"",
     ),
     ("folders.pinned", "absolute folder paths"),
+    ("trackpad.enabled", "true, false"),
+    ("trackpad.sensitivity", "0–100"),
+    ("trackpad.three_up", "gesture action"),
+    ("trackpad.three_down", "gesture action"),
+    ("trackpad.three_left", "gesture action"),
+    ("trackpad.three_right", "gesture action"),
+    ("trackpad.four_up", "gesture action"),
+    ("trackpad.pinch", "gesture action"),
+    ("trackpad.spread", "gesture action"),
     ("look.appearance", "dark, light"),
     ("look.accent", "blue, teal, violet, amber"),
     ("look.density", "regular, compact"),
@@ -1155,7 +1195,8 @@ pub fn setting_value(key: &str, input: &str) -> Result<Value, String> {
         "look.appearance" => words(&["dark", "light"]),
         "look.accent" => words(&["blue", "teal", "violet", "amber"]),
         "look.density" => words(&["regular", "compact"]),
-        "look.pause_video" | "look.motion" => match input {
+        _ if Gesture::ALL.iter().any(|g| g.key() == key) => words(&Action::ALL.map(Action::name)),
+        "trackpad.enabled" | "look.pause_video" | "look.motion" => match input {
             "true" => Ok(Value::from(true)),
             "false" => Ok(Value::from(false)),
             _ => Err("true / false".into()),
@@ -1205,6 +1246,7 @@ pub fn setting_value(key: &str, input: &str) -> Result<Value, String> {
 /// Разумные пределы размеров: защищают от огромных буферов отрисовки.
 fn number_range(key: &str) -> Option<(u32, u32)> {
     match key {
+        "trackpad.sensitivity" => Some((0, 100)),
         "menubar.height" => Some((16, 128)),
         "dock.icon_size" | "apps_panel.icon_size" => Some((16, 256)),
         "dock.zoom" => Some((100, 300)),
@@ -1264,7 +1306,7 @@ pub fn toml_error(text: &str) -> Option<String> {
                 item.as_value().and_then(scale_value).is_some()
             } else if matches!(
                 key.as_str(),
-                "look.png_icons" | "look.motion" | "look.pause_video"
+                "look.png_icons" | "look.motion" | "look.pause_video" | "trackpad.enabled"
             ) {
                 item.as_bool().is_some()
             } else if key == "apps.rename" {

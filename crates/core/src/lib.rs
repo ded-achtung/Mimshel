@@ -11,6 +11,7 @@ pub mod names;
 pub mod search;
 pub mod shortcuts;
 pub mod theme;
+pub mod trackpad;
 pub mod uri;
 pub mod windows;
 

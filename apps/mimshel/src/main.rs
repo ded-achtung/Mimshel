@@ -15,6 +15,7 @@ mod level_osd;
 mod lock_ui;
 mod menubar_ui;
 mod notify_ui;
+mod overview;
 mod platform;
 mod settings_system;
 mod settings_ui;
@@ -36,13 +37,14 @@ const HELP: &str = "\
 Использование:
   mimshel search          открыть или закрыть окно «Поиск» (через службу, без неё — сам)
   mimshel apps            открыть или закрыть окно «Программы» (так же)
+  mimshel overview        показать все открытые окна
   mimshel daemon          служба: строка меню, док, уведомления, окна «Поиск» и «Программы»;
                         упадёт — сторож запустит заново (журнал: ~/.local/state/mimshel/daemon.log)
   mimshel snapshot search|apps ТЕКСТ ФАЙЛ.png
                         нарисовать окно с этим текстом в картинку
   mimshel --version       версия программы
   mimshel settings [РАЗДЕЛ] окно «Системные настройки» (appearance wallpaper menubar dock
-                        lock apps terminal parts health)
+                        lock apps terminal parts health trackpad)
   mimshel snapshot transfer ФАЙЛ.png
   mimshel snapshot settings РАЗДЕЛ ФАЙЛ.png
                         нарисовать окно настроек в картинку (проверка вида)

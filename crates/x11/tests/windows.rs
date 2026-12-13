@@ -76,6 +76,18 @@ fn isolated_x11_popup_and_dock() -> Result<()> {
         return Ok(());
     }
     let d = Display::connect()?;
+    // Check both 32-bit mask words, native pinch passthrough, passive
+    // ownership and releasing grabs when gestures are disabled.
+    let mut pad = mimshel_core::trackpad::Trackpad::default();
+    d.watch_trackpad(&pad)?;
+    pad.bindings[5] = mimshel_core::trackpad::Action::Search;
+    d.watch_trackpad(&pad)?;
+    pad.enabled = false;
+    d.watch_trackpad(&pad)?;
+    let second = Display::connect()?;
+    pad.enabled = true;
+    second.watch_trackpad(&pad)?;
+    drop(second);
     let (observer, _) = RustConnection::connect(None)?;
     let popup = d.create_popup("integration-popup")?;
     // The last size is past the 2 MB from which a picture goes through

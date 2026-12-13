@@ -1,0 +1,306 @@
+//! A short on-demand preview, rendered entirely in points. Timers stop at
+//! the last frame and are never armed if the user disabled motion.
+use super::*;
+use mimshel_core::theme::mix;
+use mimshel_core::trackpad::Gesture;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct Preview {
+    pub tab: usize,
+    selected: Option<Gesture>,
+    started: Option<Instant>,
+    progress: f32,
+}
+
+impl Preview {
+    pub fn select(&mut self, tab: usize) {
+        self.tab = tab;
+        self.selected = match tab {
+            0 => Some(Gesture::Up),
+            1 => Some(Gesture::Pinch),
+            _ => None,
+        };
+        self.replay();
+    }
+    fn replay(&mut self) {
+        self.started = theme().motion.then(Instant::now);
+        self.progress = if self.started.is_some() { 0. } else { 0.65 };
+    }
+}
+
+impl SettingsView {
+    pub fn animating_preview(&self) -> bool {
+        self.page_id() == "trackpad"
+            && self.pad.started.is_some()
+            && self.scroll < 172.
+            && theme().motion
+    }
+    pub fn advance_preview(&mut self) {
+        if let Some(start) = self.pad.started {
+            let time = start.elapsed().as_secs_f32();
+            let phase = (time / 0.85).min(1.);
+            self.pad.progress = phase * phase * (3. - 2. * phase);
+            if start.elapsed() >= Duration::from_millis(850) {
+                self.pad.started = None;
+            }
+            self.page_drawn = None;
+        }
+    }
+
+    pub(super) fn pad_tab(&mut self, tab: usize) -> Action {
+        self.pad.select(tab);
+        self.open = None;
+        self.hover = None;
+        self.drag = None;
+        self.scroll = 0.;
+        self.page_drawn = None;
+        Action::Redraw
+    }
+
+    pub(super) fn preview_row(&mut self, index: usize, repeat: bool) {
+        if self.page_id() != "trackpad" {
+            return;
+        }
+        let Some(g) = self
+            .rows()
+            .get(index)
+            .and_then(|row| Gesture::ALL.into_iter().find(|g| g.key() == row.key))
+        else {
+            return;
+        };
+        if repeat || self.pad.selected != Some(g) {
+            self.pad.selected = Some(g);
+            self.replay_pad();
+        }
+    }
+    pub(super) fn replay_pad(&mut self) -> Action {
+        self.pad.replay();
+        self.page_drawn = None;
+        Action::Redraw
+    }
+
+    pub(super) fn draw_pad(&mut self, pm: &mut Canvas, fonts: &mut Fonts, y: f32) -> f32 {
+        let w = pm.width() as f32 - 2. * PAD;
+        let usable = w - 6.;
+        let first = (usable / 3.).min((usable - 302.).max(82.));
+        let widths = [first, (usable - first) * 0.54, (usable - first) * 0.46];
+        fill(pm, (PAD, y, w, 34.), theme().panel(), 10.);
+        for (i, key) in ["trackpad.gestures", "trackpad.zoom", "trackpad.pointer"]
+            .iter()
+            .enumerate()
+        {
+            let tab_w = widths[i];
+            let x = PAD + 3. + widths[..i].iter().sum::<f32>();
+            let r = (x, y + 3., tab_w, 28.);
+            let hit = Hit::PadTab(i);
+            let active = i == self.pad.tab;
+            if active {
+                fill(
+                    pm,
+                    r,
+                    if theme().light {
+                        [255; 4]
+                    } else {
+                        mix(theme().panel(), theme().text(), 16)
+                    },
+                    8.,
+                );
+                outline(pm, r, theme().line(), 8., 1.);
+            } else if self.hover == Some(hit) {
+                fill(pm, r, theme().hover(), 8.);
+            }
+            let label = t(self.lang, key);
+            let mut font = style(
+                12.5,
+                if active {
+                    theme().text()
+                } else {
+                    theme().muted()
+                },
+                if active { 600 } else { 500 },
+            );
+            if self.texts.measure(fonts, label, &font) > tab_w - 10. {
+                font.size = 11.;
+            }
+            let width = self.texts.measure(fonts, label, &font);
+            self.texts.draw(
+                fonts,
+                pm,
+                label,
+                &font,
+                x + ((tab_w - width) / 2.).max(4.),
+                y + (34. - font.line_height()) / 2.,
+                Some(tab_w - 8.),
+            );
+            self.hits.push(((x + SIDEBAR_W, r.1, r.2, r.3), hit));
+        }
+        let y = y + 46.;
+        let r = (PAD, y, w, 138.);
+        fill(
+            pm,
+            r,
+            mix(
+                appearance::card(),
+                theme().accent,
+                if theme().light { 7 } else { 10 },
+            ),
+            15.,
+        );
+        outline(pm, r, alpha(theme().accent, 54), 15., 1.);
+        let device_w = if w < 470. { 144. } else { 174. };
+        let cx = PAD + device_w / 2. + 15.;
+        draw_surface(
+            pm,
+            cx,
+            y + 69.,
+            device_w,
+            self.pad.selected,
+            self.pad.progress,
+        );
+        let x = PAD + device_w + 33.;
+        let room = PAD + w - x - 10.;
+        let (heading, subtitle) = if let Some(g) = self.pad.selected {
+            let action = format!("trackpad.{}", self.value(g.key()));
+            let label = if self.value("trackpad.enabled") == "false" {
+                t(self.lang, "trackpad.paused")
+            } else if !self.env.trackpad {
+                t(self.lang, "trackpad.unavailable")
+            } else {
+                t(self.lang, &action)
+            };
+            (t(self.lang, g.key()).to_string(), label.to_string())
+        } else {
+            let name = self.value("device.pad.name");
+            (
+                if name.is_empty() {
+                    t(self.lang, "settings.trackpad")
+                } else {
+                    name
+                }
+                .to_string(),
+                t(self.lang, "trackpad.hint").to_string(),
+            )
+        };
+        let heading_style = style(if w < 470. { 14. } else { 16. }, theme().text(), 600);
+        self.texts
+            .draw(fonts, pm, &heading, &heading_style, x, y + 21., Some(room));
+        let info = style(13., theme().muted(), 400);
+        let lines = self.texts.wrap(fonts, &subtitle, &info, room);
+        for (i, line) in lines.iter().take(2).enumerate() {
+            self.texts.draw(
+                fonts,
+                pm,
+                line,
+                &info,
+                x,
+                y + 49. + i as f32 * 17.,
+                Some(room),
+            );
+        }
+        if theme().motion {
+            let label = t(self.lang, "trackpad.replay");
+            let bw = (self.texts.measure(fonts, label, &header_style()) + 36.).min(room);
+            let button = (x, y + 90., bw, 28.);
+            fill(
+                pm,
+                button,
+                if self.hover == Some(Hit::Replay) {
+                    theme().hover()
+                } else {
+                    alpha(theme().accent, 31)
+                },
+                14.,
+            );
+            let mut play = PathBuilder::new();
+            play.move_to(x + 12., y + 99.);
+            play.line_to(x + 20., y + 104.);
+            play.line_to(x + 12., y + 109.);
+            play.close();
+            if let Some(shape) = play.finish() {
+                pm.fill_path(
+                    &shape,
+                    &paint(theme().link()),
+                    tiny_skia::FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            self.texts.draw(
+                fonts,
+                pm,
+                label,
+                &style(12., theme().link(), 600),
+                x + 26.,
+                y + 96.,
+                Some(bw - 30.),
+            );
+            self.hits.push(((SIDEBAR_W + PAD, y, w, 138.), Hit::Replay));
+        }
+        y + 150.
+    }
+}
+
+fn draw_surface(pm: &mut Canvas, cx: f32, cy: f32, w: f32, g: Option<Gesture>, progress: f32) {
+    use Gesture::*;
+    let h = w * 0.615;
+    let x = cx - w * 0.5;
+    let y = cy - h * 0.5;
+    let face = if theme().light {
+        [247, 250, 255, 255]
+    } else {
+        [67, 75, 92, 255]
+    };
+    fill(pm, (x, y + 4., w, h), [0, 0, 0, 34], 12.);
+    fill(pm, (x, y + 2., w, h), mix(face, [0, 0, 0, 255], 28), 12.);
+    fill(pm, (x, y, w, h), face, 12.);
+    outline(pm, (x, y, w, h), alpha(theme().text(), 68), 12., 1.);
+    fill(
+        pm,
+        (x + 6., y + h - 12., w - 12., 1.),
+        alpha(theme().text(), 36),
+        0.,
+    );
+    let (n, dx, dy) = match g {
+        Some(Up) => (3, 0., -33.),
+        Some(Down) => (3, 0., 33.),
+        Some(Left) => (3, -44., 0.),
+        Some(Right) => (3, 44., 0.),
+        Some(FourUp) => (4, 0., -33.),
+        Some(Spread | Pinch) => (2, 0., 0.),
+        None => (1, 46., -25.),
+    };
+    for i in 0..n {
+        let offset = i as f32 - (n - 1) as f32 / 2.;
+        let gap = if n == 2 { 53. } else { 21. };
+        let (mx, my) = if matches!(g, Some(Left | Right)) {
+            (cx, cy - 5. + offset * 20.)
+        } else {
+            (cx + offset * gap, cy - 6. + offset.abs() * 3.)
+        };
+        let dx = match g {
+            Some(Pinch) => -offset * 62.,
+            Some(Spread) => offset * 62.,
+            _ => dx,
+        };
+        let (sx, sy) = (mx - dx / 2., my - dy / 2.);
+        let (ex, ey) = (sx + dx, sy + dy);
+        let (vx, vy) = (dx / dx.hypot(dy), dy / dx.hypot(dy));
+        let mut path = PathBuilder::new();
+        path.move_to(sx, sy);
+        path.line_to(ex, ey);
+        for side in [-1., 1.] {
+            path.move_to(ex - vx * 5. + side * vy * 4., ey - vy * 5. - side * vx * 4.);
+            path.line_to(ex, ey);
+        }
+        line(pm, path, alpha(theme().link(), 201), 1.9);
+        // Keep the arrowhead visible when the animation comes to rest.
+        let (px, py) = (
+            sx + (dx - 14. * vx) * progress,
+            sy + (dy - 14. * vy) * progress,
+        );
+        symbols::dot(pm, px, py, 10., alpha(theme().accent, 55));
+        symbols::dot(pm, px, py, 7.5, [255; 4]);
+        symbols::dot(pm, px, py, 5.9, theme().accent);
+    }
+}

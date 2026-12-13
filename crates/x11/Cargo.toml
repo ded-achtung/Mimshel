@@ -9,7 +9,7 @@ mimshel-render = { path = "../render" }
 mimshel-core = { path = "../core" }
 mimshel-platform = { path = "../platform" }
 tiny-skia = "0.12.0"
-x11rb = { version = "0.14.0", features = ["xkb", "shape", "shm", "render", "xfixes", "randr", "damage"] }
+x11rb = { version = "0.14.0", features = ["xkb", "shape", "shm", "render", "xfixes", "randr", "damage", "xinput", "xtest"] }
 xkeysym = "0.2.1"
 
 [lints]

@@ -47,6 +47,17 @@ CPU when idle.
 - **Diagnostics** in System Settings groups the results of `mimshel doctor`.
   Open `mimshel settings health`, expand a component or use Ctrl+F to find a
   check. Ctrl+R checks again. Review and confirm repairs before Mimshel restarts.
+- **Trackpad** — open `mimshel settings trackpad`. Hover over a gesture to
+  preview it and use its menu to reassign it. Swipe three fingers up for
+  the window overview, down to show or restore the desktop, or left and
+  right for the previous and next workspace. Swipe four fingers up for Apps.
+  Pinch and spread zoom in compatible apps. The default pair preserves
+  application pinch handling and uses Ctrl+wheel for unclaimed gestures.
+  XInput 2.4 handles gestures on X11. Xfce saves supported pointer and
+  scrolling options per device. The gestures switch leaves these settings alone.
+- **Window overview** — `mimshel overview` shows windows from all workspaces.
+  Click a window or use the arrow keys and Enter. Page Up and Page Down
+  move between pages. Escape returns without switching.
 - **Keyboard shortcuts** on X11 — run `mimshel settings shortcuts` to select
   an existing application, window or workspace shortcut. Click the on-screen
   keys or choose Change and press the new combination. Save applies it in

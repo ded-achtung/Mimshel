@@ -107,6 +107,7 @@ fn window(
     let outputs = displays::outputs();
     let mut environment = env(&config, &outputs);
     environment.shortcuts &= d.can(crate::platform::Capability::ShortcutCapture);
+    environment.trackpad = d.trackpad_capable();
     let native_shortcuts = environment.shortcuts;
     let mut view = SettingsView::new(lang, all_values(&config), environment);
     if let Some(page) = page {
@@ -140,6 +141,7 @@ fn window(
     }
     let mut capturing = false;
     let mut pending_close = false;
+    let mut pending_pad = 0usize;
     let devices = device_reader(tx.clone());
     let _ = devices.try_send(());
     request_thumbs(&view, d.scale(), &tx);
@@ -199,7 +201,19 @@ fn window(
                 );
             }
         }
-        let Ok(first) = rx.recv() else {
+        let first = if view.animating_preview() {
+            match rx.recv_timeout(Duration::from_millis(33)) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    view.advance_preview();
+                    dirty = true;
+                    continue;
+                }
+            }
+        } else if let Ok(msg) = rx.recv() {
+            msg
+        } else {
             return Ok(());
         };
         // Everything that came meanwhile, then one frame: a fast pointer
@@ -251,6 +265,9 @@ fn window(
                     Action::Redraw
                 }
                 Msg::Applied(key, result) => {
+                    if key.starts_with("trackpad.") || key.starts_with("device.pad.") {
+                        pending_pad = pending_pad.saturating_sub(1);
+                    }
                     if native_shortcuts && key == "keyboard.snap" {
                         let _ = jobs.send(Job::ReadShortcuts);
                     }
@@ -285,7 +302,11 @@ fn window(
                             request_health(&tx, Duration::from_secs(3));
                         }
                     }
-                    if pending_close && key == "health.fix" {
+                    if pending_close
+                        && pending_pad == 0
+                        && !view.saving_shortcut()
+                        && !view.repairing_health()
+                    {
                         Action::Close
                     } else {
                         Action::Redraw
@@ -377,6 +398,9 @@ fn window(
                     let _ = devices.try_send(());
                 }
                 Action::Set(key, value) => {
+                    if key.starts_with("trackpad.") || key.starts_with("device.pad.") {
+                        pending_pad += 1;
+                    }
                     display_job |= key.starts_with("display.");
                     applying(&mut view, &key);
                     let _ = jobs.send(Job::Set(key, value));
@@ -406,7 +430,9 @@ fn window(
                         }
                     }
                 }
-                Action::Close if view.saving_shortcut() || view.repairing_health() => {
+                Action::Close
+                    if view.saving_shortcut() || view.repairing_health() || pending_pad > 0 =>
+                {
                     pending_close = true
                 }
                 Action::Close => {
@@ -667,6 +693,7 @@ fn env(config: &mimshel_core::config::Config, outputs: &[Output]) -> Env {
         // Our own pages need xrandr and setxkbmap; without them the Xfce
         // dialogs stay.
         shortcuts: themes::installed("xfconf-query"),
+        trackpad: false,
         system: themes::installed("xrandr") && themes::installed("setxkbmap"),
         monitors: system::monitors(outputs),
         layouts: mimshel_setup::keyboards::available_layouts(),
@@ -703,15 +730,15 @@ fn clock_samples(formats: &[String], lang: Language) -> Vec<String> {
 /// `mimshel snapshot settings PAGE FILE.png`: the window as a picture.
 pub fn snapshot(page: &str, file: &str) -> crate::platform::Result<()> {
     let config = load_config();
-    let mut view = SettingsView::new(
-        config.language,
-        all_values(&config),
-        env(&config, &displays::outputs()),
-    );
+    let mut environment = env(&config, &displays::outputs());
+    if page == "trackpad" {
+        environment.trackpad = Display::connect().is_ok_and(|d| d.trackpad_capable());
+    }
+    let mut view = SettingsView::new(config.language, all_values(&config), environment);
     if page == "shortcuts" {
         view.set_shortcuts(shortcuts::list(), None);
     }
-    if page == "devices" {
+    if matches!(page, "devices" | "trackpad") {
         view.set_devices(system::devices());
     }
     view.show_page(page);
