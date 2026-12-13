@@ -86,10 +86,16 @@ impl Display {
         self.conn
             .xinput_xi_select_events(
                 self.root,
-                &[xi::EventMask {
-                    deviceid: MASTER,
-                    mask: vec![xi::XIEventMask::from(if native { PINCH } else { 0 })],
-                }],
+                &[
+                    xi::EventMask {
+                        deviceid: MASTER,
+                        mask: vec![xi::XIEventMask::from(if native { PINCH } else { 0 })],
+                    },
+                    xi::EventMask {
+                        deviceid: 0,
+                        mask: vec![xi::XIEventMask::HIERARCHY],
+                    },
+                ],
             )?
             .check()?;
         let mut busy = false;

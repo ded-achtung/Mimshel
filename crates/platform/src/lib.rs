@@ -94,6 +94,7 @@ pub enum Event {
         window: u32,
     },
     Gesture(mimshel_core::trackpad::Gesture),
+    InputDeviceAdded,
     Key(KeyPress),
     /// An unshifted symbol during an explicit, time-limited shortcut edit.
     Shortcut {

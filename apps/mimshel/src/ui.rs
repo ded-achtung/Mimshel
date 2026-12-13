@@ -505,8 +505,11 @@ pub fn run(once: Option<Panel>) -> Result<()> {
     let fonts = fonts.join().map_err(|_| "сбой при загрузке шрифтов")?;
     step("шрифты");
     let (sw, sh) = platform.screen_size();
-    if daemon && let Err(e) = platform.watch_trackpad(&config.trackpad) {
-        eprintln!("Trackpad: {e}");
+    if daemon && platform.can(crate::platform::Capability::Trackpad) {
+        if let Err(e) = platform.watch_trackpad(&config.trackpad) {
+            eprintln!("Trackpad: {e}");
+        }
+        std::thread::spawn(mimshel_setup::trackpad::restore_scroll);
     }
     let mut ui = Ui {
         trackpad: config.trackpad.clone(),
@@ -1189,6 +1192,10 @@ impl Ui<'_> {
 
     fn event(&mut self, ev: Event) -> Result<()> {
         use crate::platform::Property;
+        if ev == Event::InputDeviceAdded {
+            std::thread::spawn(mimshel_setup::trackpad::restore_scroll);
+            return Ok(());
+        }
         if let Event::Gesture(g) = ev {
             if let Err(e) = self.gesture(g) {
                 eprintln!("Gesture: {e}");

@@ -405,6 +405,12 @@ impl Display {
 
     fn translate(&self, ev: XEvent) -> Event {
         match ev {
+            XEvent::XinputHierarchy(e)
+                if e.flags
+                    .contains(x11rb::protocol::xinput::HierarchyMask::SLAVE_ADDED) =>
+            {
+                Event::InputDeviceAdded
+            }
             XEvent::XinputGestureSwipeBegin(_)
             | XEvent::XinputGestureSwipeUpdate(_)
             | XEvent::XinputGestureSwipeEnd(_)

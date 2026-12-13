@@ -3,9 +3,11 @@
 use crate::sys::{command, xget, xreset, xset};
 use std::collections::HashMap;
 
+const SCROLL: &str = "libinput Scrolling Pixel Distance";
+
 const PROPERTIES: &[(&str, &str)] = &[
     ("speed", "libinput Accel Speed"),
-    ("scroll", "libinput Scrolling Pixel Distance"),
+    ("scroll", SCROLL),
     ("natural", "libinput Natural Scrolling Enabled"),
     ("tap", "libinput Tapping Enabled"),
     ("drag", "libinput Tapping Drag Enabled"),
@@ -93,6 +95,29 @@ fn xfce_name(name: &str) -> String {
         .collect()
 }
 
+// Scroll distance is a CARDINAL. xfsettingsd applies INTEGER and FLOAT
+// properties but silently skips CARDINAL. Keep the per-device value in
+// xfconf and apply it through xinput, which preserves the property's type.
+fn scroll_path(name: &str) -> String {
+    format!("/trackpad/{}/scroll_distance", xfce_name(name))
+}
+
+fn apply_scroll(name: &str, raw: &str) -> Option<()> {
+    decode("scroll", raw)?;
+    xinput(&["set-prop", name, SCROLL, raw])?;
+    (property(&xinput(&["list-props", name])?, SCROLL) == Some(raw)).then_some(())
+}
+
+pub fn restore_scroll() {
+    if let Some((name, props)) = pad()
+        && let Some(raw) = xget("mimshel", &scroll_path(&name))
+        && let Some(current) = property(&props, SCROLL)
+        && current != raw
+    {
+        let _ = apply_scroll(&name, &raw);
+    }
+}
+
 pub fn set(key: &str, value: &str) -> Option<()> {
     let (name, props) = pad()?;
     let &(_, prop) = PROPERTIES.iter().find(|(k, _)| *k == key)?;
@@ -101,6 +126,13 @@ pub fn set(key: &str, value: &str) -> Option<()> {
     let (kind, raw) = encode(key, wanted)?;
     if previous == wanted {
         return Some(());
+    }
+    if key == "scroll" {
+        if apply_scroll(&name, &raw).is_some() && xset("mimshel", &scroll_path(&name), kind, &raw) {
+            return Some(());
+        }
+        let _ = apply_scroll(&name, property(&props, SCROLL)?);
+        return None;
     }
     let path = format!(
         "/{}/Properties/{}",
