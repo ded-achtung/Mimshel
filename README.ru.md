@@ -43,7 +43,7 @@ x11rb, с D-Bus — zbus. Wayland пока не поддерживается: с
 Нужна EndeavourOS или Arch Linux с рабочим столом Xfce (сеанс X11). В терминале Xfce:
 
 ```sh
-git clone --branch v0.0.7-alpha https://github.com/ded-achtung/Mimshel.git
+git clone --branch v0.0.8-alpha https://github.com/ded-achtung/Mimshel.git
 cd Mimshel && ./install.sh
 ```
 

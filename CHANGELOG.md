@@ -4,7 +4,13 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 
 ## [Unreleased]
 
-### 0.0.8 alpha
+## [v0.0.8-alpha] — 2026-12-13
+
+This alpha adds trackpad gestures, a window overview, tabbed folders and
+searchable settings. The Linux x86_64 package targets X11 and Xfce.
+The experimental Wayland compositor is available in the source tree.
+
+### New
 
 - Trackpad settings now preview and reassign ten gestures on X11.
   Swipes left, right and down with four fingers start unassigned.
@@ -14,9 +20,7 @@ Kept since the first public alpha. **Mimshel** became the project name after the
   Pointer and scrolling controls use the device's Xfce preferences.
 - Swipe up with three fingers or run `mimshel overview` to choose an open
   window. The overview keeps thumbnails only while it is open.
-- Apps and the window overview now accept trackpad swipes while open.
-  Returning to the desktop from either panel keeps minimized windows hidden.
-
+- The on-screen indicator shows volume, mute and brightness changes.
 - On X11 the menu bar highlights the current desktop. Click a number
   to switch workspaces. When space is tight it shows the current number
   and total. The indicator disappears when there is only one workspace.
@@ -51,6 +55,18 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 - On X11, a full-screen foreground window can pause Wallpaper Animator
   videos through their mpv sockets. Mimshel resumes only the videos it paused.
   The switch is under Appearance and is enabled by default.
+
+### Fixed
+
+- Apps and the window overview now accept trackpad swipes while open.
+  Returning to the desktop from either panel keeps minimized windows hidden.
+- Copy, cut and drag operations preserve Unix filenames that contain invalid UTF-8.
+  A file created at the destination during a staged copy is protected from replacement.
+- Renaming a file keeps the shell responsive. Folder windows distinguish empty
+  directories from incomplete or unreadable listings. Press F5 to retry.
+- Settings backups include checksums. Restore rejects incomplete snapshots.
+  Setup reports configuration write failures and keeps the running service
+  alive when it cannot write the autostart entry.
 
 ## [v0.0.7-alpha] — 2026-12-03
 

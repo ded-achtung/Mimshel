@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Установка Mimshel на EndeavourOS / Arch Linux с Xfce (сеанс X11).
 #
-#   git clone --branch v0.0.7-alpha https://github.com/ded-achtung/Mimshel.git
+#   git clone --branch v0.0.8-alpha https://github.com/ded-achtung/Mimshel.git
 #   cd Mimshel && ./install.sh
 #
 # Если GitHub недоступен: архив со всем нужным собирает tools/make-offline.sh

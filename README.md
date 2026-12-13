@@ -107,7 +107,7 @@ You need EndeavourOS or Arch Linux with the Xfce desktop in an X11 session. In a
 terminal:
 
 ```sh
-git clone --branch v0.0.7-alpha https://github.com/ded-achtung/Mimshel.git
+git clone --branch v0.0.8-alpha https://github.com/ded-achtung/Mimshel.git
 cd Mimshel && ./install.sh
 ```
 

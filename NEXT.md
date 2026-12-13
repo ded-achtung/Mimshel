@@ -1,8 +1,8 @@
 # NEXT — ближайшие шаги
 
-Updated on 2026-12-03.
+Updated on 2026-12-13.
 
-The current milestone is `v0.0.7-alpha`, prepared from `platform/boundary` on `release/v0.0.7-alpha`.
+The current milestone is `v0.0.8-alpha` on `master`.
 **Название проекта:** Mimshel (Мимшел); команда `mimshel` (прежняя `shell` — ссылка).
 
 Этот файл — живой список следующей работы. Пункты здесь не означают, что они уже реализованы или подтверждены тестированием.
@@ -67,5 +67,7 @@ The current milestone is `v0.0.7-alpha`, prepared from `platform/boundary` on `r
 **v0.0.6-alpha (2026-10-31):** unmounted external disks in Devices with a read-only fallback and notifications (an NTFS disk Windows did not close); Alt left to programs (xfwm4 easy_click → Super); Houdini maximizes (borderless_maximize off).
 
 **v0.0.7-alpha (2026-12-03)** adds the folder list view, refreshes the desktop during long file operations and avoids a home-directory scan at startup. The laptop checks covered X11 file updates and startup with 1,000 home-directory entries.
+
+**v0.0.8-alpha (2026-12-13)** brings trackpad gestures, a window overview, workspace switching, tabbed folders and redesigned settings to X11. The laptop checks covered returning to the desktop from Apps with a trackpad swipe.
 
 **Wayland phase 1 started (2026-10-31):** the platform boundary — `crates/platform`, the door `apps/mimshel/src/platform.rs`, parts moved one at a time (`docs/platform.md`; the copy window first, the rest by Codex).
