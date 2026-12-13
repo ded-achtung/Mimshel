@@ -459,13 +459,20 @@ mod tests {
     #[test]
     fn workspace_summary_fits_between_menus_and_status() {
         let mut b = bar();
-        let mut fonts = Fonts::new("Inter");
+        // This fixed-width fixture needs predictable metrics. CI installs
+        // DejaVu Sans, while the fallback for a missing Inter varies by host.
+        let mut fonts = Fonts::new("DejaVu Sans");
         b.menus = (0..12).map(|i| format!("Menu {i}")).collect();
         b.width = 490;
         for pair in [(1, 4), (14, 20), (0, u32::MAX)] {
             b.workspaces = Some(pair);
             let mut parts = b.parts(&mut fonts);
-            assert!(parts.iter().any(|p| p.0 == Part::WorkspaceSummary));
+            for expected in [Part::App, Part::WorkspaceSummary, Part::Layout, Part::Clock] {
+                assert!(
+                    parts.iter().any(|p| p.0 == expected),
+                    "missing {expected:?} for {pair:?} in {parts:?}"
+                );
+            }
             assert!(!parts.iter().any(|p| matches!(p.0, Part::Workspace(_))));
             parts.sort_by(|a, b| a.1.total_cmp(&b.1));
             assert!(parts.windows(2).all(|p| p[0].1 + p[0].2 <= p[1].1 + 0.01));
