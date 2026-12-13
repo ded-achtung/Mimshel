@@ -51,10 +51,16 @@ CPU when idle.
   preview it and use its menu to reassign it. Swipe three fingers up for
   the window overview, down to show or restore the desktop, or left and
   right for the previous and next workspace. Swipe four fingers up for Apps.
+  Choose **3 fingers** or **4 fingers** to change the bindings. The 3 and 4
+  keys also switch groups. Four-finger swipes left, right and down have
+  no action until you assign one.
   Pinch and spread zoom in compatible apps. The default pair preserves
   application pinch handling and uses Ctrl+wheel for unclaimed gestures.
   XInput 2.4 handles gestures on X11. Xfce saves supported pointer and
   scrolling options per device. The gestures switch leaves these settings alone.
+  On **Test**, click or scroll inside the highlighted area to check left,
+  middle and right clicks, press duration and scroll directions. Mouse input
+  also counts. The numbers clear when you reset them or leave the tab.
 - **Window overview** — `mimshel overview` shows windows from all workspaces.
   Click a window or use the arrow keys and Enter. Page Up and Page Down
   move between pages. Escape returns without switching.

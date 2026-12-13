@@ -670,10 +670,13 @@ struct Ui<'a> {
 
 impl Ui<'_> {
     fn gesture(&mut self, g: Gesture) -> Result<()> {
-        if !self.trackpad.enabled || mimshel_setup::lock::screen_locked() {
+        let action = self.trackpad.binding(g);
+        if !self.trackpad.enabled
+            || action == PadAction::Off
+            || mimshel_setup::lock::screen_locked()
+        {
             return Ok(());
         }
-        let action = self.trackpad.binding(g);
         match action {
             PadAction::Apps => self.toggle(Panel::Apps),
             PadAction::Search => self.toggle(Panel::Search),

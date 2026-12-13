@@ -106,6 +106,9 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
     PadTab(usize),
+    PadFingers(u32),
+    PadTest,
+    ResetPadTest,
     Replay,
     Preview(usize),
     Health(diagnostics::Target),
@@ -474,6 +477,7 @@ impl SettingsView {
     fn select(&mut self, page: usize) {
         self.diagnostics.leave();
         self.shortcuts.reset();
+        self.pad = trackpad::Preview::default();
         self.page = page;
         if self.page_id() == "trackpad" {
             self.pad.select(0);
@@ -559,6 +563,9 @@ impl SettingsView {
         }
         match hit {
             Some(Hit::PadTab(tab)) => self.pad_tab(tab),
+            Some(Hit::PadFingers(n)) => self.pad_fingers(n),
+            Some(Hit::ResetPadTest) => self.reset_pad_test(),
+            Some(Hit::PadTest) => Action::Nothing,
             Some(Hit::Replay) => self.replay_pad(),
             Some(Hit::Preview(i)) => {
                 self.preview_row(i, true);
@@ -859,7 +866,17 @@ impl SettingsView {
             Key::Left | Key::Right
                 if self.page_id() == "trackpad" && !self.finding && self.open.is_none() =>
             {
-                self.pad_tab((self.pad.tab + if k.key == Key::Right { 1 } else { 2 }) % 3)
+                self.pad_tab((self.pad.tab + if k.key == Key::Right { 1 } else { 3 }) % 4)
+            }
+            Key::Char(c @ ('3' | '4'))
+                if self.page_id() == "trackpad"
+                    && self.pad.tab == 0
+                    && !k.ctrl
+                    && !k.alt
+                    && !self.finding
+                    && self.open.is_none() =>
+            {
+                self.pad_fingers(if c == '3' { 3 } else { 4 })
             }
             Key::PageUp | Key::PageDown if self.open.is_none() => {
                 let step = (self.size.1 as f32 - self.list_top() - 36.).max(40.);
@@ -1035,7 +1052,13 @@ impl SettingsView {
                         .rows
                         .iter()
                         .zip(&hints)
-                        .map(|(r, h)| row_height(r) + h.len().saturating_sub(1) as f32 * HINT_H)
+                        .map(|(r, h)| {
+                            if pad && !self.pad.visible(&r.key) {
+                                0.
+                            } else {
+                                row_height(r) + h.len().saturating_sub(1) as f32 * HINT_H
+                            }
+                        })
                         .collect();
                     let box_h: f32 = heights.iter().sum();
                     if !group.rows.iter().any(|r| r.key == "look.appearance") {
@@ -1051,6 +1074,11 @@ impl SettingsView {
                         );
                     }
                     for (n, row) in group.rows.iter().enumerate() {
+                        // Hidden gestures keep their model indices for menus and search.
+                        if heights[n] == 0. {
+                            index += 1;
+                            continue;
+                        }
                         if self.jump_to == Some(index) {
                             requested_scroll = Some(
                                 (y + self.scroll + heights[n] + 26. - pm.height() as f32).max(0.),
@@ -1965,7 +1993,7 @@ mod tests {
     use crate::model::values;
     use mimshel_core::config::Config;
 
-    fn view() -> SettingsView {
+    pub(super) fn view() -> SettingsView {
         SettingsView::new(Language::Ru, values(&Config::default()), Env::default())
     }
 
@@ -2124,7 +2152,7 @@ mod tests {
         }
     }
 
-    fn drawn(v: &mut SettingsView) {
+    pub(super) fn drawn(v: &mut SettingsView) {
         let mut fonts = Fonts::new("Inter");
         let mut icons = Icons::new("hicolor");
         let pm = v.render(SIZE, &mut fonts, &mut icons);
@@ -2132,7 +2160,7 @@ mod tests {
     }
 
     /// The centre of the first place that gives `hit`.
-    fn at(v: &SettingsView, hit: Hit) -> (f32, f32) {
+    pub(super) fn at(v: &SettingsView, hit: Hit) -> (f32, f32) {
         let (r, _) = v
             .hits
             .iter()
@@ -2172,8 +2200,13 @@ mod tests {
         drawn(&mut v);
         assert_eq!(v.pad.tab, 1);
         assert!(!v.hits.iter().any(|h| h.1 == Hit::Control(1)));
+        let pinch = v
+            .rows()
+            .iter()
+            .position(|row| row.key == "trackpad.pinch")
+            .unwrap();
         assert_eq!(
-            v.choose(6, 8),
+            v.choose(pinch, 8),
             Action::Set("trackpad.pinch".into(), "off".into())
         );
         v.key(KeyPress::plain(Key::Right));
@@ -2191,6 +2224,45 @@ mod tests {
         v.show_page("keyboard");
         v.show_page("health");
         assert!(!v.animating_preview());
+    }
+
+    #[test]
+    fn trackpad_finger_switch_and_search_address_the_correct_row() {
+        let mut v = view();
+        v.show_page("trackpad");
+        drawn(&mut v);
+        let row = v
+            .rows()
+            .iter()
+            .position(|row| row.key == "trackpad.four_left")
+            .unwrap();
+        assert!(!v.hits.iter().any(|h| h.1 == Hit::Control(row)));
+        let (x, y) = at(&v, Hit::PadFingers(4));
+        let (old_x, old_y) = at(&v, Hit::Preview(3));
+        v.press(x, y);
+        v.motion(old_x, old_y);
+        assert_eq!(v.press(old_x, old_y), Action::Nothing);
+        drawn(&mut v);
+        assert!(!v.hits.iter().any(|h| h.1 == Hit::Control(1)));
+        let (x, y) = at(&v, Hit::Control(row));
+        v.press(x, y);
+        drawn(&mut v);
+        let (x, y) = at(&v, Hit::Option(2));
+        assert_eq!(
+            v.press(x, y),
+            Action::Set("trackpad.four_left".into(), "previous".into())
+        );
+        assert_eq!(v.key(KeyPress::plain(Key::Char('3'))), Action::Redraw);
+        drawn(&mut v);
+        assert!(v.hits.iter().any(|h| h.1 == Hit::Control(1)));
+        v.finding = true;
+        for ch in "four_left".chars() {
+            v.key(KeyPress::plain(Key::Char(ch)));
+        }
+        v.key(KeyPress::plain(Key::Return));
+        drawn(&mut v);
+        assert!(v.hits.iter().any(|h| h.1 == Hit::Control(row)));
+        assert!(!v.hits.iter().any(|h| h.1 == Hit::Control(1)));
     }
 
     #[test]

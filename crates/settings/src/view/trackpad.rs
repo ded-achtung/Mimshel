@@ -5,16 +5,35 @@ use mimshel_core::theme::mix;
 use mimshel_core::trackpad::Gesture;
 use std::time::{Duration, Instant};
 
+mod test_area;
+
+const TEST: usize = 3;
+
 #[derive(Default)]
 pub(super) struct Preview {
     pub tab: usize,
     selected: Option<Gesture>,
     started: Option<Instant>,
     progress: f32,
+    test: test_area::Counters,
 }
 
 impl Preview {
+    pub fn visible(&self, key: &str) -> bool {
+        self.tab != 0
+            || !Gesture::ALL
+                .into_iter()
+                .any(|g| g.key() == key && g.fingers() != self.fingers())
+    }
+
+    fn fingers(&self) -> u32 {
+        self.selected.map_or(3, Gesture::fingers)
+    }
+
     pub fn select(&mut self, tab: usize) {
+        if self.tab != tab {
+            self.test = test_area::Counters::default();
+        }
         self.tab = tab;
         self.selected = match tab {
             0 => Some(Gesture::Up),
@@ -24,12 +43,23 @@ impl Preview {
         self.replay();
     }
     fn replay(&mut self) {
-        self.started = theme().motion.then(Instant::now);
+        self.started = (self.tab != TEST && theme().motion).then(Instant::now);
         self.progress = if self.started.is_some() { 0. } else { 0.65 };
     }
 }
 
 impl SettingsView {
+    pub(super) fn pad_fingers(&mut self, n: u32) -> Action {
+        if self.pad.fingers() == n {
+            return Action::Nothing;
+        }
+        let action = self.pad_tab(0);
+        if n == 4 {
+            self.pad.selected = Some(Gesture::FourUp);
+        }
+        action
+    }
+
     pub fn animating_preview(&self) -> bool {
         self.page_id() == "trackpad"
             && self.pad.started.is_some()
@@ -50,6 +80,11 @@ impl SettingsView {
 
     pub(super) fn pad_tab(&mut self, tab: usize) -> Action {
         self.pad.select(tab);
+        // A motion can follow the click in the same event batch. Old row
+        // targets would preview the previous group before the next frame.
+        self.hits.retain(|(_, hit)| {
+            matches!(hit, Hit::PadTab(_)) || (tab == 0 && matches!(hit, Hit::PadFingers(_)))
+        });
         self.open = None;
         self.hover = None;
         self.drag = None;
@@ -80,21 +115,30 @@ impl SettingsView {
         Action::Redraw
     }
 
-    pub(super) fn draw_pad(&mut self, pm: &mut Canvas, fonts: &mut Fonts, y: f32) -> f32 {
+    fn segments<const N: usize>(
+        &mut self,
+        pm: &mut Canvas,
+        fonts: &mut Fonts,
+        y: f32,
+        items: [(&str, Hit); N],
+        selected: Hit,
+    ) {
         let w = pm.width() as f32 - 2. * PAD;
         let usable = w - 6.;
-        let first = (usable / 3.).min((usable - 302.).max(82.));
-        let widths = [first, (usable - first) * 0.54, (usable - first) * 0.46];
+        let font = style(12.5, theme().text(), 600);
+        let widths =
+            items.map(|(key, _)| self.texts.measure(fonts, t(self.lang, key), &font) + 12.);
+        let total = widths.iter().sum::<f32>();
+        let mut x = PAD + 3.;
         fill(pm, (PAD, y, w, 34.), theme().panel(), 10.);
-        for (i, key) in ["trackpad.gestures", "trackpad.zoom", "trackpad.pointer"]
-            .iter()
-            .enumerate()
-        {
-            let tab_w = widths[i];
-            let x = PAD + 3. + widths[..i].iter().sum::<f32>();
+        for ((key, hit), need) in items.into_iter().zip(widths) {
+            let tab_w = if total > usable {
+                need * usable / total
+            } else {
+                need + (usable - total) / N as f32
+            };
             let r = (x, y + 3., tab_w, 28.);
-            let hit = Hit::PadTab(i);
-            let active = i == self.pad.tab;
+            let active = hit == selected;
             if active {
                 fill(
                     pm,
@@ -134,8 +178,43 @@ impl SettingsView {
                 Some(tab_w - 8.),
             );
             self.hits.push(((x + SIDEBAR_W, r.1, r.2, r.3), hit));
+            x += tab_w;
         }
+    }
+
+    pub(super) fn draw_pad(&mut self, pm: &mut Canvas, fonts: &mut Fonts, y: f32) -> f32 {
+        let w = pm.width() as f32 - 2. * PAD;
+        let compact = w < 470.;
+        self.segments(
+            pm,
+            fonts,
+            y,
+            [
+                ("trackpad.gestures", Hit::PadTab(0)),
+                (
+                    if compact {
+                        "trackpad.zoom_short"
+                    } else {
+                        "trackpad.zoom"
+                    },
+                    Hit::PadTab(1),
+                ),
+                (
+                    if compact {
+                        "trackpad.pointer_short"
+                    } else {
+                        "trackpad.pointer"
+                    },
+                    Hit::PadTab(2),
+                ),
+                ("trackpad.test", Hit::PadTab(TEST)),
+            ],
+            Hit::PadTab(self.pad.tab),
+        );
         let y = y + 46.;
+        if self.pad.tab == TEST {
+            return self.draw_pad_test(pm, fonts, y);
+        }
         let r = (PAD, y, w, 138.);
         fill(
             pm,
@@ -237,7 +316,22 @@ impl SettingsView {
             );
             self.hits.push(((SIDEBAR_W + PAD, y, w, 138.), Hit::Replay));
         }
-        y + 150.
+        let y = y + 150.;
+        if self.pad.tab == 0 {
+            self.segments(
+                pm,
+                fonts,
+                y,
+                [
+                    ("trackpad.three", Hit::PadFingers(3)),
+                    ("trackpad.four", Hit::PadFingers(4)),
+                ],
+                Hit::PadFingers(self.pad.fingers()),
+            );
+            y + 44.
+        } else {
+            y
+        }
     }
 }
 
@@ -267,14 +361,17 @@ fn draw_surface(pm: &mut Canvas, cx: f32, cy: f32, w: f32, g: Option<Gesture>, p
         Some(Left) => (3, -44., 0.),
         Some(Right) => (3, 44., 0.),
         Some(FourUp) => (4, 0., -33.),
+        Some(FourDown) => (4, 0., 33.),
+        Some(FourLeft) => (4, -44., 0.),
+        Some(FourRight) => (4, 44., 0.),
         Some(Spread | Pinch) => (2, 0., 0.),
         None => (1, 46., -25.),
     };
     for i in 0..n {
         let offset = i as f32 - (n - 1) as f32 / 2.;
         let gap = if n == 2 { 53. } else { 21. };
-        let (mx, my) = if matches!(g, Some(Left | Right)) {
-            (cx, cy - 5. + offset * 20.)
+        let (mx, my) = if matches!(g, Some(Left | Right | FourLeft | FourRight)) {
+            (cx, cy - 5. + offset * if n == 4 { 16. } else { 20. })
         } else {
             (cx + offset * gap, cy - 6. + offset.abs() * 3.)
         };

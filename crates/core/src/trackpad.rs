@@ -8,20 +8,34 @@ pub enum Gesture {
     Left,
     Right,
     FourUp,
+    FourDown,
+    FourLeft,
+    FourRight,
     Pinch,
     Spread,
 }
 
 impl Gesture {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Up,
         Self::Down,
         Self::Left,
         Self::Right,
         Self::FourUp,
+        Self::FourDown,
+        Self::FourLeft,
+        Self::FourRight,
         Self::Pinch,
         Self::Spread,
     ];
+
+    pub fn fingers(self) -> u32 {
+        match self {
+            Self::Pinch | Self::Spread => 2,
+            Self::Up | Self::Down | Self::Left | Self::Right => 3,
+            Self::FourUp | Self::FourDown | Self::FourLeft | Self::FourRight => 4,
+        }
+    }
 
     pub fn key(self) -> &'static str {
         match self {
@@ -30,6 +44,9 @@ impl Gesture {
             Self::Left => "trackpad.three_left",
             Self::Right => "trackpad.three_right",
             Self::FourUp => "trackpad.four_up",
+            Self::FourDown => "trackpad.four_down",
+            Self::FourLeft => "trackpad.four_left",
+            Self::FourRight => "trackpad.four_right",
             Self::Pinch => "trackpad.pinch",
             Self::Spread => "trackpad.spread",
         }
@@ -84,7 +101,7 @@ impl Action {
 pub struct Trackpad {
     pub enabled: bool,
     pub sensitivity: u32,
-    pub bindings: [Action; 7],
+    pub bindings: [Action; Gesture::ALL.len()],
 }
 
 impl Default for Trackpad {
@@ -93,7 +110,16 @@ impl Default for Trackpad {
         Self {
             enabled: true,
             sensitivity: 50,
-            bindings: [Overview, Desktop, Previous, Next, Apps, ZoomOut, ZoomIn],
+            bindings: Gesture::ALL.map(|g| match g {
+                Gesture::Up => Overview,
+                Gesture::Down => Desktop,
+                Gesture::Left => Previous,
+                Gesture::Right => Next,
+                Gesture::FourUp => Apps,
+                Gesture::FourDown | Gesture::FourLeft | Gesture::FourRight => Off,
+                Gesture::Pinch => ZoomOut,
+                Gesture::Spread => ZoomIn,
+            }),
         }
     }
 }
@@ -103,10 +129,16 @@ impl Trackpad {
         self.bindings[gesture as usize]
     }
     pub fn swipes(&self) -> bool {
-        self.enabled && self.bindings[..5].iter().any(|a| *a != Action::Off)
+        self.enabled
+            && Gesture::ALL
+                .into_iter()
+                .any(|g| g.fingers() > 2 && self.binding(g) != Action::Off)
     }
     pub fn pinches(&self) -> bool {
-        self.enabled && self.bindings[5..].iter().any(|a| *a != Action::Off)
+        self.enabled
+            && Gesture::ALL
+                .into_iter()
+                .any(|g| g.fingers() == 2 && self.binding(g) != Action::Off)
     }
     /// Keep a program's own continuous two-finger zoom unless remapped.
     pub fn native_zoom(&self) -> bool {
@@ -175,14 +207,17 @@ impl Stroke {
                 (3, true) => Some(Gesture::Up),
                 (3, false) => Some(Gesture::Down),
                 (4, true) => Some(Gesture::FourUp),
+                (4, false) => Some(Gesture::FourDown),
                 _ => None,
             }
-        } else if s.fingers == 3 && s.x.abs() > s.y.abs() * 1.25 {
-            Some(if s.x < 0. {
-                Gesture::Left
-            } else {
-                Gesture::Right
-            })
+        } else if s.x.abs() > s.y.abs() * 1.25 {
+            match (s.fingers, s.x < 0.) {
+                (3, true) => Some(Gesture::Left),
+                (3, false) => Some(Gesture::Right),
+                (4, true) => Some(Gesture::FourLeft),
+                (4, false) => Some(Gesture::FourRight),
+                _ => None,
+            }
         } else {
             None
         }
@@ -199,7 +234,11 @@ mod tests {
             (3, 0., -80., Some(Gesture::Up)),
             (3, 10., 80., Some(Gesture::Down)),
             (4, 0., -80., Some(Gesture::FourUp)),
-            (4, 0., 80., None),
+            (4, 0., 80., Some(Gesture::FourDown)),
+            (4, -80., 7., Some(Gesture::FourLeft)),
+            (4, 80., -6., Some(Gesture::FourRight)),
+            (4, 80., 80., None),
+            (4, -20., 0., None),
             (3, -80., 0., Some(Gesture::Left)),
             (3, 80., 0., Some(Gesture::Right)),
             (3, 80., 81., None),
@@ -239,6 +278,35 @@ mod tests {
     }
 
     #[test]
+    fn extra_swipes_are_opt_in_and_keep_existing_bindings() {
+        use crate::config::Config;
+        let prior =
+            Config::from_toml("[trackpad]\nfour_up='search'\npinch='previous'\nspread='next'");
+        assert_eq!(prior.trackpad.binding(Gesture::FourUp), Action::Search);
+        assert_eq!(prior.trackpad.binding(Gesture::Pinch), Action::Previous);
+        assert_eq!(prior.trackpad.binding(Gesture::Spread), Action::Next);
+        for g in [Gesture::FourDown, Gesture::FourLeft, Gesture::FourRight] {
+            assert_eq!(prior.trackpad.binding(g), Action::Off);
+            let mut pad = Trackpad::default();
+            pad.bindings.fill(Action::Off);
+            assert!(!pad.swipes() && !pad.pinches());
+            pad.bindings[g as usize] = Action::Search;
+            assert!(pad.swipes() && !pad.pinches());
+        }
+        let config = Config::from_toml(
+            "[trackpad]\nfour_down='desktop'\nfour_left='previous'\nfour_right='next'",
+        );
+        assert_eq!(config.trackpad.binding(Gesture::FourDown), Action::Desktop);
+        assert_eq!(config.trackpad.binding(Gesture::FourLeft), Action::Previous);
+        assert_eq!(config.trackpad.binding(Gesture::FourRight), Action::Next);
+        assert_eq!(
+            Config::from_toml(&config.to_toml()).trackpad,
+            config.trackpad
+        );
+        assert!(config.trackpad.native_zoom());
+    }
+
+    #[test]
     fn settings_are_validated_and_round_trip() {
         use crate::config::{Config, toml_error};
         let c = Config::from_toml("[trackpad]\nthree_up='search'\nenabled=false\nsensitivity=80\n");
@@ -248,6 +316,7 @@ mod tests {
         assert_eq!(Config::from_toml(&c.to_toml()).trackpad, c.trackpad);
         for bad in [
             "three_up='run'",
+            "four_right='run'",
             "three_down=2",
             "enabled='false'",
             "sensitivity=101",

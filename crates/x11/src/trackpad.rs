@@ -181,6 +181,44 @@ mod tests {
     use mimshel_core::trackpad::Gesture;
 
     #[test]
+    fn four_finger_swipes_keep_their_own_direction_and_honor_cancellation() {
+        let mut tracker = Tracker {
+            sensitivity: 50,
+            ..Tracker::default()
+        };
+        for (dx, dy, expected) in [
+            (-94, 8, Event::Gesture(Gesture::FourLeft)),
+            (111, -3, Event::Gesture(Gesture::FourRight)),
+            (10, 78, Event::Gesture(Gesture::FourDown)),
+            (90, 92, Event::Other),
+        ] {
+            for cancel in [false, true] {
+                let mut swipe = xi::GestureSwipeBeginEvent {
+                    sourceid: 11,
+                    detail: 4,
+                    ..Default::default()
+                };
+                tracker.translate(XEvent::XinputGestureSwipeBegin(swipe));
+                swipe.delta_x = dx * 65536;
+                swipe.delta_y = dy * 65536;
+                tracker.translate(XEvent::XinputGestureSwipeUpdate(swipe));
+                if cancel {
+                    swipe.flags = xi::GestureSwipeEventFlags::GESTURE_SWIPE_CANCELLED;
+                }
+                let end = XEvent::XinputGestureSwipeEnd(swipe);
+                assert_eq!(
+                    tracker.translate(end),
+                    if cancel { Event::Other } else { expected }
+                );
+                assert_eq!(
+                    tracker.translate(XEvent::XinputGestureSwipeEnd(swipe)),
+                    Event::Other
+                );
+            }
+        }
+    }
+
+    #[test]
     fn signed_fixed_point_and_cancelled_frames() {
         let mut tracker = Tracker {
             sensitivity: 50,

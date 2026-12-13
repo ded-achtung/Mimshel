@@ -44,7 +44,7 @@ enum Msg {
         Result<Vec<Binding>, &'static str>,
     ),
     Devices(mimshel_settings::Devices),
-    X(Event),
+    X(Event, Instant),
     Thumb(String, Pixmap),
     /// A setting was applied: an error to show, if any.
     Applied(String, Result<(), String>),
@@ -129,7 +129,8 @@ fn window(
         let tx = tx.clone();
         std::thread::spawn(move || {
             while let Ok(ev) = d.next_event() {
-                if tx.send(Msg::X(ev)).is_err() {
+                // Timestamp before batching so a redraw does not shorten a test click.
+                if tx.send(Msg::X(ev, Instant::now())).is_err() {
                     break;
                 }
             }
@@ -237,7 +238,7 @@ fn window(
                         Action::Redraw
                     }
                 }
-                Msg::X(ev) => match ev {
+                Msg::X(ev, at) => match ev {
                     Event::ShortcutFocusLost => {
                         view.stop_recording(false);
                         Action::Redraw
@@ -248,13 +249,17 @@ fn window(
                         Action::Redraw
                     }
                     Event::Close { window } if window == win.id() => Action::Close,
-                    Event::Button { x, y, button, .. } => match button {
-                        1 => view.press(f32::from(x), f32::from(y)),
-                        4 => view.wheel(f32::from(x), false),
-                        5 => view.wheel(f32::from(x), true),
-                        _ => Action::Nothing,
-                    },
-                    Event::Release { button: 1, .. } => view.release(),
+                    Event::Button {
+                        x,
+                        y,
+                        button,
+                        window,
+                    } if window == win.id() => {
+                        view.pointer_down(f32::from(x), f32::from(y), button, at)
+                    }
+                    Event::Release { button, window, .. } if window == win.id() => {
+                        view.pointer_up(button, at)
+                    }
                     Event::Motion { x, y, .. } => view.motion(f32::from(x), f32::from(y)),
                     Event::Leave { .. } => view.leave(),
                     Event::Key(k) => view.key(k),

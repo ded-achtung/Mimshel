@@ -639,12 +639,17 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             "true",
             "false",
         )];
-        gestures.extend(Gesture::ALL[..5].iter().copied().map(binding));
+        gestures.extend(
+            Gesture::ALL
+                .into_iter()
+                .filter(|g| g.fingers() > 2)
+                .map(binding),
+        );
         let hardware =
             |rows: Vec<Row>| rows.into_iter().filter(|row| values.contains_key(&row.key));
-        let mut zoom = Gesture::ALL[5..]
-            .iter()
-            .copied()
+        let mut zoom = Gesture::ALL
+            .into_iter()
+            .filter(|g| g.fingers() == 2)
             .map(binding)
             .collect::<Vec<_>>();
         zoom.extend(hardware(vec![

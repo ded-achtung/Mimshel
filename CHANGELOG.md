@@ -6,7 +6,10 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 
 ### 0.0.8 alpha
 
-- Trackpad settings now preview and reassign seven gestures on X11.
+- Trackpad settings now preview and reassign ten gestures on X11.
+  Swipes left, right and down with four fingers start unassigned.
+  The Test tab shows button counts, the last press duration and scroll
+  directions for the trackpad or mouse inside its test area.
   Sensitivity and gesture bindings apply without restarting the shell.
   Pointer and scrolling controls use the device's Xfce preferences.
 - Swipe up with three fingers or run `mimshel overview` to choose an open
