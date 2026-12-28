@@ -122,6 +122,17 @@ fn command(action: &str) -> Option<&'static str> {
     if a.ends_with("mimshel apps") || a.ends_with("mimshel' apps") {
         return Some("panel.apps");
     }
+    if let Some((bin, args)) = a.rsplit_once(" screenshot")
+        && bin.trim_end_matches(['\'', '"']).ends_with("mimshel")
+    {
+        return match args {
+            "" => Some("keys.screenshot"),
+            " --active" | " --window" => Some("keys.window_shot"),
+            " --area" => Some("keys.area"),
+            " --full" => Some("shot.screen"),
+            _ => None,
+        };
+    }
     Some(match exe {
         "xflock4" => "apple.lock",
         "xfce4-popup-applicationsmenu" | "xfdesktop" => "keys.menu",
@@ -216,7 +227,7 @@ pub(super) fn priority(b: &Binding) -> u16 {
         Some("app.terminal") => 3,
         Some("keys.files") => 4,
         Some("keys.screenshot") => 5,
-        Some("keys.area") => 6,
+        Some("keys.area" | "keys.window_shot" | "shot.screen") => 6,
         Some("keys.volume_up") => 7,
         Some("keys.volume_down") => 8,
         Some("keys.mute") => 9,

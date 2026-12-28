@@ -4,6 +4,51 @@ Kept since the first public alpha. **Mimshel** became the project name after the
 
 ## [Unreleased]
 
+## [v0.0.9-alpha] — 2026-12-28
+
+Mimshel now takes screenshots, plays video wallpapers and lets you assign
+swipes per application. The main package targets X11 and Xfce. The
+experimental Wayland compositor runs in a separate window on X11.
+
+### Desktop and settings
+
+- Press Print or run `mimshel screenshot` to capture a screen, window or
+  region. Save a PNG, copy it, or do both. Existing installations can
+  enable the shortcuts with `mimshel apply screenshot`.
+- Choose animated scenes, local photos and videos or browse the wallpaper
+  catalog. Video playback can pause on battery or behind maximized windows.
+- Pin up to six favorite settings, enter exact slider values and use Ctrl+Z
+  to undo supported edits. Review proposed repairs in Diagnostics.
+- Override individual three- and four-finger swipes for an application.
+  Pinch and swipe sensitivity are independent. The Test tab shows the
+  detected gesture without running its action. Show Desktop also works
+  from Apps and the window overview.
+
+### Files, dock and recovery
+
+- Sort files by name, size or modification date. Each tab remembers its
+  filter, selection and scroll position. Select multiple files and press F2
+  to preview a batch rename. Ctrl+Z undoes the last rename in that tab.
+- Cross-device moves verify the copy and recheck the source before removing
+  originals. Backup and restore preserve symbolic links and reject changed
+  destinations. Preview a restore with `mimshel restore --dry-run NAME`.
+- Scroll through a crowded dock, cancel a drag with Escape and use the
+  keyboard to select a window. With X11 compositing off, covered windows
+  have an icon and title in place of an unreadable preview.
+- Diagnostics checks the running X11 compositor separately from the saved
+  Xfwm4 setting. The offline installer uses the theme revisions, manifests
+  and lockfile from the same commit.
+
+### Experimental Wayland compositor
+
+- A stationary pointer follows the visible window after minimize and restore.
+  Resizing respects application limits and reserved panel space. Floating
+  windows stay reachable when the display shrinks.
+- Fullscreen hides the top panel and restores the previous window mode on
+  exit. Smart dock hiding follows the active window as it moves.
+- Waiting for the next frame after an empty commit leaves the event loop
+  available for other clients.
+
 ## [v0.0.8-alpha] — 2026-12-13
 
 This alpha adds trackpad gestures, a window overview, tabbed folders and

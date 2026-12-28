@@ -44,9 +44,14 @@ jobs:
       # The scripts run on users' machines with their settings at stake.
       - name: Сценарии установки
         run: |
-          bash -n install.sh tools/make-offline.sh tools/measure-service.sh packaging/third-party.sh
-          sh -n tools/nested-session.sh
-          shellcheck -S error install.sh tools/*.sh packaging/third-party.sh
+          for script in install.sh tools/make-offline.sh tools/test-make-offline.sh packaging/third-party.sh apps/mimshel/tests/with-xvfb.sh; do
+            bash -n "$script"
+          done
+          for script in tools/measure-service.sh tools/nested-session.sh; do
+            sh -n "$script"
+          done
+          shellcheck -S error install.sh tools/*.sh packaging/third-party.sh apps/mimshel/tests/with-xvfb.sh
+          bash tools/test-make-offline.sh
 
   # Known vulnerabilities (RustSec), unmaintained crates, licenses and
   # crate sources — rules in deny.toml.

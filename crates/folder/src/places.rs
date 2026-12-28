@@ -168,21 +168,47 @@ fn from_user_dirs(text: &str, home: &Path) -> Vec<Place> {
     list
 }
 
+fn user_dir(text: &str, home: &Path, key: &str) -> Option<PathBuf> {
+    let var = format!("XDG_{key}_DIR=");
+    let value = text
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix(&var))?
+        .trim_matches('"');
+    Some(match value {
+        "$HOME" => home.to_path_buf(),
+        _ => match value.strip_prefix("$HOME/") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(value),
+        },
+    })
+}
+
+/// Use the same location as the file manager, including custom XDG paths.
+/// A directory explicitly set to $HOME is disabled.
+pub fn downloads_dir() -> Option<PathBuf> {
+    let home = home();
+    downloads_in(&user_dirs_text(&home), &home)
+}
+
+fn downloads_in(text: &str, home: &Path) -> Option<PathBuf> {
+    let dir = user_dir(text, home, "DOWNLOAD").unwrap_or_else(|| {
+        let standard = home.join("Downloads");
+        if !standard.is_dir() && home.join("Загрузки").is_dir() {
+            home.join("Загрузки")
+        } else {
+            standard
+        }
+    });
+    (dir.is_absolute() && dir != home && dir.parent().is_some()).then_some(dir)
+}
+
 /// Папки пользователя: (путь, значок боковой панели, значок в сетке).
 fn user_dirs(text: &str, home: &Path) -> Vec<(PathBuf, &'static str, &'static str)> {
     USER_DIRS
         .iter()
         .filter_map(|&(key, side, grid)| {
-            let var = format!("XDG_{key}_DIR=");
-            let value = text
-                .lines()
-                .map(str::trim)
-                .find_map(|l| l.strip_prefix(&var))?
-                .trim_matches('"');
-            let path = match value.strip_prefix("$HOME") {
-                Some(rest) => home.join(rest.trim_start_matches('/')),
-                None => PathBuf::from(value),
-            };
+            let path = user_dir(text, home, key)?;
             (path != home && path.is_absolute()).then_some((path, side, grid))
         })
         .collect()
@@ -485,6 +511,25 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_follow_xdg_and_respect_disabled_folders() {
+        let home = Path::new("/home/test-user");
+        for (dir, expected) in [
+            ("$HOME/Мои загрузки", "/home/test-user/Мои загрузки"),
+            ("/data/Downloads", "/data/Downloads"),
+        ] {
+            let text = format!("XDG_DOWNLOAD_DIR=\"{dir}\"");
+            assert_eq!(
+                downloads_in(&text, home).as_deref(),
+                Some(Path::new(expected))
+            );
+        }
+        for bad in ["$HOME", "$HOME/", "/home/test-user", "/", "relative", ""] {
+            let text = format!("XDG_DOWNLOAD_DIR=\"{bad}\"");
+            assert_eq!(downloads_in(&text, home), None);
+        }
+    }
 
     #[test]
     fn reads_user_dirs() {

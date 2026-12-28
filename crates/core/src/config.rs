@@ -68,11 +68,20 @@ pub struct Config {
     pub trackpad: Trackpad,
     pub motion: bool,
     pub pause_video: bool,
-    /// Тема окон и программ (GTK и xfwm4), курсор и обои: `space`, `waves`,
-    /// `aurora` — свои, нарисованные программой, или путь к картинке.
+    /// Window theme, cursor and desktop wallpaper source.
     pub gtk_theme: String,
     pub cursor_theme: String,
     pub wallpaper: String,
+    pub wallpaper_play: bool,
+    pub wallpaper_external: bool,
+    pub wallpaper_smooth: bool,
+    pub wallpaper_resolution: String,
+    pub wallpaper_fps: u32,
+    pub wallpaper_decoder: String,
+    pub wallpaper_battery: bool,
+    pub wallpaper_lock: bool,
+    pub wallpaper_picture: String,
+    pub wallpaper_video: String,
     /// Масштаб для крупных экранов (HiDPI): сколько пикселей в точке.
     /// `None` — «auto»: по DPI системы (Xfce: Внешний вид → Шрифты → DPI).
     pub scale: Option<f32>,
@@ -165,6 +174,16 @@ impl Default for Config {
             gtk_theme: "Colloid-Dark".into(),
             cursor_theme: "Colloid-cursors".into(),
             wallpaper: "space".into(),
+            wallpaper_play: true,
+            wallpaper_external: true,
+            wallpaper_smooth: false,
+            wallpaper_resolution: "auto".into(),
+            wallpaper_fps: 0,
+            wallpaper_decoder: "auto".into(),
+            wallpaper_battery: false,
+            wallpaper_lock: true,
+            wallpaper_picture: String::new(),
+            wallpaper_video: String::new(),
             scale: None,
             png_icons: true,
             // Our own terminal (`mimshel terminal -e PROGRAM`) — the user's
@@ -379,6 +398,31 @@ impl Config {
         if let Some(v) = text("look", "wallpaper") {
             c.wallpaper = v;
         }
+        c.wallpaper_external = !crate::wallpaper::live(&c.wallpaper);
+        for (key, dest) in [
+            ("wallpaper_play", &mut c.wallpaper_play),
+            ("wallpaper_external", &mut c.wallpaper_external),
+            ("wallpaper_smooth", &mut c.wallpaper_smooth),
+            ("wallpaper_battery", &mut c.wallpaper_battery),
+            ("wallpaper_lock", &mut c.wallpaper_lock),
+        ] {
+            if let Some(value) = get("look", key).and_then(|i| i.as_bool()) {
+                *dest = value;
+            }
+        }
+        if let Some(size) = text("look", "wallpaper_resolution")
+            && crate::wallpaper::RESOLUTIONS.contains(&size.as_str())
+        {
+            c.wallpaper_resolution = size;
+        }
+        c.wallpaper_fps = num("look", "wallpaper_fps").unwrap_or(0);
+        if let Some(decoder) = text("look", "wallpaper_decoder")
+            && crate::wallpaper::DECODERS.contains(&decoder.as_str())
+        {
+            c.wallpaper_decoder = decoder;
+        }
+        c.wallpaper_picture = text("look", "wallpaper_picture").unwrap_or_default();
+        c.wallpaper_video = text("look", "wallpaper_video").unwrap_or_default();
         if let Some(v) = text("look", "icon_theme") {
             c.icon_theme = v;
         }
@@ -401,6 +445,14 @@ impl Config {
         }
         if let Some(v) = num("trackpad", "sensitivity") {
             c.trackpad.sensitivity = v;
+        }
+        c.trackpad.pinch_sensitivity =
+            num("trackpad", "pinch_sensitivity").unwrap_or(c.trackpad.sensitivity);
+        if let Some(items) = get("trackpad", "rules").and_then(|v| v.as_array())
+            && let Some(rules) =
+                crate::trackpad::Rules::parse(items.iter().filter_map(Value::as_str))
+        {
+            c.trackpad.rules = rules;
         }
         for g in Gesture::ALL {
             if let Some(action) = get("trackpad", &g.key()["trackpad.".len()..])
@@ -582,10 +634,11 @@ apps_panel = {p_apps}
 [trackpad]
 enabled = {gestures}
 sensitivity = {sensitivity}
+pinch_sensitivity = {pinch_sensitivity}
+rules = {rules}
 {bindings}
 [look]
-# Шрифт, тема значков, тема окон, курсор и обои (space, waves, aurora —
-# свои, нарисованные программой, или путь к картинке). Применить: mimshel apply look wallpaper
+# Font, icons, window theme, cursor and wallpaper. Apply with mimshel apply look wallpaper.
 font = {font}
 icon_theme = {theme}
 # Interface language: en, ru, zh, zh_TW or auto (default: en).
@@ -597,7 +650,18 @@ motion = {motion}
 pause_video = {pause_video}
 gtk_theme = {gtk_theme}
 cursor_theme = {cursor_theme}
+# space, waves, aurora, live:meteor, live:lagoon, live:fireflies or an absolute image/video path.
 wallpaper = {wallpaper}
+wallpaper_play = {wallpaper_play}
+wallpaper_external = {wallpaper_external}
+wallpaper_smooth = {wallpaper_smooth}
+wallpaper_resolution = {wallpaper_resolution}
+wallpaper_fps = {wallpaper_fps}
+wallpaper_decoder = {wallpaper_decoder}
+wallpaper_battery = {wallpaper_battery}
+wallpaper_lock = {wallpaper_lock}
+wallpaper_picture = {wallpaper_picture}
+wallpaper_video = {wallpaper_video}
 # Масштаб для крупных экранов: \"auto\" — по DPI системы, или число от 1 до 3
 # (1.5 — всё в полтора раза крупнее). Меняется командой mimshel set look.scale 1.5
 scale = {scale}
@@ -668,6 +732,8 @@ osc52 = {osc52}
             density = s(&self.density),
             gestures = self.trackpad.enabled,
             sensitivity = self.trackpad.sensitivity,
+            pinch_sensitivity = self.trackpad.pinch_sensitivity,
+            rules = list(&self.trackpad.rules.strings()),
             bindings = Gesture::ALL
                 .into_iter()
                 .map(|g| format!(
@@ -681,6 +747,16 @@ osc52 = {osc52}
             gtk_theme = s(&self.gtk_theme),
             cursor_theme = s(&self.cursor_theme),
             wallpaper = s(&self.wallpaper),
+            wallpaper_play = self.wallpaper_play,
+            wallpaper_external = self.wallpaper_external,
+            wallpaper_smooth = self.wallpaper_smooth,
+            wallpaper_resolution = s(&self.wallpaper_resolution),
+            wallpaper_fps = self.wallpaper_fps,
+            wallpaper_decoder = s(&self.wallpaper_decoder),
+            wallpaper_battery = self.wallpaper_battery,
+            wallpaper_lock = self.wallpaper_lock,
+            wallpaper_picture = s(&self.wallpaper_picture),
+            wallpaper_video = s(&self.wallpaper_video),
             scale = self
                 .scale
                 .map_or_else(|| s("auto"), |k| Value::from(f64::from(k)).to_string()),
@@ -798,6 +874,15 @@ pub fn set_value(text: &str, section: &str, key: &str, value: Value) -> Option<S
         root.insert(section, toml_edit::table());
     }
     let table = root.get_mut(section)?.as_table_like_mut()?;
+    // Old profiles used the swipe threshold for pinch too. Preserve that
+    // value the first time the user edits only the swipe slider.
+    if section == "trackpad" && key == "sensitivity" && !table.contains_key("pinch_sensitivity") {
+        let old = table
+            .get("sensitivity")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(50);
+        table.insert("pinch_sensitivity", toml_edit::value(old));
+    }
     match table.get_mut(key).and_then(|v| v.as_value_mut()) {
         // Пробелы и пояснение после значения остаются прежними.
         Some(old) => {
@@ -1067,6 +1152,8 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("folders.pinned", "absolute folder paths"),
     ("trackpad.enabled", "true, false"),
     ("trackpad.sensitivity", "0–100"),
+    ("trackpad.pinch_sensitivity", "0–100"),
+    ("trackpad.rules", "class:swipe:action, …"),
     ("trackpad.three_up", "gesture action"),
     ("trackpad.three_down", "gesture action"),
     ("trackpad.three_left", "gesture action"),
@@ -1081,6 +1168,19 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("look.accent", "blue, teal, violet, amber"),
     ("look.density", "regular, compact"),
     ("look.pause_video", "true, false"),
+    ("look.wallpaper_play", "true, false"),
+    ("look.wallpaper_external", "true, false"),
+    ("look.wallpaper_smooth", "true, false"),
+    (
+        "look.wallpaper_resolution",
+        "auto, 360p, 480p, 540p, 720p, 1080p, 1440p, 2160p, screen",
+    ),
+    ("look.wallpaper_fps", "1–60 кадров/с, 0 — автоматически"),
+    ("look.wallpaper_decoder", "auto, vaapi, nvdec, cpu"),
+    ("look.wallpaper_battery", "true, false"),
+    ("look.wallpaper_lock", "true, false"),
+    ("look.wallpaper_picture", "последняя картинка"),
+    ("look.wallpaper_video", "последнее видео"),
     ("look.motion", "true, false"),
     ("look.font", "название шрифта"),
     ("look.icon_theme", "тема иконок"),
@@ -1095,7 +1195,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("look.cursor_theme", "курсор, например Colloid-cursors"),
     (
         "look.wallpaper",
-        "обои: space, waves, aurora или путь к картинке",
+        "обои: space, waves, aurora, live:meteor, live:lagoon, live:fireflies или путь к картинке или видео",
     ),
     (
         "look.scale",
@@ -1195,11 +1295,21 @@ pub fn setting_value(key: &str, input: &str) -> Result<Value, String> {
                 Ok(Value::from(input))
             }
         }
+        "look.wallpaper_picture" | "look.wallpaper_video" => Ok(Value::from(input)),
+        "look.wallpaper_resolution" => words(&crate::wallpaper::RESOLUTIONS),
+        "look.wallpaper_decoder" => words(&crate::wallpaper::DECODERS),
         "look.appearance" => words(&["dark", "light"]),
         "look.accent" => words(&["blue", "teal", "violet", "amber"]),
         "look.density" => words(&["regular", "compact"]),
         _ if Gesture::ALL.iter().any(|g| g.key() == key) => words(&Action::ALL.map(Action::name)),
-        "trackpad.enabled" | "look.pause_video" | "look.motion" => match input {
+        "trackpad.enabled"
+        | "look.pause_video"
+        | "look.motion"
+        | "look.wallpaper_play"
+        | "look.wallpaper_external"
+        | "look.wallpaper_smooth"
+        | "look.wallpaper_battery"
+        | "look.wallpaper_lock" => match input {
             "true" => Ok(Value::from(true)),
             "false" => Ok(Value::from(false)),
             _ => Err("true / false".into()),
@@ -1230,6 +1340,18 @@ pub fn setting_value(key: &str, input: &str) -> Result<Value, String> {
         "apps.hide" | "apps.dgpu" | "apps.no_dgpu" | "menubar.hidden" => {
             Ok(Value::Array(comma_list(input).into_iter().collect()))
         }
+        "trackpad.rules" => {
+            let entries = if input.is_empty() {
+                vec![]
+            } else {
+                input.split(',').map(str::trim).collect()
+            };
+            let rules = crate::trackpad::Rules::parse(entries)
+                .ok_or("нужно класс:жест:действие, через запятую")?;
+            Ok(Value::Array(
+                rules.strings().iter().map(String::as_str).collect(),
+            ))
+        }
         "apps.rename" => {
             let mut table = toml_edit::InlineTable::new();
             for (app, name) in parse_renames(input) {
@@ -1238,7 +1360,12 @@ pub fn setting_value(key: &str, input: &str) -> Result<Value, String> {
             Ok(Value::InlineTable(table))
         }
         "apps.terminal" if !input.is_empty() => {
-            Ok(Value::Array(input.split_whitespace().collect()))
+            let args =
+                shlex::split(input).ok_or("незакрытые кавычки или незавершённое экранирование")?;
+            if args.first().is_none_or(|a| a.trim().is_empty()) || input.contains('\0') {
+                return Err("нужна команда терминала".into());
+            }
+            Ok(Value::Array(args.iter().map(String::as_str).collect()))
         }
         "terminal.osc52" => words(&["allow", "off"]),
         _ if SETTINGS.iter().any(|s| s.0 == key) => Err("пустое значение".into()),
@@ -1246,10 +1373,17 @@ pub fn setting_value(key: &str, input: &str) -> Result<Value, String> {
     }
 }
 
+/// Text for the one-line editor. Arguments are still executed directly,
+/// without shell expansion, substitution or evaluation.
+pub fn terminal_line(args: &[String]) -> String {
+    shlex::try_join(args.iter().map(String::as_str)).unwrap_or_default()
+}
+
 /// Разумные пределы размеров: защищают от огромных буферов отрисовки.
 fn number_range(key: &str) -> Option<(u32, u32)> {
     match key {
-        "trackpad.sensitivity" => Some((0, 100)),
+        "look.wallpaper_fps" => Some((0, 60)),
+        "trackpad.sensitivity" | "trackpad.pinch_sensitivity" => Some((0, 100)),
         "menubar.height" => Some((16, 128)),
         "dock.icon_size" | "apps_panel.icon_size" => Some((16, 256)),
         "dock.zoom" => Some((100, 300)),
@@ -1309,9 +1443,23 @@ pub fn toml_error(text: &str) -> Option<String> {
                 item.as_value().and_then(scale_value).is_some()
             } else if matches!(
                 key.as_str(),
-                "look.png_icons" | "look.motion" | "look.pause_video" | "trackpad.enabled"
+                "look.png_icons"
+                    | "look.motion"
+                    | "look.pause_video"
+                    | "trackpad.enabled"
+                    | "look.wallpaper_play"
+                    | "look.wallpaper_external"
+                    | "look.wallpaper_smooth"
+                    | "look.wallpaper_battery"
+                    | "look.wallpaper_lock"
             ) {
                 item.as_bool().is_some()
+            } else if key == "trackpad.rules" {
+                item.as_array().is_some_and(|a| {
+                    a.iter().all(|v| v.is_str())
+                        && crate::trackpad::Rules::parse(a.iter().filter_map(Value::as_str))
+                            .is_some()
+                })
             } else if key == "apps.rename" {
                 item.as_inline_table().is_some_and(|t| {
                     t.iter().all(|(app, name)| {
@@ -1432,6 +1580,29 @@ mod tests {
             Config::from_toml("[dock]\nicon_size = 4294967295").dock_icon,
             48
         );
+    }
+
+    #[test]
+    fn terminal_editor_round_trips_arguments_without_running_them() {
+        let args = [
+            "demo-term",
+            "--title",
+            "Project docs",
+            "",
+            "a'b",
+            r"c:\docs",
+            "α",
+            "$HOME",
+            "#tag",
+            "a\"b",
+        ];
+        let line = terminal_line(&args.map(String::from));
+        let value = setting_value("apps.terminal", &line).unwrap();
+        let text = set_value("", "apps", "terminal", value).unwrap();
+        assert_eq!(Config::from_toml(&text).terminal, args);
+        for bad in ["'' --title", "demo 'oops", "demo \\", "\0"] {
+            assert!(setting_value("apps.terminal", bad).is_err());
+        }
     }
 
     #[test]

@@ -17,6 +17,27 @@ pub const OLD_CLASS: &str = "Shell";
 /// Название для людей (уведомления, заголовки).
 pub const TITLE: &str = "Mimshel";
 
+thread_local! {
+    static PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Suppress lazy directory migrations throughout a synchronous CLI preview,
+/// including indirect lookups by the shortcut and GTK settings readers.
+pub fn preview<T>(work: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PREVIEW.set(self.0);
+        }
+    }
+    let _reset = Reset(PREVIEW.replace(true));
+    work()
+}
+
+pub fn previewing() -> bool {
+    PREVIEW.get()
+}
+
 /// The program's folder in `base` (`~/.config`, `~/.local/state`, …):
 /// `base/mimshel`. When it is not there yet and the former `base/shell` is,
 /// that one is renamed (once; with all settings, copies and icon places) —
@@ -25,6 +46,9 @@ pub fn dir_in(base: &Path) -> PathBuf {
     let new = base.join(APP);
     let old = base.join(OLD);
     if !new.exists() && old.is_dir() && !old.is_symlink() && was_ours(&old) {
+        if previewing() {
+            return old;
+        }
         let _ = std::fs::rename(&old, &new);
     }
     new
@@ -99,6 +123,8 @@ mod tests {
         assert!(base.join("shell/profile").exists() && !base.join("mimshel").exists());
         // With our settings in it, it is the old project's folder.
         std::fs::write(base.join("shell/config.toml"), "[look]\nscale = 1\n").unwrap();
+        assert_eq!(preview(|| preview(|| dir_in(&base))), base.join("shell"));
+        assert!(!base.join("mimshel").exists());
         let dir = dir_in(&base);
         assert_eq!(dir, base.join("mimshel"));
         assert_eq!(

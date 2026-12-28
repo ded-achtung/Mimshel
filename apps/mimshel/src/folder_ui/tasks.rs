@@ -1,8 +1,8 @@
 //! File reads run outside the X11 event loop. Never run a file to preview it.
 use super::*;
 use mimshel_core::i18n::{language_from_config, t};
+use mimshel_folder::view::RenameStep;
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
 
 pub(super) fn preview(path: &Path) -> Option<Preview> {
     use rustix::fs::{Mode, OFlags, open};
@@ -110,12 +110,9 @@ pub(super) fn pin(path: PathBuf, tx: Sender<Msg>) {
 pub struct Undo {
     current: PathBuf,
     original: String,
-    identity: (u64, u64, i64, i64),
+    identity: FileId,
 }
-fn identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
-    let m = path.symlink_metadata().ok()?;
-    Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
-}
+
 impl Undo {
     pub(super) fn record(before: &Path, after: &Path) -> Option<Self> {
         if before == after || before.parent() != after.parent() {
@@ -124,15 +121,100 @@ impl Undo {
         Some(Self {
             current: after.to_owned(),
             original: before.file_name()?.to_str()?.to_owned(),
-            identity: identity(after)?,
+            identity: FileId::read(after)?,
         })
     }
-    pub(super) fn run(self) -> std::result::Result<(), String> {
-        if identity(&self.current) != Some(self.identity) {
-            return Err(t(language_from_config(), "folder.undo_changed").into());
-        }
-        desktop_files::rename(&self.current, &self.original).map(|_| ())
+    pub(super) fn matches(&self, id: FileId) -> bool {
+        self.identity.same_object(id)
     }
+    pub(super) fn dir(&self) -> Option<&Path> {
+        self.current.parent()
+    }
+}
+
+pub(super) fn undo_group(undo: Vec<Undo>) -> std::result::Result<(), String> {
+    let steps = undo
+        .into_iter()
+        .rev()
+        .map(|u| RenameStep {
+            source: u.current,
+            identity: u.identity,
+            name: u.original,
+        })
+        .collect();
+    execute(steps).1.map_or(Ok(()), Err)
+}
+
+// Validate the whole group first. On a late failure keep just the completed
+// steps for explicit undo. Never roll back over a newly created original.
+pub(super) fn execute(steps: Vec<RenameStep>) -> (Vec<Undo>, Option<String>) {
+    let language = language_from_config();
+    let mut guards = Vec::with_capacity(steps.len());
+    let mut names = HashSet::new();
+    for step in &steps {
+        let Some(guard) = desktop_files::PendingRename::start(step.source.clone()) else {
+            return (Vec::new(), Some(desktop_files::changed_message().into()));
+        };
+        guards.push(guard);
+        if FileId::read(&step.source) != Some(step.identity) {
+            return (Vec::new(), Some(desktop_files::changed_message().into()));
+        }
+        let target = step.source.with_file_name(&step.name);
+        if !names.insert(target.clone())
+            || !matches!(target.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        {
+            return (
+                Vec::new(),
+                Some(t(language, "desktop.rename_exists").replace("{new}", &step.name)),
+            );
+        }
+    }
+    apply_checked(steps)
+}
+
+fn apply_checked(steps: Vec<RenameStep>) -> (Vec<Undo>, Option<String>) {
+    let total = steps.len();
+    let mut completed = Vec::new();
+    let mut failure = None;
+    // Renaming one hard link changes ctime for its siblings, too.
+    let mut current = HashMap::new();
+    for step in steps {
+        let id = current
+            .get(&step.identity)
+            .copied()
+            .unwrap_or(step.identity);
+        match desktop_files::rename_checked(&step.source, &step.name, Some(id)) {
+            Ok(after) => {
+                let Some(undo) = Undo::record(&step.source, &after).filter(|u| u.matches(id))
+                else {
+                    failure = Some(desktop_files::changed_message().to_owned());
+                    break;
+                };
+                current.insert(step.identity, undo.identity);
+                completed.push((step.identity, undo));
+            }
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    if total > 1
+        && let Some(message) = &mut failure
+    {
+        let progress = t(language_from_config(), "folder.batch_partial")
+            .replace("{done}", &completed.len().to_string())
+            .replace("{total}", &total.to_string());
+        *message = format!("{progress} {message}");
+    }
+    let undo = completed
+        .into_iter()
+        .map(|(before, mut undo)| {
+            undo.identity = current[&before];
+            undo
+        })
+        .collect();
+    (undo, failure)
 }
 
 #[cfg(test)]
@@ -165,6 +247,87 @@ mod tests {
         fs::write(&path, b"binary\0").unwrap();
         assert!(preview(&path).is_none());
     }
+    fn step(dir: &Path, old: &str, name: &str) -> RenameStep {
+        let source = dir.join(old);
+        RenameStep {
+            identity: FileId::read(&source).unwrap(),
+            source,
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn refuses_replaced_source_and_symlink_before_and_after_preflight() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for symlink in [false, true] {
+            let from = dir.join("from");
+            let saved = dir.join("saved");
+            fs::write(&from, "original").unwrap();
+            let id = FileId::read(&from).unwrap();
+            let plan = vec![step(dir, "from", "after")];
+            fs::rename(&from, &saved).unwrap();
+            if symlink {
+                std::os::unix::fs::symlink(&saved, &from).unwrap();
+            } else {
+                fs::write(&from, "replacement").unwrap();
+            }
+            assert!(execute(plan).1.is_some());
+            assert!(desktop_files::rename_checked(&from, "after", Some(id)).is_err());
+            assert!(!dir.join("after").exists());
+            assert_eq!(fs::read_to_string(&saved).unwrap(), "original");
+            assert!(from.symlink_metadata().is_ok());
+            fs::remove_file(from).unwrap();
+        }
+    }
+
+    #[test]
+    fn hard_links_share_the_new_identity_on_rename_and_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("a"), "same").unwrap();
+        fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+        let (undo, failure) = execute(vec![step(dir, "a", "1"), step(dir, "b", "2")]);
+        assert_eq!(failure, None);
+        assert_eq!(undo.len(), 2);
+        undo_group(undo).unwrap();
+        assert_eq!(
+            FileId::read(&dir.join("a")).unwrap(),
+            FileId::read(&dir.join("b")).unwrap()
+        );
+        assert_eq!(fs::read_to_string(dir.join("b")).unwrap(), "same");
+    }
+
+    #[test]
+    fn collision_before_and_during_batch_never_replaces_any_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for name in ["a", "b", "c"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let plan = || {
+            vec![
+                step(dir, "a", "1"),
+                step(dir, "b", "2"),
+                step(dir, "c", "3"),
+            ]
+        };
+        std::os::unix::fs::symlink("missing", dir.join("2")).unwrap();
+        let (undo, error) = execute(plan());
+        assert!(undo.is_empty() && error.is_some());
+        assert!(dir.join("a").exists());
+        // Simulate the same collision after the preflight barrier.
+        let (undo, error) = apply_checked(plan());
+        assert_eq!(undo.len(), 1);
+        assert!(error.is_some());
+        assert_eq!(fs::read_to_string(dir.join("1")).unwrap(), "a");
+        assert_eq!(fs::read_link(dir.join("2")).unwrap(), Path::new("missing"));
+        assert!(dir.join("b").exists() && dir.join("c").exists());
+        assert!(!dir.join("3").exists());
+        undo_group(undo).unwrap();
+        assert!(dir.join("a").exists());
+    }
+
     #[test]
     fn undo_refuses_a_replacement_or_collision() {
         let tmp = tempfile::tempdir().unwrap();
@@ -173,15 +336,15 @@ mod tests {
         fs::write(&b, "original").unwrap();
         let undo = Undo::record(&a, &b).unwrap();
         fs::write(&a, "other").unwrap();
-        assert!(undo.run().is_err());
+        assert!(undo_group(vec![undo]).is_err());
         assert_eq!(fs::read_to_string(&a).unwrap(), "other");
         fs::remove_file(&a).unwrap();
         let undo = Undo::record(&a, &b).unwrap();
         fs::rename(&b, tmp.path().join("c")).unwrap();
         fs::write(&b, "different").unwrap();
-        assert!(undo.run().is_err());
+        assert!(undo_group(vec![undo]).is_err());
         assert!(!a.exists());
-        Undo::record(&a, &b).unwrap().run().unwrap();
+        undo_group(vec![Undo::record(&a, &b).unwrap()]).unwrap();
         assert_eq!(fs::read_to_string(a).unwrap(), "different");
     }
 }

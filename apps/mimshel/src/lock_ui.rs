@@ -11,6 +11,7 @@
 use std::ffi::{CStr, CString};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,9 @@ use zeroize::Zeroizing;
 use mimshel_setup::lock::log;
 
 use crate::platform::{self, Display, Event, Key, KeyPress, Popup};
+
+mod video;
+use video::Video;
 
 /// Шаг громкости клавишами, как в строке меню.
 const VOLUME_STEP: &str = "5%";
@@ -80,14 +84,22 @@ fn locked_run() -> platform::Result<i32> {
     ui.grabbed = grabbed;
     ui.locked = locked;
     ui.redraw()?;
+    ui.playback()?;
 
     // 3. События — в отдельном потоке; основной цикл по таймауту обновляет
     //    часы, возвращает захват и гасит «Неверный пароль».
     let (tx, rx) = mpsc::channel();
+    // XDamage can describe a single frame with many rectangles. Only one
+    // notification needs to wait in front of keyboard and stacking events.
+    let frame_pending = Arc::new(AtomicBool::new(false));
     {
         let display = Arc::clone(&display);
+        let pending = Arc::clone(&frame_pending);
         std::thread::spawn(move || {
             while let Ok(ev) = display.next_event() {
+                if ev == Event::MovieFrame && pending.swap(true, Ordering::Relaxed) {
+                    continue;
+                }
                 if tx.send(ev).is_err() {
                     break;
                 }
@@ -102,8 +114,18 @@ fn locked_run() -> platform::Result<i32> {
         } else {
             TICK
         };
+        let wait = ui
+            .video
+            .as_ref()
+            .and_then(Video::deadline)
+            .map_or(wait, |next| {
+                wait.min(next.saturating_duration_since(Instant::now()))
+            });
         match rx.recv_timeout(wait) {
             Ok(ev) => {
+                if ev == Event::MovieFrame {
+                    frame_pending.store(false, Ordering::Relaxed);
+                }
                 if let Some(code) = ui.event(ev)? {
                     return Ok(code);
                 }
@@ -120,6 +142,7 @@ fn locked_run() -> platform::Result<i32> {
         if let Some(code) = ui.tick()? {
             return Ok(code);
         }
+        ui.playback()?;
     }
 }
 
@@ -132,6 +155,7 @@ struct LockUi<'a> {
     bg: Pixmap,
     /// Последний показанный кадр (для Expose).
     frame: Option<Pixmap>,
+    video: Option<Video>,
     /// The typed password: one buffer, wiped on drop. Allocated for
     /// `MAX_PASSWORD` chars up front so typing never reallocates (a
     /// reallocation would leave an unwiped copy behind).
@@ -147,6 +171,7 @@ struct LockUi<'a> {
     minute: u64,
     placeholder: String,
     last_regrab: Instant,
+    last_raise: Instant,
     /// Клавиатура и мышь сейчас у нас.
     grabbed: bool,
     /// Held once the screen is covered and the input is ours: a guard
@@ -170,6 +195,7 @@ impl<'a> LockUi<'a> {
     ) -> LockUi<'a> {
         let bg = background(&config.wallpaper, layout).unwrap_or(dark);
         let user = mimshel_setup::lock::user_name();
+        let video = Video::new(config, popup, layout);
         let mut ui = LockUi {
             display,
             popup,
@@ -177,6 +203,7 @@ impl<'a> LockUi<'a> {
             fonts: Fonts::new(&config.font),
             bg,
             frame: None,
+            video,
             password: Zeroizing::new(String::with_capacity(MAX_PASSWORD * 4)),
             phase: Phase::Idle,
             wrong_since: None,
@@ -188,6 +215,7 @@ impl<'a> LockUi<'a> {
             minute: u64::MAX,
             placeholder: config.lock_placeholder.clone(),
             last_regrab: Instant::now(),
+            last_raise: Instant::now(),
             grabbed: true,
             locked: None,
             checking: None,
@@ -196,6 +224,20 @@ impl<'a> LockUi<'a> {
         };
         ui.update_clock();
         ui
+    }
+
+    /// An unavailable decoder or compositor must never exit the lock loop.
+    fn playback(&mut self) -> platform::Result<()> {
+        let Some(video) = &mut self.video else {
+            return Ok(());
+        };
+        let secured = self.grabbed && self.locked.is_some();
+        match video::attempt(|| video.tick(&self.display, &self.wallpaper, secured)) {
+            Some(false) => return Ok(()),
+            Some(true) => {}
+            None => self.video = None,
+        }
+        self.redraw()
     }
 
     /// Кадр из текущего состояния → в окно.
@@ -208,6 +250,25 @@ impl<'a> LockUi<'a> {
             phase: self.phase,
             message: &self.message,
         };
+        if let Some(video) = &mut self.video
+            && video.showing()
+        {
+            if video::attempt(|| {
+                video.controls(
+                    &self.display,
+                    &self.layout,
+                    &self.user,
+                    &state,
+                    &mut self.fonts,
+                )
+            })
+            .is_some()
+            {
+                self.frame = None;
+                return Ok(());
+            }
+            self.video = None;
+        }
         let Some(frame) = mimshel_lock::frame(&self.layout, &self.bg, &state, &mut self.fonts)
         else {
             return Ok(());
@@ -222,9 +283,17 @@ impl<'a> LockUi<'a> {
         let me = self.popup.id();
         match ev {
             Event::Key(k) => self.key(k),
+            Event::MovieFrame => {
+                if let Some(video) = &mut self.video {
+                    video.movie_frame();
+                }
+                Ok(None)
+            }
             Event::Expose { .. } => {
                 if let Some(frame) = &self.frame {
                     self.popup.present(&self.display, frame)?;
+                } else if let Some(video) = &mut self.video {
+                    video.expose();
                 }
                 Ok(None)
             }
@@ -258,6 +327,9 @@ impl<'a> LockUi<'a> {
         self.popup.present(&self.display, &dark)?;
         self.popup.raise(&self.display)?;
         self.layout = layout;
+        if let Some(video) = &mut self.video {
+            video.resize(&layout);
+        }
         self.bg = background(&self.wallpaper, &self.layout).unwrap_or(dark);
         self.redraw()
     }
@@ -408,8 +480,11 @@ impl<'a> LockUi<'a> {
         if redraw {
             self.redraw()?;
         }
-        // На всякий случай — наверх и каждый шаг, не только по событиям.
-        self.popup.raise(&self.display)?;
+        // Keep the periodic raise independent of the movie frame rate.
+        if self.last_raise.elapsed() >= TICK {
+            self.popup.raise(&self.display)?;
+            self.last_raise = Instant::now();
+        }
         // Захват мог снять другой процесс: вернуть себе. Не выходит — НЕ
         // уходить (окно ушло бы с экрана, и стол открылся бы до перезапуска),
         // а держать экран закрытым и пробовать каждый шаг.
@@ -425,6 +500,9 @@ impl<'a> LockUi<'a> {
             }
             self.grabbed = now;
             self.announce_locked();
+            if let Some(video) = &mut self.video {
+                video.check_power(&self.display);
+            }
         }
         Ok(None)
     }
@@ -598,8 +676,14 @@ fn volume(args: &[&str]) {
 /// Фон экрана блокировки под этот размер (обои, аватар, имя, поле).
 fn background(wallpaper: &str, layout: &Layout) -> Option<Pixmap> {
     let (w, h) = (u32::try_from(layout.w).ok()?, u32::try_from(layout.h).ok()?);
-    mimshel_setup::lock::background(wallpaper, layout.w, layout.h)
-        .and_then(|path| mimshel_icons::render_file(&path, w, h, mimshel_icons::Fit::Cover))
+    let path = mimshel_setup::lock::background(wallpaper, layout.w, layout.h)?;
+    let mut image = mimshel_icons::render_file(&path, w, h, mimshel_icons::Fit::Cover)?;
+    // Even an older cached PNG or a poster with an alpha channel must be
+    // opaque. Pixels are premultiplied, so this composites over black.
+    for pixel in image.data_mut().as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    Some(image)
 }
 
 /// Ровный тёмный кадр — закрыть экран, пока грузится остальное.

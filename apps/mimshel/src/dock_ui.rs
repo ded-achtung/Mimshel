@@ -4,13 +4,13 @@
 
 use inotify::{Inotify, WatchMask};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use mimshel_apps::App;
-use mimshel_core::config::{Config, DockHide, set_dgpu_apps, set_dock_apps};
+use mimshel_core::config::{Config, DockHide};
 use mimshel_dock::{
     Action, Dock, Look, Menu, MenuCommand, MenuResult, POOF, Preview, PreviewCard, Rect, THUMB_H,
     THUMB_W, poof_image, should_hide, thumbnail,
@@ -18,7 +18,7 @@ use mimshel_dock::{
 use mimshel_icons::Icons;
 use mimshel_text::Fonts;
 
-use crate::platform::{Display, Event, Panel, Popup, Property};
+use crate::platform::{Display, Event, Key, Panel, Popup, Property};
 use crate::ui::{Msg, Result};
 
 /// Насколько сдвинуть мышь с нажатой кнопкой, чтобы клик стал перетаскиванием.
@@ -30,6 +30,7 @@ const PREVIEW_DELAY: Duration = Duration::from_millis(500);
 const PREVIEW_CLOSE: Duration = Duration::from_millis(300);
 
 pub struct DockUi {
+    config_io: crate::config_io::Queue,
     window: Panel,
     dock: Dock,
     hide: DockHide,
@@ -46,6 +47,7 @@ pub struct DockUi {
     preview_due: Option<Instant>,
     /// Нужно перерисовать (рисуем в [`DockUi::flush`], один раз на пачку событий).
     dirty: bool,
+    icons_dirty: bool,
     /// The dock waits for a new window to draw before sliding away (see
     /// `update_hide`); look again at this time if it never draws.
     recheck_at: Option<Instant>,
@@ -55,7 +57,8 @@ pub struct DockUi {
     menu_dirty: bool,
     /// Левая кнопка нажата на значке: какой и где (координаты окна дока).
     /// Отпустили на месте — клик, повели — перетаскивание.
-    press: Option<(usize, f32, f32)>,
+    press: Option<(String, f32, f32)>,
+    drag_keyboard: bool,
     /// Окно со значком, который едет за мышью, и где мышь (координаты окна дока).
     drag_popup: Popup,
     drag_at: (f32, f32),
@@ -83,15 +86,18 @@ pub struct DockUi {
 }
 
 impl DockUi {
-    pub fn new(d: &Display, config: &Config, apps: Vec<App>, tx: Sender<Msg>) -> Result<DockUi> {
+    pub fn new(
+        d: &Display,
+        config: &Config,
+        apps: Vec<App>,
+        tx: Sender<Msg>,
+        config_io: crate::config_io::Queue,
+    ) -> Result<DockUi> {
         let area = d.primary_area();
-        let look = Look {
-            icon: config.dock_icon,
-            zoom: config.dock_zoom.map_or(1.0, |p| p as f32 / 100.0),
-            hide: config.dock_hide,
-        };
+        let look = Look::from_config(config);
         d.watch_desktop()?;
         let mut ui = DockUi {
+            config_io,
             window: d.create_panel("dock")?,
             dock: Dock::new(look, apps, config.dock_apps.clone(), area.2),
             hide: config.dock_hide,
@@ -101,11 +107,13 @@ impl DockUi {
             interval: d.animation_interval(),
             preview_due: None,
             dirty: true,
+            icons_dirty: true,
             recheck_at: None,
             menu: None,
             menu_popup: d.create_popup("dock-menu")?,
             menu_dirty: false,
             press: None,
+            drag_keyboard: false,
             drag_popup: d.create_popup("dock-drag")?,
             drag_at: (0.0, 0.0),
             drag_dirty: false,
@@ -133,7 +141,7 @@ impl DockUi {
         d.watch_new_windows()?;
         ui.place(d)?;
         ui.window.show(d)?;
-        ui.refresh_windows(d, None);
+        ui.refresh_windows(d, None)?;
         Ok(ui)
     }
 
@@ -158,14 +166,34 @@ impl DockUi {
         self.dirty = true;
     }
 
-    pub fn set_apps(&mut self, d: &Display, apps: Vec<App>) {
+    pub fn sync_config(&mut self, d: &Display, config: &Config) -> Result<()> {
+        self.terminal = crate::ui::terminal_command(config);
+        if self.dock.sync_config(config) {
+            self.close_popups(d)?;
+            self.hide = config.dock_hide;
+            self.dirty = true;
+            self.place(d)?;
+            self.update_hide(d);
+        }
+        Ok(())
+    }
+
+    pub fn set_apps(&mut self, d: &Display, apps: Vec<App>) -> Result<()> {
         self.dock.set_apps(apps);
-        self.refresh_windows(d, None);
+        self.refresh_windows(d, None)?;
         self.dirty = true;
+        Ok(())
     }
 
     /// Корзина стала полной или пустой — другая иконка (и пункт «Очистить»).
     pub fn set_trash(&mut self, d: &Display, full: bool) -> Result<()> {
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.key == mimshel_dock::TRASH)
+        {
+            self.close_menu(d)?;
+        }
         self.dock.set_trash(full);
         self.place(d)?;
         self.dirty = true;
@@ -190,8 +218,7 @@ impl DockUi {
             | Event::Expose { window } => {
                 window == own || window == self.menu_popup.id() || window == self.preview_popup.id()
             }
-            // Клавиатура у дока, только пока открыто меню.
-            Event::Key(_) => self.menu.is_some(),
+            Event::Key(_) => self.menu.is_some() || self.drag_keyboard,
             Event::Property { window, .. } | Event::Configure { window } => {
                 d.is_screen(window) || self.watched.contains(&window)
             }
@@ -218,7 +245,7 @@ impl DockUi {
         | Event::Expose { window } = ev
         {
             if window == self.preview_popup.id() {
-                return self.preview_event(d, ev);
+                return self.preview_event(d, fonts, ev);
             }
             // Запоздалые события уже закрытого меню.
             if window == self.menu_popup.id() {
@@ -226,18 +253,32 @@ impl DockUi {
             }
         }
         match ev {
+            Event::Key(k) if self.drag_keyboard => {
+                if k.key == Key::Escape {
+                    self.cancel_press(d)?;
+                }
+                return Ok(());
+            }
             // Кнопка нажата на значке — может, это начало перетаскивания.
             Event::Motion { x, y, .. } if self.press.is_some() => {
-                self.press_motion(d, f32::from(x), f32::from(y));
+                self.press_motion(d, f32::from(x), f32::from(y))?;
             }
             Event::Motion { x, y, .. } | Event::Enter { x, y, .. } => {
+                let old = self.dock.pointer();
                 self.dock.set_pointer(Some(f32::from(x)));
-                self.update_hide(d);
+                if old.is_none() {
+                    self.update_hide(d);
+                }
                 let key = self
                     .dock
                     .item_at(f32::from(x), f32::from(y))
                     .map(|i| self.dock.items()[i].key.clone());
                 self.set_hover(key, now);
+                // Y affects hover timers but only X affects the drawn layout.
+                // Keep any pending redraw from an expose, preview or animation.
+                if old == self.dock.pointer() {
+                    return Ok(());
+                }
             }
             // Пока кнопка нажата, мышь может уйти с дока — это не «ушла».
             Event::Leave { .. } if self.press.is_some() => return Ok(()),
@@ -246,17 +287,23 @@ impl DockUi {
                 self.update_hide(d);
                 self.set_hover(None, now);
             }
+            Event::Button { .. } if self.press.is_some() => return Ok(()),
             Event::Button { x, y, button, .. } => {
                 let (x, y) = (f32::from(x), f32::from(y));
                 // Любой клик по доку убирает миниатюры.
                 self.close_preview(d)?;
                 self.preview_blocked = true;
+                if self.dock.scroll(x, y, button) {
+                    self.set_hover(None, now);
+                    self.dirty = true;
+                    return Ok(());
+                }
                 let Some(i) = self.dock.item_at(x, y) else {
                     return Ok(());
                 };
                 match button {
                     // Левая — решим при отпускании: клик или перетаскивание.
-                    1 => self.press = Some((i, x, y)),
+                    1 => self.press = Some((self.dock.items()[i].key.clone(), x, y)),
                     3 => self.open_menu(d, fonts, i)?,
                     _ => {
                         let action = self.dock.click(i, button, now);
@@ -268,7 +315,12 @@ impl DockUi {
                 x, y, button: 1, ..
             } => {
                 let (x, y) = (f32::from(x), f32::from(y));
-                let press = self.press.take();
+                let Some((key, ..)) = self.press.take() else {
+                    // Release after Escape or after the pressed item vanished.
+                    return Ok(());
+                };
+                self.release_drag_keyboard(d)?;
+                self.drag_dirty = false;
                 if self.dock.dragging() {
                     self.dock.drag_to(x, y);
                     // Убрали из дока — на месте значка «облачко» (в том же окне).
@@ -281,8 +333,8 @@ impl DockUi {
                     let action = self.dock.drop_drag();
                     self.perform(d, action)?;
                     self.sync_pointer(d);
-                } else if let Some((i, ..)) = press
-                    && self.dock.item_at(x, y) == Some(i)
+                } else if let Some(i) = self.dock.item_at(x, y)
+                    && self.dock.items()[i].key == key
                 {
                     let action = self.dock.click(i, 1, now);
                     self.perform(d, action)?;
@@ -292,6 +344,7 @@ impl DockUi {
             // A new window drew for the first time: it may slide the dock away now.
             Event::Drawn { .. } => self.update_hide(d),
             Event::Configure { window } if d.is_screen(window) => {
+                self.close_popups(d)?;
                 self.area = d.primary_area();
                 self.interval = d.animation_interval();
                 self.dock.set_screen_width(self.area.2);
@@ -310,7 +363,7 @@ impl DockUi {
                 Property::ClientList => {
                     // Окна поменялись — миниатюры устарели (откроются заново).
                     self.close_preview(d)?;
-                    self.refresh_windows(d, None)
+                    self.refresh_windows(d, None)?
                 }
                 // Programs retitle their windows all the time (a terminal
                 // with a spinner: every second). Matching windows to apps
@@ -325,7 +378,13 @@ impl DockUi {
                         return Ok(());
                     }
                 }
-                Property::State | Property::Class => self.refresh_windows(d, Some(window)),
+                Property::State | Property::Class => self.refresh_windows(d, Some(window))?,
+                Property::Icon => {
+                    if !self.dock.invalidate_icon(window) {
+                        return Ok(());
+                    }
+                    self.icons_dirty = true;
+                }
                 Property::ActiveWindow => {
                     self.dock.set_active(d.active_window());
                     self.update_hide(d);
@@ -357,7 +416,7 @@ impl DockUi {
     }
 
     /// События окна миниатюр.
-    fn preview_event(&mut self, d: &Display, ev: Event) -> Result<()> {
+    fn preview_event(&mut self, d: &Display, fonts: &mut Fonts, ev: Event) -> Result<()> {
         let Some(preview) = &mut self.preview else {
             return Ok(());
         };
@@ -378,7 +437,13 @@ impl DockUi {
             Event::Button {
                 x, y, button: 1, ..
             } => {
-                if let Some(i) = preview.card_at(f32::from(x), f32::from(y)) {
+                if preview.more_at(f32::from(x), f32::from(y)) {
+                    if let Some(index) = self.dock.items().iter().position(|i| i.key == preview.key)
+                    {
+                        self.preview_blocked = true;
+                        self.open_menu(d, fonts, index)?;
+                    }
+                } else if let Some(i) = preview.card_at(f32::from(x), f32::from(y)) {
                     let w = preview.cards[i].window;
                     self.close_preview(d)?;
                     self.preview_blocked = true;
@@ -463,6 +528,7 @@ impl DockUi {
             .and_then(|a| a.icon.as_deref())
             .and_then(|n| icons.get(n, 64))
             .cloned();
+        let sources = d.preview_sources(&windows);
         let cards = windows
             .iter()
             .map(|&w| PreviewCard {
@@ -473,9 +539,11 @@ impl DockUi {
                     .map(|i| i.title.clone())
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| item.name.clone()),
-                // Свёрнутое окно не нарисовано — вместо снимка иконка.
-                image: d
-                    .capture_window(w)
+                // Unmapped or obscured windows may have no readable pixels.
+                image: sources
+                    .contains(&w)
+                    .then(|| d.capture_window(w))
+                    .flatten()
                     // Миниатюра — в пикселях экрана (при масштабе крупнее).
                     .map(|p| thumbnail(&p, d.px(THUMB_W), d.px(THUMB_H)))
                     .or_else(|| app_icon.clone())
@@ -484,6 +552,7 @@ impl DockUi {
             .collect();
         let preview = Preview {
             key: key.to_string(),
+            more: self.dock.more_windows(item.windows.len() - windows.len()),
             cards,
             hover: None,
         };
@@ -514,17 +583,49 @@ impl DockUi {
         Ok(())
     }
 
+    fn release_drag_keyboard(&mut self, d: &Display) -> Result<()> {
+        if std::mem::take(&mut self.drag_keyboard) {
+            self.window.drag_keyboard(d, false)?;
+        }
+        Ok(())
+    }
+
+    fn cancel_press(&mut self, d: &Display) -> Result<()> {
+        if self.press.take().is_none() {
+            return Ok(());
+        }
+        self.dock.cancel_drag();
+        self.release_drag_keyboard(d)?;
+        self.drag_dirty = false;
+        self.drag_popup.hide_passive(d)?;
+        self.set_hover(None, Instant::now());
+        self.sync_pointer(d);
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Мышь движется с нажатой на значке кнопкой.
-    fn press_motion(&mut self, d: &Display, x: f32, y: f32) {
-        let Some((i, px, py)) = self.press else {
-            return;
+    fn press_motion(&mut self, d: &Display, x: f32, y: f32) -> Result<()> {
+        let Some((key, px, py)) = &self.press else {
+            return Ok(());
         };
         if !self.dock.dragging() {
             if (x - px).abs() + (y - py).abs() < DRAG_START {
                 self.dock.set_pointer(Some(x));
-                return;
+                return Ok(());
             }
+            let Some(i) = self.dock.items().iter().position(|item| item.key == *key) else {
+                return self.cancel_press(d);
+            };
             self.dock.start_drag(i, x, y);
+            if !self.dock.dragging() {
+                return Ok(());
+            }
+            if !self.window.drag_keyboard(d, true)? {
+                return self.cancel_press(d);
+            }
+            self.drag_keyboard = true;
+            self.poof = None;
         }
         self.dock.drag_to(x, y);
         // Утащили прочь — увеличение под мышью ни к чему.
@@ -532,6 +633,7 @@ impl DockUi {
         self.update_hide(d);
         self.drag_at = (x, y);
         self.drag_dirty = true;
+        Ok(())
     }
 
     /// События, пока открыто меню значка.
@@ -548,9 +650,20 @@ impl DockUi {
                     MenuResult::Nothing
                 }
             }
-            Event::Button { window, x, y, .. } if window == popup => {
-                menu.click(f32::from(x), f32::from(y))
-            }
+            Event::Button {
+                window,
+                x,
+                y,
+                button: 1,
+            } if window == popup => menu.click(f32::from(x), f32::from(y)),
+            // В X11 прокрутка тоже приходит как нажатие кнопки.
+            Event::Button {
+                window, button: 4, ..
+            } if window == popup => menu.scroll_by(-1),
+            Event::Button {
+                window, button: 5, ..
+            } if window == popup => menu.scroll_by(1),
+            Event::Button { window, .. } if window == popup => MenuResult::Nothing,
             // Правый клик по другому значку — его меню, как на Mac.
             Event::Button {
                 x, y, button: 3, ..
@@ -596,6 +709,14 @@ impl DockUi {
         ) else {
             return Ok(());
         };
+        let room = self.window_origin().1 + icon_top - self.area.1 as f32 - 10.0;
+        let max_h = room.max(180.0).min(self.area.3 as f32);
+        let count = menu
+            .entries
+            .iter()
+            .take_while(|entry| matches!(entry.command, MenuCommand::Activate(_)))
+            .count();
+        menu.scroll_prefix(count, max_h);
         let (w, h) = menu.measure(fonts);
         let (x, y) = self.above_icon(cx, icon_top, (w, h));
         self.menu_popup
@@ -609,6 +730,7 @@ impl DockUi {
 
     /// Закрыть меню и миниатюры (если открыты): например, перед открытием «Поиска».
     pub fn close_popups(&mut self, d: &Display) -> Result<()> {
+        self.cancel_press(d)?;
         self.close_preview(d)?;
         self.preview_blocked = true;
         self.close_menu(d)
@@ -666,27 +788,15 @@ impl DockUi {
             Action::OpenTrash => trash_call("DisplayTrash"),
             Action::EmptyTrash => trash_call("EmptyTrash"),
             Action::ToggleDgpu { app_id, prefers } => {
-                let config = crate::ui::load_config();
-                let (yes, no) = config.toggled_dgpu(&app_id, prefers);
-                if let Some(path) = crate::ui::config_path()
-                    && let Err(e) = save_dgpu(&path, &yes, &no)
-                {
-                    eprintln!(
-                        "Не удалось сохранить выбор видеокарты в {}: {e}",
-                        path.display()
-                    );
-                }
-                self.dock.set_dgpu(Some((yes, no)));
+                self.config_io
+                    .submit(crate::config_io::Change::Gpu(app_id, prefers));
             }
             Action::Pinned(list) => {
                 // Полоса стала шире или уже — обновить резерв места и скрытие.
                 self.place(d)?;
                 self.update_hide(d);
-                if let Some(path) = crate::ui::config_path()
-                    && let Err(e) = save_pinned(&path, &list)
-                {
-                    eprintln!("Не удалось сохранить значки дока в {}: {e}", path.display());
-                }
+                self.config_io
+                    .submit(crate::config_io::Change::Pinned(list));
             }
         }
         Ok(())
@@ -803,7 +913,7 @@ impl DockUi {
     /// Перечитать окна программ.
     /// Re-read the window list; `changed` — a window whose title, state or
     /// class changed and must be read again (new windows always are).
-    fn refresh_windows(&mut self, d: &Display, changed: Option<u32>) {
+    fn refresh_windows(&mut self, d: &Display, changed: Option<u32>) -> Result<()> {
         // Our managed dock window is also in the list: skip it so watching
         // program windows does not disturb its own pointer events.
         let own = self.window.id();
@@ -834,13 +944,25 @@ impl DockUi {
             }
         }
         self.dock.set_windows(infos);
-        for w in self.dock.windows_without_icon() {
-            if let Some(icon) = d.window_icon(w, self.dock.max_icon()) {
-                self.dock.set_window_icon(w, icon);
-            }
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|m| !self.dock.menu_current(m))
+        {
+            self.close_menu(d)?;
         }
+        if (self.drag_keyboard && !self.dock.dragging())
+            || self
+                .press
+                .as_ref()
+                .is_some_and(|(key, ..)| !self.dock.items().iter().any(|item| item.key == *key))
+        {
+            self.cancel_press(d)?;
+        }
+        self.icons_dirty = true;
         self.dock.set_active(d.active_window());
         self.update_hide(d);
+        Ok(())
     }
 
     /// Прятать или показывать — по режиму, активному окну и указателю.
@@ -853,20 +975,22 @@ impl DockUi {
             y: bar.y + ay,
             ..bar
         };
-        let active = self.dock.active().and_then(|w| {
-            let info = self.dock.window(w)?;
-            if info.minimized {
-                return None;
-            }
-            let (x, y, ww, hh) = d.window_frame(w)?;
-            Some((Rect { x, y, w: ww, h: hh }, info.maximized))
-        });
+        let active = self
+            .dock
+            .active()
+            .and_then(|w| self.dock.window(w))
+            .filter(|info| !info.minimized);
+        let maximized = active.is_some_and(|info| info.maximized);
+        let frame = active
+            .filter(|_| self.hide == DockHide::Smart)
+            .and_then(|info| d.window_frame(info.id))
+            .map(|(x, y, w, h)| Rect { x, y, w, h });
         // Пока тащат значок или открыто меню или миниатюры, док не прячется.
         let busy = self.dock.pointer().is_some()
             || self.dock.dragging()
             || self.menu.is_some()
             || self.preview.is_some();
-        let hide = should_hide(self.hide, bar, active, busy);
+        let hide = should_hide(self.hide, bar, frame, maximized, busy);
         // Sliding away under a window that has not drawn yet left frozen
         // copies of the dock in it: wait for its first drawing.
         if hide && let Some(left) = self.frozen(d) {
@@ -933,6 +1057,15 @@ impl DockUi {
     }
 
     fn redraw(&mut self, d: &Display, fonts: &mut Fonts, icons: &mut Icons) -> Result<()> {
+        if std::mem::take(&mut self.icons_dirty) {
+            let size = self.dock.max_icon();
+            for w in self
+                .dock
+                .windows_without_icon(|name| icons.get(name, size).is_some())
+            {
+                self.dock.set_window_icon(w, d.window_icon(w, size));
+            }
+        }
         let now = Instant::now();
         let frame = self.dock.render(fonts, icons, now);
         let t1 = Instant::now();
@@ -1087,31 +1220,6 @@ fn painted_columns(pm: &tiny_skia::Pixmap) -> Option<(u32, u32)> {
         }
     }
     (x0 < x1).then_some((x0 as u32, x1 as u32))
-}
-
-/// Записать списки `[apps] dgpu` и `no_dgpu`; остальное в файле не меняется.
-fn save_dgpu(path: &Path, yes: &[String], no: &[String]) -> std::io::Result<()> {
-    crate::ui::config_store(path.to_path_buf()).edit(|text| {
-        set_dgpu_apps(text, yes, no).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "в файле ошибка, исправьте её — тогда выбор сохранится",
-            )
-        })
-    })
-}
-
-/// Записать закреплённые значки в `[dock] apps` файла настроек; остальное
-/// в файле не меняется.
-fn save_pinned(path: &Path, apps: &[String]) -> std::io::Result<()> {
-    crate::ui::config_store(path.to_path_buf()).edit(|text| {
-        set_dock_apps(text, apps).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "в файле ошибка, исправьте её — тогда значки сохранятся",
-            )
-        })
-    })
 }
 
 #[cfg(test)]

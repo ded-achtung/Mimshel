@@ -1,6 +1,6 @@
-//! A local test surface. Only ordinary pointer events delivered to the settings
-//! window participate. No subscription to other windows or persistent history.
+//! Only the latest gesture summary and local pointer counters are kept.
 use super::*;
+use mimshel_core::trackpad::{Outcome, Sample};
 
 #[derive(Default)]
 pub(super) struct Counters {
@@ -8,9 +8,91 @@ pub(super) struct Counters {
     down: [Option<Instant>; 3],
     scroll: [u32; 4],
     last: Option<Duration>,
+    sample: Option<Sample>,
 }
 
 impl SettingsView {
+    pub fn gesture_test(&self) -> Option<(u32, u32)> {
+        if self.page_id() != "trackpad" || self.pad.tab != TEST || self.finding {
+            return None;
+        }
+        let swipe = self.value("trackpad.sensitivity").parse().unwrap_or(50);
+        Some((
+            swipe,
+            self.value("trackpad.pinch_sensitivity")
+                .parse()
+                .unwrap_or(swipe),
+        ))
+    }
+
+    pub fn test_gesture(&mut self, sample: Sample) -> Action {
+        if self.gesture_test().is_none() {
+            return Action::Nothing;
+        }
+        self.pad.test.sample = Some(sample);
+        self.pad.started = theme().motion.then(Instant::now);
+        self.pad.progress = if self.pad.started.is_some() { 0. } else { 0.65 };
+        self.page_drawn = None;
+        Action::Redraw
+    }
+
+    fn draw_sample(&mut self, pm: &mut Canvas, fonts: &mut Fonts, y: f32, w: f32) {
+        let s = self.pad.test.sample;
+        let (heading, explain) = match s {
+            Some(result) => (
+                result.direction.map_or("trackpad.sample", Gesture::key),
+                match result.outcome {
+                    Outcome::Detected => "trackpad.detected",
+                    Outcome::Short => "trackpad.short",
+                    Outcome::Diagonal => "trackpad.diagonal",
+                    Outcome::Cancelled => "trackpad.cancelled",
+                    Outcome::Unsupported => "trackpad.unsupported",
+                },
+            ),
+            None if !self.env.trackpad => ("trackpad.sample", "trackpad.unavailable"),
+            None => ("trackpad.try_swipe", "trackpad.no_action"),
+        };
+        fill(pm, (PAD, y, w, 82.), appearance::card(), 14.);
+        let offset = if let Some(g) = s.and_then(|sample| sample.direction) {
+            draw_surface(pm, PAD + 65., y + 40., 106., Some(g), self.pad.progress);
+            136.
+        } else {
+            16.
+        };
+        let room = w - offset - 16.;
+        let left = PAD + offset;
+        self.texts.draw(
+            fonts,
+            pm,
+            t(self.lang, heading),
+            &header_style(),
+            left,
+            y + 11.,
+            Some(room),
+        );
+        self.texts.draw(
+            fonts,
+            pm,
+            t(self.lang, explain),
+            &small_style(),
+            left,
+            y + 35.,
+            Some(room),
+        );
+        fill(pm, (left, y + 62., room, 5.), theme().line(), 2.5);
+        if let Some(s) = s {
+            let progress = (s.amount as f32 / s.threshold.max(1) as f32).min(1.);
+            if progress > 0. {
+                fill(
+                    pm,
+                    (left, y + 62., room * progress, 5.),
+                    theme().accent,
+                    2.5,
+                );
+            }
+        }
+    }
+
     pub fn pointer_down(&mut self, x: f32, y: f32, button: u8, at: Instant) -> Action {
         if self.pad.tab == TEST
             && self.page_id() == "trackpad"
@@ -36,6 +118,15 @@ impl SettingsView {
             }
             self.page_drawn = None;
             return Action::Redraw;
+        }
+        if button == 3
+            && self.confirm.is_none()
+            && self.editing.is_none()
+            && self.open.is_none()
+            && self.history.preview.is_empty()
+            && let Some(Hit::Control(i) | Hit::Number(i) | Hit::Inline(i, _)) = self.hit(x, y)
+        {
+            return self.pin(i);
         }
         match button {
             1 => self.press(x, y),
@@ -68,7 +159,10 @@ impl SettingsView {
 
     pub(super) fn draw_pad_test(&mut self, pm: &mut Canvas, fonts: &mut Fonts, y: f32) -> f32 {
         let w = pm.width() as f32 - 2. * PAD;
-        let h = (pm.height() as f32 - TITLE_H - 46. - 86.).clamp(244., 328.);
+        self.draw_sample(pm, fonts, y, w);
+        let y = y + 92.;
+        let h = (pm.height() as f32 - TITLE_H - 46. - 92. - 70.).clamp(174., 310.);
+        let compact = h < 226.;
         let rect = (PAD, y, w, h);
         let counts = &self.pad.test;
         let active = self.hover == Some(Hit::PadTest);
@@ -105,18 +199,18 @@ impl SettingsView {
             pm,
             t(self.lang, "trackpad.test_title"),
             style(16., theme().text(), 600),
-            (PAD + 8., y + 32., w - 16.),
+            (PAD + 8., y + if compact { 19. } else { 32. }, w - 16.),
         );
         centered(
             pm,
             t(self.lang, "trackpad.test_hint"),
             small_style(),
-            (PAD + 8., y + 56., w - 16.),
+            (PAD + 8., y + if compact { 40. } else { 56. }, w - 16.),
         );
 
         let width = (w - 52.) / 3.;
-        let top = y + 79.;
-        let height = h - 164.;
+        let top = y + if compact { 57. } else { 79. };
+        let height = h - if compact { 101. } else { 153. };
         for (i, key) in [
             "trackpad.test_left",
             "trackpad.test_middle",
@@ -166,7 +260,7 @@ impl SettingsView {
                 (x, top + height * 0.65, width),
             );
         }
-        let row = y + h - 40.;
+        let row = y + h - if compact { 22. } else { 37. };
         let col = (w - 32.) / 5.;
         centered(
             pm,
@@ -232,6 +326,31 @@ mod tests {
     use super::*;
     use crate::view::tests::{at, drawn, view};
 
+    #[test]
+    fn gesture_results_are_local_and_disappear_on_exit() {
+        let mut v = view();
+        v.show_page("trackpad");
+        let s = Sample {
+            direction: Some(Gesture::FourDown),
+            fingers: 4,
+            amount: 84,
+            threshold: 58,
+            outcome: Outcome::Detected,
+        };
+        assert_eq!(v.test_gesture(s), Action::Nothing);
+        v.pad_tab(TEST);
+        assert_eq!(v.gesture_test(), Some((50, 50)));
+        assert_eq!(v.test_gesture(s), Action::Redraw);
+        drawn(&mut v);
+        assert_eq!(v.pad.test.sample, Some(s));
+        v.reset_pad_test();
+        assert_eq!(v.pad.test.sample, None);
+        v.test_gesture(s);
+        v.pad_tab(0);
+        assert!(v.gesture_test().is_none());
+        assert_eq!(v.test_gesture(s), Action::Nothing);
+        assert!(v.pad.test.sample.is_none());
+    }
     #[test]
     fn trackpad_test_counts_only_inside_and_resets_locally() {
         let mut v = view();

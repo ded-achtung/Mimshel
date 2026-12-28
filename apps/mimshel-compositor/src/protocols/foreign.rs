@@ -272,7 +272,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, crate::model::WindowId> for State {
                 state.configure_windows();
             }
             R::SetFullscreen { .. } => state.window_mode(*id, Mode::Fullscreen),
-            R::UnsetFullscreen => state.window_mode(*id, Mode::Normal),
+            R::UnsetFullscreen => state.leave_fullscreen(*id),
             _ => {}
         }
     }

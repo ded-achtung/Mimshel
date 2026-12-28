@@ -178,6 +178,8 @@ struct State {
     buffer_scale: i32,
     /// Other programs' windows.
     toplevels: toplevels::Toplevels,
+    _frame: Option<mimshel_shell_protocol::client::mimshel_active_frame_v1::MimshelActiveFrameV1>,
+    active_frame: Option<(i32, i32, u32, u32)>,
     /// Files dragged out of our windows and into them.
     dnd: dnd::Dnd,
     /// The keyboard's layouts and which one is active.
@@ -230,6 +232,8 @@ impl Display {
             // of ours (the terminal, the settings window) does not get it.
             toplevels: toplevels::Toplevels::new(globals.bind(&qh, 1..=3, ()).ok()),
             // Offered to the shell's own connection only.
+            _frame: globals.bind(&qh, 1..=1, ()).ok(),
+            active_frame: None,
             layouts: layouts::Layouts::new(globals.bind(&qh, 1..=1, ()).ok()),
             dnd: dnd::Dnd::new(
                 smithay_client_toolkit::data_device_manager::DataDeviceManagerState::bind(
@@ -373,6 +377,14 @@ impl Display {
     /// windows are among them, under other ids than their parts use.
     pub fn program_windows(&self) -> Vec<u32> {
         lock(&self.state).toplevels.ids()
+    }
+
+    /// Bounds of the active foreign window, delivered only to the shell.
+    pub fn window_frame(&self, window: u32) -> Option<(i32, i32, u32, u32)> {
+        let state = lock(&self.state);
+        state
+            .active_frame
+            .filter(|_| state.toplevels.active() == Some(window))
     }
 
     pub fn window_info(&self, window: u32) -> Option<WindowInfo> {
@@ -657,6 +669,18 @@ impl AppWindow {
 }
 
 impl Panel {
+    /// Send Escape to the panel only while an icon is being dragged.
+    pub fn drag_keyboard(&self, d: &Display, enabled: bool) -> Result<bool> {
+        d.layer_change(self.id, |layer, _| {
+            layer.set_keyboard_interactivity(if enabled {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::None
+            });
+        })?;
+        Ok(true)
+    }
+
     pub fn id(&self) -> u32 {
         self.id
     }
@@ -747,6 +771,14 @@ impl Background {
     pub fn update(&self, d: &Display, image: &tiny_skia::Pixmap, x: i32, y: i32) -> Result<()> {
         patch(d, self.id, image, x, y)
     }
+
+    pub fn update_many<'a>(
+        &self,
+        d: &Display,
+        patches: impl IntoIterator<Item = (&'a tiny_skia::Pixmap, i32, i32)>,
+    ) -> Result<()> {
+        patch_many(d, self.id, patches)
+    }
 }
 
 impl Popup {
@@ -814,6 +846,16 @@ impl Popup {
 
     pub fn present(&self, d: &Display, image: &impl Image) -> Result<()> {
         present(d, self.id, image.image(), None)
+    }
+
+    /// Redraw a damaged region of a full popup buffer.
+    pub fn present_rect(
+        &self,
+        d: &Display,
+        image: &impl Image,
+        rect: (u32, u32, u32, u32),
+    ) -> Result<()> {
+        present(d, self.id, image.image(), Some(rect))
     }
 
     /// Replace a part of the picture shown, with `image`'s top left corner
@@ -928,6 +970,15 @@ fn present(
 /// shared buffer only: when the compositor still holds that buffer, its
 /// content is copied into a new one first.
 fn patch(d: &Display, id: u32, image: &tiny_skia::Pixmap, x: i32, y: i32) -> Result<()> {
+    patch_many(d, id, std::iter::once((image, x, y)))
+}
+
+/// Only acquire, attach and commit one buffer for the entire frame.
+fn patch_many<'a>(
+    d: &Display,
+    id: u32,
+    patches: impl IntoIterator<Item = (&'a tiny_skia::Pixmap, i32, i32)>,
+) -> Result<()> {
     {
         let mut guard = lock(&d.state);
         let state = &mut *guard;
@@ -962,11 +1013,17 @@ fn patch(d: &Display, id: u32, image: &tiny_skia::Pixmap, x: i32, y: i32) -> Res
         let Some(canvas) = pool.canvas(buffer) else {
             return Ok(());
         };
-        let Some(rect) = paste(image, canvas, (bw, bh), (x, y)) else {
-            return Ok(());
-        };
         let surface = win.surface();
-        surface.damage_buffer(rect.0, rect.1, rect.2, rect.3);
+        let mut dirty = false;
+        for (image, x, y) in patches {
+            if let Some(rect) = paste(image, canvas, (bw, bh), (x, y)) {
+                surface.damage_buffer(rect.0, rect.1, rect.2, rect.3);
+                dirty = true;
+            }
+        }
+        if !dirty {
+            return Ok(());
+        }
         buffer.attach_to(surface)?;
         win.commit();
     }

@@ -77,6 +77,26 @@ const MAX_CLIENTS: usize = 32;
 const MAX_COMMAND: usize = 4096;
 const DEADLINE: Duration = Duration::from_millis(250);
 
+/// Query from the Settings worker only. Older services close without a reply.
+pub fn wallpaper_decoder() -> Option<String> {
+    use std::io::Write;
+    let mut stream = UnixStream::connect(socket_path().ok()?).ok()?;
+    stream.set_read_timeout(Some(DEADLINE)).ok()?;
+    stream.set_write_timeout(Some(DEADLINE)).ok()?;
+    stream.write_all(b"wallpaper-decoder\n").ok()?;
+    let mut reply = String::new();
+    stream.take(16).read_to_string(&mut reply).ok()?;
+    matches!(reply.as_str(), "vaapi" | "vaapi-gl" | "nvdec" | "cpu").then_some(reply)
+}
+
+pub fn folder_command(path: &std::path::Path) -> Option<String> {
+    let message = match path.to_str() {
+        Some(text) if !text.contains('\n') => format!("folder {text}\n"),
+        _ => format!("folder {}\n", mimshel_core::uri::file_uri(path)),
+    };
+    (message.len() <= MAX_COMMAND).then_some(message)
+}
+
 struct Client {
     stream: UnixStream,
     bytes: Vec<u8>,
@@ -109,7 +129,13 @@ impl Client {
                 }
                 self.bytes.extend_from_slice(&buf[..count]);
                 if end.is_some() {
-                    if let Some(msg) = std::str::from_utf8(&self.bytes).ok().and_then(command) {
+                    if self.bytes == b"wallpaper-decoder" {
+                        if let Ok(stream) = self.stream.try_clone() {
+                            let _ = tx.send(Msg::WallpaperDecoder(stream));
+                        }
+                    } else if let Some(msg) =
+                        std::str::from_utf8(&self.bytes).ok().and_then(command)
+                    {
                         let _ = tx.send(msg);
                     }
                     return false;
@@ -134,7 +160,13 @@ fn command(text: &str) -> Option<Msg> {
         return Some(Msg::ShowAbout);
     }
     if let Some(path) = text.strip_prefix("folder ") {
-        let path = std::path::PathBuf::from(path);
+        let path = if path.starts_with("file://") {
+            mimshel_core::uri::paths_of_uri_list(path)
+                .into_iter()
+                .next()?
+        } else {
+            std::path::PathBuf::from(path)
+        };
         return path.is_absolute().then_some(Msg::OpenFolder(path));
     }
     Panel::parse(text.trim()).map(Msg::Toggle)
@@ -209,6 +241,23 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::mpsc;
+
+    #[test]
+    fn folder_messages_keep_raw_names_and_stay_on_one_line() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+        for name in [
+            b"/tmp/old-\xff".as_slice(),
+            b"/tmp/new\nline ",
+            b"/tmp/a%ff",
+        ] {
+            let path = Path::new(OsStr::from_bytes(name));
+            let line = folder_command(path).unwrap();
+            assert_eq!(line.lines().count(), 1);
+            assert!(
+                matches!(command(line.strip_suffix('\n').unwrap()), Some(Msg::OpenFolder(p)) if p == path)
+            );
+        }
+    }
 
     #[test]
     fn fallback_is_stable_private_and_rejects_symlinks() {

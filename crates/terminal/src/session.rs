@@ -446,16 +446,74 @@ impl Session {
         self.term.lock().cursor_style().blinking
     }
 
-    /// The web address under screen cell `(col, row)`, if any (Ctrl+click
-    /// opens it). Only within one screen row.
+    /// Join soft-wrapped rows only. Map the clicked screen cell to a
+    /// character even when the line contains wide or combining characters.
     pub fn url_at(&self, (col, row): (usize, usize)) -> Option<String> {
+        use alacritty_terminal::term::cell::Flags;
+        const MAX_CELLS: usize = 16_384;
         let term = self.term.lock();
-        let offset = term.grid().display_offset() as i32;
-        let line = Line(row as i32 - offset);
+        let grid = term.grid();
         let cols = term.columns();
-        let chars: Vec<char> = (0..cols).map(|c| term.grid()[line][Column(c)].c).collect();
+        if col >= cols || row >= grid.screen_lines() || cols > MAX_CELLS {
+            return None;
+        }
+        let line = row as i32 - grid.display_offset() as i32;
+        let wraps = |y| {
+            grid[Line(y)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+        let mut start = line;
+        let mut end = line;
+        let mut cells = cols;
+        while start > grid.topmost_line().0 && wraps(start - 1) {
+            cells += cols;
+            if cells > MAX_CELLS {
+                return None;
+            }
+            start -= 1;
+        }
+        while end < grid.bottommost_line().0 && wraps(end) {
+            cells += cols;
+            if cells > MAX_CELLS {
+                return None;
+            }
+            end += 1;
+        }
+        let mut chars = Vec::with_capacity(cells);
+        let mut target = None;
+        let mut last = None;
+        for y in start..=end {
+            for x in 0..cols {
+                let cell = &grid[Line(y)][Column(x)];
+                let hit = y == line && x == col;
+                if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                    if hit {
+                        return None;
+                    }
+                    continue;
+                }
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    if hit {
+                        target = last;
+                    }
+                    continue;
+                }
+                last = Some(chars.len());
+                if hit {
+                    target = last;
+                }
+                chars.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    if chars.len() + extra.len() > MAX_CELLS {
+                        return None;
+                    }
+                    chars.extend_from_slice(extra);
+                }
+            }
+        }
         drop(term);
-        crate::links::url_at(&chars, col)
+        crate::links::url_at(&chars, target?)
     }
 
     /// Сколько строк в сетке (для проверок).
@@ -507,6 +565,33 @@ mod tests {
         let c1 = String::from_utf8(paste_bytes("a\u{9b}201~b", true)).unwrap();
         assert_eq!(c1, "\x1b[200~a201~b\x1b[201~");
         assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
+    }
+
+    #[test]
+    fn urls_span_soft_wraps_but_stop_at_newlines() {
+        let url = "https://example.org/project/manual";
+        let cmd =
+            format!("printf '%s\\n%s\\n%s' '{url}' '/unrelated' '界 http://x'; exec /bin/sleep 5");
+        let mut s = Session::spawn(
+            (24, 6),
+            (8, 18),
+            None,
+            Some(vec!["/bin/sh".into(), "-c".into(), cmd]),
+            Palette::default(),
+            Osc52::Off,
+            || {},
+        )
+        .unwrap();
+        let start = Instant::now();
+        while s.url_at((5, 3)).is_none() && start.elapsed() < Duration::from_secs(3) {
+            s.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(s.url_at((1, 0)).as_deref(), Some(url));
+        assert_eq!(s.url_at((2, 1)).as_deref(), Some(url));
+        assert_eq!(s.url_at((2, 2)), None);
+        assert_eq!(s.url_at((10, 3)).as_deref(), Some("http://x"));
+        assert_eq!(s.url_at((24, 0)), None);
     }
 
     #[test]

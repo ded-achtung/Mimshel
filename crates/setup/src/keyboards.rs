@@ -53,15 +53,27 @@ pub fn parse_repeat(xset_q: &str) -> Option<(u32, u32)> {
 }
 
 pub fn current() -> Keyboard {
+    query().unwrap_or_else(|| Keyboard {
+        layouts: vec![("us".into(), String::new())],
+        switch: None,
+        other_options: Vec::new(),
+        delay: 500,
+        rate: 20,
+        numlock: None,
+    })
+}
+
+/// No synthetic layout on errors: an editor must not overwrite layouts
+/// on the basis of a guessed US-only keyboard.
+pub fn query() -> Option<Keyboard> {
     // Read the server, not the potentially empty keyboard-layout channel. The
     // system X11 configuration supplies layouts when Xfce uses system defaults.
-    let (mut layouts, options) =
-        parse_setxkbmap(&sys::output(&["setxkbmap", "-query"]).unwrap_or_default());
+    let (layouts, options) = parse_setxkbmap(&sys::probe(&["setxkbmap", "-query"])?);
     if layouts.is_empty() {
         // A failed query must not present an empty editable layout list.
-        layouts.push(("us".into(), String::new()));
+        return None;
     }
-    let (delay, rate) = sys::output(&["xset", "q"])
+    let (delay, rate) = sys::probe(&["xset", "q"])
         .and_then(|s| parse_repeat(&s))
         .unwrap_or((500, 20));
     let switch = options.iter().find(|o| o.starts_with("grp:")).cloned();
@@ -69,15 +81,16 @@ pub fn current() -> Keyboard {
         .into_iter()
         .filter(|o| !o.starts_with("grp:"))
         .collect();
-    let numlock = sys::xget("keyboards", "/Default/Numlock").and_then(|s| s.parse().ok());
-    Keyboard {
+    let numlock = sys::probe(&["xfconf-query", "-c", "keyboards", "-p", "/Default/Numlock"])
+        .and_then(|s| s.trim().parse().ok());
+    Some(Keyboard {
         layouts,
         switch,
         other_options,
         delay,
         rate,
         numlock,
-    }
+    })
 }
 
 pub fn parse_layout_list(evdev_lst: &str) -> Vec<(String, String)> {

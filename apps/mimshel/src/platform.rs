@@ -149,6 +149,21 @@ impl Display {
         x11_or!(self, Workspaces, None, |x| x.workspaces())
     }
 
+    pub fn watch_input_devices(&self) -> Result<()> {
+        x11_or!(self, Trackpad, Ok(()), |x| x.watch_input_devices())
+    }
+
+    pub fn set_gesture_test(&self, window: u32, levels: Option<(u32, u32)>) -> Result<()> {
+        x11_or!(self, Trackpad, Ok(()), |x| x
+            .set_gesture_test(window, levels))
+    }
+    pub fn swipe_app(&self, window: u32) -> Option<String> {
+        x11_or!(self, Trackpad, None, |x| x.swipe_app(window))
+    }
+    pub fn gesture_current(&self, window: u32) -> bool {
+        x11_or!(self, Trackpad, false, |x| x.gesture_current(window))
+    }
+
     pub fn trackpad_capable(&self) -> bool {
         x11_or!(self, Trackpad, false, |x| x.trackpad_capable())
     }
@@ -188,6 +203,10 @@ impl Display {
         }
     }
 
+    pub fn screen_asleep(&self) -> bool {
+        matches!(&self.backend, Backend::X11(d) if d.screen_asleep())
+    }
+
     /// Begin offering files. Wayland: `wl_data_device` / `wl_data_source`.
     pub fn drag_begin(&self, source: u32, paths: &[std::path::PathBuf]) {
         match &self.backend {
@@ -201,6 +220,13 @@ impl Display {
         match &self.backend {
             Backend::X11(xd) => xd.drag_motion(x, y, copy),
             Backend::Wayland(w) => w.drag_motion(x, y, copy),
+        }
+    }
+
+    pub fn drag_cancel(&self) {
+        match &self.backend {
+            Backend::X11(x) => x.drag_cancel(),
+            Backend::Wayland(w) => w.drag_cancel(),
         }
     }
 
@@ -410,8 +436,13 @@ impl Display {
     }
 
     /// Wayland will need the active toplevel's fullscreen state.
-    pub fn active_fullscreen(&self) -> bool {
-        x11_or!(self, WindowProperties, false, |xd| xd.active_fullscreen())
+    pub fn wallpaper_covered(&self, subscribe: bool) -> bool {
+        x11_or!(self, WindowProperties, false, |xd| xd
+            .wallpaper_covered(subscribe))
+    }
+
+    pub fn movie_playback(&self) -> bool {
+        matches!(&self.backend, Backend::X11(_))
     }
 
     /// List program windows. Wayland: ext-foreign-toplevel-list.
@@ -440,7 +471,10 @@ impl Display {
     /// A program window's rectangle on screen, including its frame, in points.
     /// Wayland: our compositor knows the foreign toplevel's frame rectangle.
     pub fn window_frame(&self, window: u32) -> Option<(i32, i32, u32, u32)> {
-        x11_or!(self, WindowProperties, None, |xd| xd.frame_geometry(window))
+        match &self.backend {
+            Backend::X11(x) => x.frame_geometry(window),
+            Backend::Wayland(w) => w.window_frame(window),
+        }
     }
 
     /// Follow one program window's title, icon and state changes.
@@ -576,6 +610,28 @@ impl Display {
         self.x11(Capability::ScreenCapture)?.capture_screen()
     }
 
+    pub fn focus_overlay(&self, window: u32) -> Result<()> {
+        self.x11(Capability::ScreenCapture)?.focus_overlay(window)
+    }
+
+    pub fn cursor(&self, window: u32, shape: mimshel_platform::Cursor) -> Result<()> {
+        self.x11(Capability::ScreenCapture)?.cursor(window, shape)
+    }
+
+    pub fn focused(&self, window: u32) -> Result<bool> {
+        self.x11(Capability::ScreenCapture)?.focused(window)
+    }
+
+    pub fn viewable(&self, window: u32) -> bool {
+        x11_or!(self, ScreenCapture, false, |xd| xd.viewable(window))
+    }
+
+    /// Only windows with reliable image data should get a live preview.
+    pub fn preview_sources(&self, windows: &[u32]) -> Vec<u32> {
+        x11_or!(self, ScreenCapture, Vec::new(), |xd| xd
+            .preview_sources(windows))
+    }
+
     /// A picture of a window as it is on screen, for previews and tests.
     /// Wayland: our compositor renders the window (screencopy).
     pub fn capture_window(&self, window: u32) -> Option<tiny_skia::Pixmap> {
@@ -591,6 +647,17 @@ pub enum Panel {
 }
 
 impl Panel {
+    /// Route Escape during an icon drag. Wayland uses layer-shell keyboard interactivity.
+    pub fn drag_keyboard(&self, d: &Display, enabled: bool) -> Result<bool> {
+        on_backend!(
+            self,
+            Panel,
+            d,
+            |p, x| p.drag_keyboard(x, enabled),
+            p.drag_keyboard(x, enabled)
+        )
+    }
+
     pub fn id(&self) -> u32 {
         match self {
             Panel::X11(p) => p.id(),
@@ -783,6 +850,13 @@ pub enum Popup {
 }
 
 impl Popup {
+    pub fn lock_background(&self) -> Option<Background> {
+        match self {
+            Self::X11(p) => Some(Background::X11(p.lock_background())),
+            Self::Wayland(_) => None,
+        }
+    }
+
     pub fn id(&self) -> u32 {
         match self {
             Popup::X11(p) => p.id(),
@@ -884,6 +958,22 @@ impl Popup {
         on_backend!(self, Popup, d, |p, x| p.pass_through(x), p.pass_through(x))
     }
 
+    /// Update a rectangle of a full popup image, in screen pixels.
+    pub fn present_rect(
+        &self,
+        d: &Display,
+        image: &impl Image,
+        rect: (u32, u32, u32, u32),
+    ) -> Result<()> {
+        on_backend!(
+            self,
+            Popup,
+            d,
+            |p, x| p.present_rect(x, image, rect),
+            p.present_rect(x, image, rect)
+        )
+    }
+
     /// Update a picture at an offset in pixels. Wayland: surface buffer damage.
     pub fn present_at(&self, d: &Display, image: &impl Image, x: i32, y: i32) -> Result<()> {
         on_backend!(
@@ -905,6 +995,15 @@ impl Popup {
             p.present(x, image)
         )
     }
+}
+
+/// The clipboard owner lives independently of the capture UI.
+pub fn serve_png(
+    data: Vec<u8>,
+    file: impl FnMut(&[u8]) -> Option<std::path::PathBuf>,
+    ready: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    mimshel_x11::serve_png(data, file, ready)
 }
 
 /// Copy text to the clipboard, or the X11 PRIMARY selection when `primary`
@@ -937,7 +1036,23 @@ pub enum Background {
     Wayland(mimshel_wayland::Background),
 }
 
+pub struct MovieLayer(mimshel_x11::MovieLayer);
+
+impl MovieLayer {
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+
 impl Background {
+    /// Off-screen video buffer for the desktop renderer. Wayland uses the poster.
+    pub fn movie_layer(&self, size: (u16, u16)) -> Option<MovieLayer> {
+        match self {
+            Self::X11(b) => b.movie_layer(size).ok().map(MovieLayer),
+            Self::Wayland(_) => None,
+        }
+    }
+
     pub fn id(&self) -> u32 {
         match self {
             Background::X11(b) => b.id(),
@@ -958,13 +1073,49 @@ impl Background {
         }
     }
 
-    pub fn set_wallpaper(&self, d: &Display, image: &tiny_skia::Pixmap) -> Result<()> {
+    pub fn present_layer(
+        &self,
+        d: &Display,
+        layer: &MovieLayer,
+        monitors: &[(i32, i32, u32, u32)],
+    ) -> Result<()> {
+        match (self, &d.backend) {
+            (Self::X11(b), Backend::X11(x)) => b.present_layer(x, &layer.0, monitors),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn present_movie(
+        &self,
+        d: &Display,
+        frame: &[u8],
+        size: (u16, u16),
+        monitors: &[(i32, i32, u32, u32)],
+    ) -> Result<()> {
+        match (self, &d.backend) {
+            (Self::X11(b), Backend::X11(x)) => b.present_movie(x, frame, size, monitors),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn set_wallpaper(&self, d: &Display, image: &tiny_skia::Pixmap, movie: bool) -> Result<()> {
         on_backend!(
             self,
             Background,
             d,
-            |b, x| b.set_wallpaper(x, image),
+            |b, x| b.set_layer(x, image, movie),
             b.set_wallpaper(x, image)
+        )
+    }
+
+    pub fn update_many(&self, d: &Display, parts: &[(tiny_skia::Pixmap, i32, i32)]) -> Result<()> {
+        let patches = parts.iter().map(|(image, x, y)| (image, *x, *y));
+        on_backend!(
+            self,
+            Background,
+            d,
+            |b, disp| b.update_many(disp, patches),
+            b.update_many(disp, patches)
         )
     }
 

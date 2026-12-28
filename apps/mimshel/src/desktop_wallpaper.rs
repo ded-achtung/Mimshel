@@ -1,4 +1,4 @@
-//! Обои рабочего стола: рисовальщик (один поток, только последний заказ;
+//! Обои рабочего стола: рисовальщик (только последний заказ;
 //! фон блокировки — когда выбор успокоился), обои по мониторам, миниатюры
 //! для окна «Обои», выбор своей картинки и запись выбора в настройки.
 
@@ -7,51 +7,37 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use mimshel_core::config::{set_value, setting_value};
+use mimshel_core::{
+    i18n::{Language, t},
+    wallpaper,
+};
 use mimshel_icons::Fit;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 use crate::desktop_ui::DesktopMsg;
 use crate::ui::Msg;
 
-/// Свои обои: (имя в настройках, подпись).
-pub(crate) const WALLPAPERS: &[(&str, &str)] = &[
-    ("space", "Космос"),
-    ("waves", "Волны"),
-    ("aurora", "Сияние"),
-];
-
 /// Пока выбор обоев не успокоился, фон экрана блокировки не рисуем.
 const LOCK_DELAY: Duration = Duration::from_millis(1500);
 
-/// Рисовальщик обоев: один поток, берёт только последний заказ (быстрые
-/// щелчки по плиткам не рисуют все обои подряд одновременно). Когда новых
-/// заказов нет [`LOCK_DELAY`], рисует и фон экрана блокировки — один раз
-/// для последних обоев.
+/// Рисовальщик обоев берёт только последний заказ. Пока сохраняется фон
+/// блокировки, следующий выбор можно сразу показать на рабочем столе.
 pub(crate) type WallpaperOrder = (String, (u32, u32), Vec<(i32, i32, u32, u32)>);
 
 pub(crate) fn painter(tx: Sender<Msg>) -> Sender<WallpaperOrder> {
     let (orders, rx) = std::sync::mpsc::channel::<WallpaperOrder>();
+    let (lock, pending) = std::sync::mpsc::channel::<(String, u32, u32)>();
     std::thread::spawn(move || {
-        let mut lock_for: Option<String> = None;
-        loop {
-            let order = match &lock_for {
-                Some(_) => match rx.recv_timeout(LOCK_DELAY) {
-                    Ok(o) => o,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(value) = lock_for.take() {
-                            let (w, h) = mimshel_setup::lock::screen_size();
-                            mimshel_setup::lock::background(&value, w, h);
-                        }
-                        continue;
-                    }
-                    Err(_) => return,
-                },
-                None => match rx.recv() {
-                    Ok(o) => o,
-                    Err(_) => return,
-                },
-            };
+        while let Ok(mut last) = pending.recv() {
+            while let Ok(newer) = pending.recv_timeout(LOCK_DELAY) {
+                last = newer;
+            }
+            let (value, w, h) = last;
+            mimshel_setup::lock::background(&value, w.into(), h.into());
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok(order) = rx.recv() {
             // Заказы, пришедшие, пока ждали, — остаётся только последний.
             let (value, (sw, sh), monitors) = rx.try_iter().last().unwrap_or(order);
             let start = Instant::now();
@@ -61,83 +47,137 @@ pub(crate) fn painter(tx: Sender<Msg>) -> Sender<WallpaperOrder> {
                     return;
                 }
             }
-            lock_for = Some(value);
+            let _ = lock.send((value, sw, sh));
         }
     });
     orders
 }
 
-/// Записать `look.wallpaper` в файл настроек (пояснения в файле остаются).
-pub(crate) fn save_wallpaper(value: &str) -> std::io::Result<()> {
-    let Some(path) = crate::ui::config_path() else {
-        return Ok(());
-    };
-    let v = setting_value("look.wallpaper", value).map_err(std::io::Error::other)?;
-    crate::ui::config_store(path).edit(|text| {
-        set_value(text, "look", "wallpaper", v)
-            .ok_or_else(|| std::io::Error::other("не удалось изменить настройки"))
-    })
+/// File selection is shared by Settings, the desktop and folder menus.
+pub(crate) fn choose(lang: Language, movie: bool) -> Result<Option<String>, String> {
+    choose_in(lang, movie, if movie { "VIDEOS" } else { "PICTURES" })
 }
 
-/// Миниатюра обоев `tw`×`th` пикселей: из уже нарисованных под экран обоев
-/// (так она такая же, как на столе), иначе свои рисуются сразу маленькими.
+pub(crate) fn choose_in(lang: Language, movie: bool, dir: &str) -> Result<Option<String>, String> {
+    let (title, filter, mask) = if movie {
+        (
+            "wallpaper.video_title",
+            "wallpaper.videos",
+            "*.mp4 *.MP4 *.mkv *.MKV *.webm *.WEBM *.mov *.MOV *.m4v *.M4V",
+        )
+    } else {
+        (
+            "wallpaper.pick_title",
+            "wallpaper.pick_filter",
+            "*.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP *.svg *.SVG",
+        )
+    };
+    let folder = if dir == "DOWNLOAD" {
+        mimshel_folder::places::downloads_dir()
+    } else {
+        Command::new("xdg-user-dir")
+            .arg(dir)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| PathBuf::from(s.trim()))
+    }
+    .filter(|dir| dir.is_dir());
+    let error = || t(lang, "wallpaper.picker_failed").to_string();
+    let out = Command::new("zenity")
+        .args(folder.map(|p| format!("--filename={}/", p.display())))
+        .arg("--file-selection")
+        .arg(format!("--title={}", t(lang, title)))
+        .arg(format!("--file-filter={} | {mask}", t(lang, filter)))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| error())?;
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !out.status.success() {
+        return Err(error());
+    }
+    let path = String::from_utf8(out.stdout).map_err(|_| error())?;
+    let value = path.trim_end_matches('\n');
+    if value.is_empty() || movie != wallpaper::video(value) {
+        return Err(t(lang, "wallpaper.invalid").into());
+    }
+    Ok(Some(value.to_owned()))
+}
+
 pub(crate) fn thumb(value: &str, tw: u32, th: u32) -> Option<Pixmap> {
-    let (sw, sh) = mimshel_setup::lock::screen_size();
-    let drawn = match mimshel_wallpaper::Style::parse(value) {
-        Some(style) => {
-            let (sw, sh) = (u32::try_from(sw).ok()?, u32::try_from(sh).ok()?);
-            let file = mimshel_setup::parts::wallpaper_path(style, sw, sh);
-            if file.exists() {
-                Some(file)
-            } else {
-                return mimshel_wallpaper::draw(style, tw, th);
-            }
-        }
-        None => Some(PathBuf::from(value)),
-    };
-    mimshel_icons::render_file(&drawn?, tw, th, Fit::Cover)
+    thumb_cancellable(value, tw, th, &std::sync::atomic::AtomicBool::new(false))
 }
 
-/// Окно выбора картинки (zenity) в отдельном потоке.
-pub(crate) fn pick_file(tx: Sender<Msg>) {
+pub(crate) fn thumb_cancellable(
+    value: &str,
+    tw: u32,
+    th: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Pixmap> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if let Some(style) = mimshel_wallpaper::Style::parse(value) {
+        let mut pm = mimshel_wallpaper::draw(style, tw, th)?;
+        for light in mimshel_wallpaper::scenes::lights(style, (0, 0, tw, th), 0.72) {
+            light.paint(&mut pm, (0, 0));
+        }
+        return Some(pm);
+    }
+    if !wallpaper::supported(std::path::Path::new(value)) {
+        return None;
+    }
+    let file = std::path::Path::new(value);
+    if wallpaper::video(value)
+        || file
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
+    {
+        return mimshel_setup::movie::thumbnail(file, tw, th, cancel);
+    }
+    mimshel_icons::render_file(file, tw, th, Fit::Cover)
+}
+
+pub(crate) fn valid(value: &str) -> bool {
+    if wallpaper::video(value) {
+        // A poster is published atomically only after FFmpeg decodes a frame.
+        // Its key changes with the source file. Do not decode and resize the
+        // large PNG again on every click just to discard the tiny preview.
+        return mimshel_setup::movie::poster(std::path::Path::new(value)).is_some();
+    }
+    mimshel_wallpaper::Style::parse(value).is_some() || thumb(value, 96, 60).is_some()
+}
+
+pub(crate) fn set_file(path: PathBuf, lang: Language) {
     std::thread::spawn(move || {
-        // Открыть сразу в папке «Изображения» (по xdg-user-dir).
-        let pictures = Command::new("xdg-user-dir")
-            .arg("PICTURES")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir());
-        let start = pictures.map(|p| format!("--filename={p}/"));
-        let path = Command::new("zenity")
-            .args(start)
-            .args([
-                "--file-selection",
-                &format!(
-                    "--title={}",
-                    mimshel_core::i18n::t(
-                        mimshel_core::i18n::language_from_config(),
-                        "wallpaper.pick_title"
-                    )
-                ),
-                &format!(
-                    "--file-filter={} | *.png *.jpg *.jpeg *.svg *.webp *.PNG *.JPG *.JPEG",
-                    mimshel_core::i18n::t(
-                        mimshel_core::i18n::language_from_config(),
-                        "wallpaper.pick_filter"
-                    )
-                ),
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let _ = tx.send(Msg::Desktop(Box::new(DesktopMsg::Picked(path))));
+        let Some(value) = path.to_str().filter(|v| valid(v)) else {
+            crate::desktop_files::error(t(lang, "wallpaper.invalid"));
+            return;
+        };
+        match crate::setup::write_setting("look.wallpaper", value, true) {
+            Ok(key) => {
+                if let Err(e) = crate::setup::apply_setting_checked(&key) {
+                    crate::desktop_files::error(&e);
+                }
+            }
+            Err(_) => crate::desktop_files::error(t(lang, "wallpaper.invalid")),
+        }
+    });
+}
+
+pub(crate) fn pick_file(tx: Sender<Msg>, lang: Language, movie: bool) {
+    std::thread::spawn(move || {
+        let result = choose(lang, movie).and_then(|value| {
+            if value.as_deref().is_none_or(valid) {
+                Ok(value)
+            } else {
+                Err(t(lang, "wallpaper.invalid").into())
+            }
+        });
+        let _ = tx.send(Msg::Desktop(Box::new(DesktopMsg::Picked(result))));
     });
 }
 
@@ -152,16 +192,28 @@ fn compose(value: &str, sw: u32, sh: u32, monitors: &[(i32, i32, u32, u32)]) -> 
     } else {
         monitors
     };
+    let render = |(w, h): (u32, u32)| {
+        let file = mimshel_setup::parts::wallpaper_file(value, w.into(), h.into());
+        if let Some(style) = mimshel_wallpaper::Style::parse(value) {
+            // Generated posters already have the required resolution.
+            return file
+                .and_then(|path| Pixmap::load_png(path).ok())
+                .filter(|pm| pm.width() == w && pm.height() == h)
+                .or_else(|| mimshel_wallpaper::draw(style, w, h));
+        }
+        file.and_then(|path| mimshel_icons::render_file(&path, w, h, Fit::Cover))
+            .or_else(|| {
+                eprintln!("Cannot read wallpaper {value}, using the built-in background");
+                mimshel_wallpaper::draw(mimshel_wallpaper::Style::Space, w, h)
+            })
+    };
+    if monitors == [(0, 0, sw, sh)] {
+        return render((sw, sh));
+    }
     let mut out = Pixmap::new(sw.max(1), sh.max(1))?;
     out.fill(tiny_skia::Color::from_rgba8(0x1e, 0x1b, 0x3a, 0xff));
     for &(x, y, w, h) in monitors {
-        let Some(file) = mimshel_setup::parts::wallpaper_file(value, i64::from(w), i64::from(h))
-        else {
-            eprintln!("Обои «{value}» не нарисованы и не найдены");
-            continue;
-        };
-        let Some(image) = mimshel_icons::render_file(&file, w, h, Fit::Cover) else {
-            eprintln!("Обои {} не прочитаны", file.display());
+        let Some(image) = render((w, h)) else {
             continue;
         };
         out.draw_pixmap(

@@ -715,11 +715,18 @@ impl Display {
         }
     }
 
-    pub fn active_fullscreen(&self) -> bool {
+    pub fn wallpaper_covered(&self, subscribe: bool) -> bool {
         self.active_window().is_some_and(|window| {
-            let state = self.cardinals(window, self.atoms._NET_WM_STATE, AtomEnum::ATOM);
-            state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
-                && !state.contains(&self.atoms._NET_WM_STATE_HIDDEN)
+            // Maximize/restore changes window state without changing focus.
+            if subscribe {
+                let _ = self.watch_window(window);
+            }
+            let a = &self.atoms;
+            let state = self.cardinals(window, a._NET_WM_STATE, AtomEnum::ATOM);
+            !state.contains(&a._NET_WM_STATE_HIDDEN)
+                && (state.contains(&a._NET_WM_STATE_FULLSCREEN)
+                    || state.contains(&a._NET_WM_STATE_MAXIMIZED_VERT)
+                        && state.contains(&a._NET_WM_STATE_MAXIMIZED_HORZ))
         })
     }
 
@@ -741,6 +748,26 @@ impl Display {
             .unwrap_or_default()
     }
 
+    fn window_class(&self, w: Window) -> Option<(String, String)> {
+        let class = self.text(w, AtomEnum::WM_CLASS, AtomEnum::STRING)?;
+        let mut parts = class
+            .split(|&b| b == 0)
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        let instance = parts.next().unwrap_or_default();
+        let class = parts.next().unwrap_or_default();
+        Some((instance, class))
+    }
+
+    pub fn swipe_app(&self, w: Window) -> Option<String> {
+        let (instance, class) = self.window_class(w)?;
+        let name = if class.is_empty() || class.eq_ignore_ascii_case("mimshel") {
+            instance
+        } else {
+            class
+        };
+        mimshel_core::trackpad::app_key(&name)
+    }
+
     pub fn window_info(&self, w: Window) -> Option<WindowInfo> {
         let a = &self.atoms;
         let types = self.cardinals(w, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM);
@@ -752,12 +779,7 @@ impl Display {
         if !ordinary || state.contains(&a._NET_WM_STATE_SKIP_TASKBAR) {
             return None;
         }
-        let class = self.text(w, AtomEnum::WM_CLASS, AtomEnum::STRING)?;
-        let mut parts = class
-            .split(|&b| b == 0)
-            .map(|p| String::from_utf8_lossy(p).into_owned());
-        let instance = parts.next().unwrap_or_default();
-        let class = parts.next().unwrap_or_default();
+        let (instance, class) = self.window_class(w)?;
         let title = self.window_title(w);
         // Свёрнуто: так помечает EWMH; WM_STATE (ICCCM) — запасной признак.
         let minimized = state.contains(&a._NET_WM_STATE_HIDDEN)

@@ -157,15 +157,26 @@ pub fn parse(xrandr_query: &str) -> Vec<Output> {
 }
 
 pub fn outputs() -> Vec<Output> {
-    let mut outputs = parse(&sys::output(&["xrandr", "--query"]).unwrap_or_default());
+    query().unwrap_or_default()
+}
+
+pub fn query() -> Option<Vec<Output>> {
+    let mut outputs = parse(&sys::probe(&["xrandr", "--query"])?);
     for output in &mut outputs {
-        if let Some(label) = sys::xget("displays", &format!("/Default/{}", output.name))
+        if let Some(label) = sys::probe(&[
+            "xfconf-query",
+            "-c",
+            "displays",
+            "-p",
+            &format!("/Default/{}", output.name),
+        ])
+        .map(|s| s.trim().to_owned())
             && !label.is_empty()
         {
             output.label = label;
         }
     }
-    outputs
+    Some(outputs)
 }
 
 fn size(output: &Output) -> (i32, i32) {

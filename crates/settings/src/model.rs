@@ -47,7 +47,7 @@ pub enum PageKind {
     Shortcuts,
     Rows(Vec<Group>),
     /// Wallpaper thumbnails: `(value, label)`, then «Choose a picture…».
-    Wallpaper(Vec<(String, String)>),
+    Wallpaper(Vec<(String, String)>, Vec<Row>),
     /// Settings that live in another program's window: its command.
     Link(Vec<String>),
 }
@@ -116,7 +116,7 @@ pub struct Env {
     pub devices: Devices,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Devices {
     pub hardware: Vec<(&'static str, String)>,
     pub choices: Vec<(&'static str, Vec<(String, String)>)>,
@@ -204,18 +204,16 @@ pub fn values(config: &Config) -> HashMap<String, String> {
             let Some(value) = item.as_value() else {
                 continue;
             };
-            let sep = if (section, key) == ("apps", "terminal") {
-                " "
-            } else {
-                ", "
-            };
             let text = match value {
                 Value::String(s) => s.value().clone(),
+                Value::Array(_) if (section, key) == ("apps", "terminal") => {
+                    mimshel_core::config::terminal_line(&config.terminal)
+                }
                 Value::Array(a) => a
                     .iter()
                     .filter_map(|v| v.as_str())
                     .collect::<Vec<_>>()
-                    .join(sep),
+                    .join(", "),
                 other => other.to_string().trim().to_string(),
             };
             out.insert(format!("{section}.{key}"), text);
@@ -252,7 +250,11 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
                 )
             })
             .collect();
-        choice(key, label, options)
+        let mut result = choice(key, label, options);
+        if let Control::Choice(opts) = &mut result.control {
+            opts.push(("custom".into(), tr("settings.number")));
+        }
+        result
     };
     let switch = |key: &str, label: &str, on: &str, off: &str| {
         row(
@@ -349,15 +351,72 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
         group(vec![png]),
     ];
 
-    let wallpapers = ["space", "waves", "aurora"]
-        .iter()
-        .map(|w| (w.to_string(), tr(&format!("settings.wallpaper_{w}"))))
-        .collect::<Vec<_>>();
-    let mut wallpapers = wallpapers;
-    let current = value("look.wallpaper");
-    if !current.is_empty() && !wallpapers.iter().any(|(v, _)| v == current) {
-        wallpapers.push((current.to_string(), tr("settings.wallpaper_picture")));
+    let mut fps = mimshel_core::wallpaper::FRAME_RATES.to_vec();
+    if let Ok(n) = value("look.wallpaper_fps").parse::<u32>()
+        && !fps.contains(&n)
+    {
+        fps.push(n);
+        fps.sort_unstable();
     }
+    let playback = vec![
+        choice(
+            "look.wallpaper_resolution",
+            "wallpaper.resolution",
+            mimshel_core::wallpaper::RESOLUTIONS
+                .into_iter()
+                .map(|size| {
+                    let label = match size {
+                        "auto" => tr("wallpaper.auto"),
+                        "screen" => tr("wallpaper.screen"),
+                        "2160p" => "2160p · 4K".to_owned(),
+                        _ => size.to_owned(),
+                    };
+                    (size.to_owned(), label)
+                })
+                .collect(),
+        ),
+        choice(
+            "look.wallpaper_fps",
+            "wallpaper.fps",
+            fps.into_iter()
+                .map(|n| {
+                    let label = if n == 0 {
+                        tr("wallpaper.auto")
+                    } else {
+                        tr("wallpaper.frames").replace("{n}", &n.to_string())
+                    };
+                    (n.to_string(), label)
+                })
+                .collect(),
+        ),
+        choice(
+            "look.wallpaper_decoder",
+            "wallpaper.decoder",
+            mimshel_core::wallpaper::DECODERS
+                .into_iter()
+                .map(|decoder| {
+                    let label = match decoder {
+                        "vaapi" => "VA-API".to_owned(),
+                        "nvdec" => "NVIDIA NVDEC".to_owned(),
+                        "cpu" => tr("wallpaper.cpu"),
+                        _ => tr("wallpaper.auto"),
+                    };
+                    (decoder.to_owned(), label)
+                })
+                .collect(),
+        ),
+    ];
+    let wallpapers = mimshel_core::wallpaper::gallery(
+        value("look.wallpaper"),
+        value("look.wallpaper_picture"),
+        value("look.wallpaper_video"),
+    )
+    .into_iter()
+    .map(|name| {
+        let label = mimshel_core::wallpaper::label(lang, &name);
+        (name, label)
+    })
+    .collect();
 
     let mut menu_icon = row("menubar.menu_icon", "settings.menu_icon", Control::Text);
     menu_icon.hint = Some(tr("settings.menu_icon_hint"));
@@ -445,7 +504,10 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             hint: Some(tr("settings.term_hint")),
             ..row("apps.terminal", "settings.terminal_command", Control::Text)
         },
-        switch("terminal.osc52", "settings.osc52", "allow", "off"),
+        Row {
+            hint: Some(tr("settings.osc52_hint")),
+            ..switch("terminal.osc52", "settings.osc52", "allow", "off")
+        },
     ])];
 
     let parts = vec![Group {
@@ -489,7 +551,7 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             "wallpaper",
             "preferences-desktop-wallpaper",
             "settings.wallpaper",
-            PageKind::Wallpaper(wallpapers),
+            PageKind::Wallpaper(wallpapers, playback),
         ),
         page(
             "menubar",
@@ -597,17 +659,50 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             system: true,
             ..page(id, icon, title, PageKind::Rows(groups))
         };
+        let hardware = |name: &str, groups| {
+            if value(&format!("{name}.reading")) == "true" {
+                return vec![group(vec![row(
+                    "system.reading",
+                    "settings.reading",
+                    Control::None,
+                )])];
+            }
+            if value(&format!("{name}.failed")) == "true"
+                || (name == "display" && env.monitors.is_empty())
+            {
+                let key = if value(&format!("{name}.failed")) == "true" {
+                    "settings.read_failed"
+                } else {
+                    "settings.no_outputs"
+                };
+                let mut rows = vec![row(
+                    "system.retry",
+                    key,
+                    Control::Button(tr("settings.refresh_devices")),
+                )];
+                let id = if name == "display" { "displays" } else { name };
+                if env.links.contains(&id) {
+                    rows.push(row(
+                        "system.external",
+                        "settings.external",
+                        Control::Button(tr("settings.open")),
+                    ));
+                }
+                return vec![group(rows)];
+            }
+            groups
+        };
         out.push(system(
             "displays",
             "preferences-desktop-display",
             "settings.displays",
-            displays(lang, values, env),
+            hardware("display", displays(lang, values, env)),
         ));
         out.push(system(
             "keyboard",
             "preferences-desktop-keyboard",
             "settings.keyboard",
-            keyboard(lang, values, env),
+            hardware("keyboard", keyboard(lang, values, env)),
         ));
     }
     if env.shortcuts {
@@ -659,7 +754,13 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
                 Control::Slider { min: 10, max: 50 },
             ),
             switch("device.pad.natural", "trackpad.natural", "1", "0"),
+            switch("device.pad.horizontal", "trackpad.horizontal", "1", "0"),
         ]));
+        zoom.push(row(
+            "trackpad.pinch_sensitivity",
+            "trackpad.pinch_sensitivity",
+            Control::Slider { min: 0, max: 100 },
+        ));
         let mut pointer = vec![row(
             "trackpad.sensitivity",
             "trackpad.sensitivity",
@@ -673,6 +774,7 @@ pub fn pages(lang: Language, values: &HashMap<String, String>, env: &Env) -> Vec
             ),
             switch("device.pad.tap", "trackpad.tap", "1", "0"),
             switch("device.pad.drag", "trackpad.drag", "1", "0"),
+            switch("device.pad.drag_lock", "trackpad.drag_lock", "1", "0"),
             switch("device.pad.typing", "trackpad.typing", "1", "0"),
         ]));
         out.push(Page {

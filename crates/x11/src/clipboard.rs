@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use mimshel_core::uri;
 use x11rb::connection::Connection;
+use x11rb::connection::RequestConnection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
@@ -397,6 +398,10 @@ pub(crate) fn answer(
         }
         None => NONE,
     };
+    notify(conn, req, property)
+}
+
+fn notify(conn: &RustConnection, req: &SelectionRequestEvent, property: Atom) -> crate::Result<()> {
     let notify = SelectionNotifyEvent {
         response_type: SELECTION_NOTIFY_EVENT,
         sequence: 0,
@@ -409,6 +414,140 @@ pub(crate) fn answer(
     conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify)?;
     conn.flush()?;
     Ok(())
+}
+
+/// Offer a PNG, a copyable local file and its URL in the same selection.
+/// Only ask for a file when the reader actually needs one. In particular,
+/// querying TARGETS or pasting image/png must not materialize a file.
+/// A selection can be larger than an X request. ICCCM INCR transfers use
+/// deletions by each reader as backpressure, independently of other readers.
+pub fn serve_png(
+    bytes: Vec<u8>,
+    mut file: impl FnMut(&[u8]) -> Option<PathBuf>,
+    ready: impl FnOnce() -> crate::Result<()>,
+) -> crate::Result<()> {
+    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, Property, Window};
+    let (conn, screen) = RustConnection::connect(None)?;
+    let owner = conn.generate_id()?;
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        owner,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )?;
+    let atom =
+        |name: &[u8]| -> crate::Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+    let selection = atom(b"CLIPBOARD")?;
+    let targets = atom(b"TARGETS")?;
+    let png = atom(b"image/png")?;
+    let gnome = atom(b"x-special/gnome-copied-files")?;
+    let uris = atom(b"text/uri-list")?;
+    let text = [
+        atom(b"UTF8_STRING")?,
+        atom(b"text/plain;charset=utf-8")?,
+        atom(b"text/plain")?,
+        atom(b"TEXT")?,
+        AtomEnum::STRING.into(),
+    ];
+    let mut formats = vec![targets, png, gnome, uris];
+    formats.extend(text);
+    let incr = atom(b"INCR")?;
+    let chunk = (conn.maximum_request_bytes() - 64).min(256 * 1024);
+    let mut readers = std::collections::HashMap::<(Window, Atom), usize>::new();
+    conn.set_selection_owner(owner, selection, CURRENT_TIME)?;
+    if conn.get_selection_owner(selection)?.reply()?.owner != owner {
+        return Err("Не удалось занять буфер обмена".into());
+    }
+    ready()?;
+    loop {
+        match conn.wait_for_event()? {
+            XEvent::SelectionClear(_) => return Ok(()),
+            XEvent::SelectionRequest(req) if req.target == png => {
+                let prop = if req.property == NONE {
+                    png
+                } else {
+                    req.property
+                };
+                let w = req.requestor;
+                if bytes.len() <= chunk {
+                    conn.change_property8(PropMode::REPLACE, w, prop, png, &bytes)?;
+                } else {
+                    if readers.len() >= 64 {
+                        answer(&conn, &req, None)?;
+                        continue;
+                    }
+                    let mask = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+                    conn.change_window_attributes(
+                        w,
+                        &ChangeWindowAttributesAux::new().event_mask(mask),
+                    )?;
+                    conn.change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        prop,
+                        incr,
+                        &[bytes.len() as u32],
+                    )?;
+                    readers.insert((w, prop), 0);
+                }
+                notify(&conn, &req, prop)?;
+            }
+            XEvent::SelectionRequest(req) => {
+                let data = if req.target == targets {
+                    Some((AtomEnum::ATOM.into(), Data::Atoms(formats.clone())))
+                } else if formats.contains(&req.target) {
+                    file(&bytes).filter(|path| path.is_absolute()).map(|path| {
+                        let url = uri::file_uri(&path);
+                        let value = if req.target == gnome {
+                            format!("copy\n{url}")
+                        } else if req.target == uris {
+                            format!("{url}\r\n")
+                        } else {
+                            url
+                        };
+                        (req.target, Data::Text(value))
+                    })
+                } else {
+                    None
+                };
+                answer(&conn, &req, data)?;
+            }
+            XEvent::PropertyNotify(e) if e.state == Property::DELETE => {
+                let key = (e.window, e.atom);
+                if let Some(offset) = readers.get_mut(&key) {
+                    let end = (*offset + chunk).min(bytes.len());
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        e.window,
+                        e.atom,
+                        png,
+                        &bytes[*offset..end],
+                    )?;
+                    if *offset == end {
+                        readers.remove(&key);
+                        if !readers.keys().any(|&(w, _)| w == e.window) {
+                            conn.change_window_attributes(
+                                e.window,
+                                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+                            )?;
+                        }
+                    } else {
+                        *offset = end;
+                    }
+                    conn.flush()?;
+                }
+            }
+            XEvent::DestroyNotify(e) => readers.retain(|&(w, _), _| w != e.window),
+            _ => {}
+        }
+    }
 }
 
 /// `copy`/`cut` первой строкой (у Thunar) и адреса `file://` по строке.

@@ -11,11 +11,23 @@ pub enum Preview {
 }
 
 #[derive(Default)]
+pub(super) struct Position {
+    selected: std::collections::HashMap<PathBuf, Option<FileId>>,
+    anchor: Option<PathBuf>,
+    scroll: f32,
+    at_bottom: bool,
+}
+
 struct Tab {
+    id: u64,
     dir: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
-    selected: Option<PathBuf>,
+    position: Position,
+    search: String,
+    hidden: bool,
+    sort: Sort,
+    layout: Layout,
 }
 
 #[derive(Default)]
@@ -23,22 +35,51 @@ pub(super) struct Navigation {
     pub(super) crumbs: RefCell<Vec<(f32, f32, PathBuf)>>,
     pub(super) show: bool,
     pub(super) picture: Option<(PathBuf, Preview)>,
+    id: u64,
+    serial: u64,
+    pub(super) pending: Option<Position>,
     left: Vec<Tab>,
     right: Vec<Tab>,
 }
 
 const TABS: f32 = 35.0;
 impl FolderView {
+    pub fn tab_id(&self) -> u64 {
+        self.nav.id
+    }
+
+    pub fn has_tab(&self, id: u64) -> bool {
+        self.nav.id == id
+            || self
+                .nav
+                .left
+                .iter()
+                .chain(&self.nav.right)
+                .any(|t| t.id == id)
+    }
+
     fn save_tab(&mut self) -> Tab {
         Tab {
+            id: self.nav.id,
+            sort: self.sort,
+            search: std::mem::take(&mut self.search),
+            layout: self.layout,
+            hidden: self.show_hidden,
             dir: self.dir.clone(),
             back: std::mem::take(&mut self.back),
             forward: std::mem::take(&mut self.forward),
-            selected: self
-                .selected
-                .last()
-                .and_then(|i| self.items.get(*i))
-                .map(|item| item.path.clone()),
+            position: self.nav.pending.take().unwrap_or_else(|| Position {
+                selected: self
+                    .selected_entries()
+                    .map(|item| (item.path.clone(), item.id))
+                    .collect(),
+                anchor: self
+                    .anchor
+                    .and_then(|i| self.items.get(i))
+                    .map(|item| item.path.clone()),
+                scroll: self.scroll,
+                at_bottom: self.scroll > 0.0 && self.scroll >= self.max_scroll() - 0.5,
+            }),
         }
     }
 
@@ -47,13 +88,47 @@ impl FolderView {
         self.dir = tab.dir;
         self.back = tab.back;
         self.forward = tab.forward;
-        self.pending_select = tab.selected;
+        self.nav.id = tab.id;
+        self.search = tab.search;
+        self.sort = tab.sort;
+        self.layout = tab.layout;
+        self.show_hidden = tab.hidden;
+        self.nav.pending = Some(tab.position);
         Action::Load
+    }
+
+    pub(super) fn restore_position(&mut self) {
+        let Some(pending) = self.nav.pending.take() else {
+            return;
+        };
+        if !pending.selected.is_empty() {
+            self.selected = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    pending
+                        .selected
+                        .get(&item.path)
+                        .is_some_and(|id| *id == item.id)
+                        .then_some(i)
+                })
+                .collect();
+        }
+        self.anchor = pending.anchor.and_then(|path| self.index_of(&path));
+        // The tab strip changes the viewport height when a second tab opens.
+        self.scroll = if pending.at_bottom {
+            self.max_scroll()
+        } else {
+            pending.scroll.min(self.max_scroll())
+        };
     }
 
     pub fn new_tab(&mut self) -> Action {
         let here = self.save_tab();
         self.nav.left.push(here);
+        self.nav.serial += 1;
+        self.nav.id = self.nav.serial;
         self.entered();
         Action::Load
     }

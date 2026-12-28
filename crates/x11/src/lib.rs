@@ -5,26 +5,30 @@
 
 mod app_window;
 mod clipboard;
+mod compositing;
 mod desktop;
 mod dnd;
 mod dock;
 mod keyboard;
+mod movie_layer;
 mod selection;
 mod shm;
 mod trackpad;
 mod windows;
 
 pub use app_window::AppWindow;
-pub use clipboard::{clipboard_files, clipboard_text, copy_files, copy_text};
+pub use clipboard::{clipboard_files, clipboard_text, copy_files, copy_text, serve_png};
+pub use compositing::compositing_active;
 pub use desktop::DesktopWindow;
 pub use dock::DockWindow;
 pub use mimshel_core::uri::percent_decode;
 pub use mimshel_platform::DragTarget;
+pub use movie_layer::MovieLayer;
 pub use selection::SelectionRenderer;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 pub use mimshel_platform::{Key, KeyPress};
@@ -139,6 +143,8 @@ x11rb::atom_manager! {
         TARGETS,
         TEXT_URI_LIST: b"text/uri-list",
         MIMSHEL_XDND,
+        _MIMSHEL_TRACKPAD_TEST,
+        _MIMSHEL_TRACKPAD_SAMPLE,
         _NET_WM_STATE_SKIP_PAGER,
         _NET_WM_STRUT,
         _NET_WM_STRUT_PARTIAL,
@@ -176,6 +182,7 @@ pub struct Display {
     new_windows: AtomicBool,
     stacking: AtomicBool,
     recording: AtomicBool,
+    movie_damage: AtomicU32,
     /// Масштаб (`mimshel_render::scale` при подключении): размеры окон и
     /// координаты мыши снаружи — в точках, серверу — в пикселях.
     scale: f32,
@@ -222,6 +229,7 @@ impl Display {
             new_windows: AtomicBool::new(false),
             stacking: AtomicBool::new(false),
             recording: AtomicBool::new(false),
+            movie_damage: AtomicU32::new(0),
             scale: mimshel_render::scale(),
         })
     }
@@ -360,6 +368,72 @@ impl Display {
         Ok(())
     }
 
+    /// A capture overlay needs ordinary keyboard focus. A grab here would
+    /// prevent the lock screen from taking the keyboard.
+    pub fn focus_overlay(&self, window: Window) -> Result<()> {
+        self.refresh_keymap()?;
+        self.conn
+            .set_input_focus(InputFocus::POINTER_ROOT, window, CURRENT_TIME)?
+            .check()?;
+        Ok(())
+    }
+
+    /// X cursor font glyphs come in pairs (image, mask). The window keeps
+    /// its own reference after the client-side resource is released.
+    pub fn cursor(&self, window: Window, shape: mimshel_platform::Cursor) -> Result<()> {
+        use mimshel_platform::Cursor;
+        let glyph = match shape {
+            Cursor::Default => {
+                self.conn.change_window_attributes(
+                    window,
+                    &ChangeWindowAttributesAux::new().cursor(NONE),
+                )?;
+                self.conn.flush()?;
+                return Ok(());
+            }
+            Cursor::Crosshair => 34,
+            Cursor::Move => 52,
+            Cursor::Horizontal => 108,
+            Cursor::Vertical => 116,
+            Cursor::DiagonalDown => 134,
+            Cursor::DiagonalUp => 136,
+        };
+        let font = self.conn.generate_id()?;
+        let id = self.conn.generate_id()?;
+        self.conn.open_font(font, b"cursor")?;
+        self.conn.create_glyph_cursor(
+            id,
+            font,
+            font,
+            glyph,
+            glyph + 1,
+            0,
+            0,
+            0,
+            65535,
+            65535,
+            65535,
+        )?;
+        self.conn.close_font(font)?;
+        self.conn
+            .change_window_attributes(window, &ChangeWindowAttributesAux::new().cursor(id))?;
+        self.conn.free_cursor(id)?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    pub fn focused(&self, window: Window) -> Result<bool> {
+        Ok(self.conn.get_input_focus()?.reply()?.focus == window)
+    }
+
+    pub fn viewable(&self, window: Window) -> bool {
+        self.conn
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE)
+    }
+
     /// Вернуть фокус активному окну (после экрана блокировки, который уводил
     /// фокус в корневое окно). Нет активного окна — фокус корню, но он
     /// следует за указателем.
@@ -411,16 +485,13 @@ impl Display {
             {
                 Event::InputDeviceAdded
             }
+            XEvent::XinputHierarchy(_) => Event::InputDevicesChanged,
             XEvent::XinputGestureSwipeBegin(_)
             | XEvent::XinputGestureSwipeUpdate(_)
             | XEvent::XinputGestureSwipeEnd(_)
             | XEvent::XinputGesturePinchBegin(_)
             | XEvent::XinputGesturePinchUpdate(_)
-            | XEvent::XinputGesturePinchEnd(_) => self
-                .tracker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .translate(ev),
+            | XEvent::XinputGesturePinchEnd(_) => self.handle_gesture(ev),
             XEvent::FocusOut(e)
                 if self.recording.load(std::sync::atomic::Ordering::Acquire)
                     && e.mode != x11rb::protocol::xproto::NotifyMode::GRAB
@@ -512,6 +583,11 @@ impl Display {
                 }
                 Event::Other
             }
+            XEvent::DamageNotify(e)
+                if e.damage != 0 && self.movie_damage.load(Ordering::Acquire) == e.damage =>
+            {
+                Event::MovieFrame
+            }
             XEvent::DamageNotify(e) => match self.damaged(e.damage) {
                 Some(window) => Event::Drawn { window },
                 None => Event::Other,
@@ -561,6 +637,11 @@ impl Display {
                     && e.data.as_data32()[0] == self.atoms.WM_DELETE_WINDOW =>
             {
                 Event::Close { window: e.window }
+            }
+            XEvent::ClientMessage(e)
+                if e.type_ == self.atoms._MIMSHEL_TRACKPAD_SAMPLE && e.format == 32 =>
+            {
+                self.receive_sample(e.window, e.data.as_data32())
             }
             XEvent::ClientMessage(e) => self
                 .dnd_message(e.window, e.type_, e.data.as_data32())
@@ -674,6 +755,10 @@ impl Popup {
     /// блокировки должен в этом случае выйти, чтобы сторож запустил его снова).
     pub fn show_lock(&self, d: &Display, w: u16, h: u16) -> Result<bool> {
         self.set_geometry(d, 0, 0, w, h)?;
+        d.conn.change_gc(
+            self.gc,
+            &x11rb::protocol::xproto::ChangeGCAux::new().graphics_exposures(0),
+        )?;
         // Непрозрачный тёмный фон окна: сервер закрашивает им окно сам в
         // момент показа. Иначе окно с прозрачностью до первого кадра программы
         // (а фон рисуется секунды) пустое — то есть прозрачное, и рабочий стол
@@ -788,6 +873,18 @@ impl Popup {
         Ok(())
     }
 
+    /// Send only the changed screen pixels of an existing popup.
+    pub fn present_rect(
+        &self,
+        d: &Display,
+        image: &impl Image,
+        rect: (u32, u32, u32, u32),
+    ) -> Result<()> {
+        put_rect(d, self.window, self.gc, image.image(), rect)?;
+        d.conn.flush()?;
+        Ok(())
+    }
+
     /// Выводит картинку в часть окна: левый верхний угол — в пикселе `x`, `y`
     /// (остальное в окне не меняется).
     pub fn present_at(&self, d: &Display, pixmap: &impl Image, x: i32, y: i32) -> Result<()> {
@@ -847,6 +944,18 @@ pub(crate) fn put_at(
     for px in data.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
+    put_bgra(d, drawable, gc, &data, w, x, y)
+}
+
+fn put_bgra(
+    d: &Display,
+    drawable: u32,
+    gc: u32,
+    data: &[u8],
+    w: usize,
+    x: i32,
+    y: i32,
+) -> Result<()> {
     let max_rows = (d.conn.maximum_request_bytes().saturating_sub(64) / (w * 4)).max(1);
     for (n, rows) in data.chunks(max_rows * w * 4).enumerate() {
         d.conn.put_image(

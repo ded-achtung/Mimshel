@@ -1,8 +1,8 @@
 # NEXT — ближайшие шаги
 
-Updated on 2026-12-13.
+Updated on 2026-12-28.
 
-The current milestone is `v0.0.8-alpha` on `master`.
+The current milestone is `v0.0.9-alpha` on `master`.
 **Название проекта:** Mimshel (Мимшел); команда `mimshel` (прежняя `shell` — ссылка).
 
 Этот файл — живой список следующей работы. Пункты здесь не означают, что они уже реализованы или подтверждены тестированием.
@@ -69,5 +69,7 @@ The current milestone is `v0.0.8-alpha` on `master`.
 **v0.0.7-alpha (2026-12-03)** adds the folder list view, refreshes the desktop during long file operations and avoids a home-directory scan at startup. The laptop checks covered X11 file updates and startup with 1,000 home-directory entries.
 
 **v0.0.8-alpha (2026-12-13)** brings trackpad gestures, a window overview, workspace switching, tabbed folders and redesigned settings to X11. The laptop checks covered returning to the desktop from Apps with a trackpad swipe.
+
+**v0.0.9-alpha (2026-12-28)** adds screenshots, live wallpapers, per-app swipe bindings and batch renaming. The dock supports scrolling and keyboard navigation. The nested compositor now restores maximized windows after fullscreen and keeps panels clear of fullscreen clients.
 
 **Wayland phase 1 started (2026-10-31):** the platform boundary — `crates/platform`, the door `apps/mimshel/src/platform.rs`, parts moved one at a time (`docs/platform.md`; the copy window first, the rest by Codex).

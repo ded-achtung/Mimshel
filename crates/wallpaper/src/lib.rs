@@ -5,6 +5,8 @@
 //! и растягиваются на весь экран. Чтобы на плавных переходах не было полос
 //! (в 8 битах на цвет их видно), в конце добавляется едва заметный шум.
 
+pub mod scenes;
+
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Paint, PathBuilder,
     Pixmap, PixmapPaint, Point, RadialGradient, Shader, SpreadMode, Transform,
@@ -16,10 +18,20 @@ pub enum Style {
     Waves,
     Space,
     Aurora,
+    Meteor,
+    Lagoon,
+    Fireflies,
 }
 
 impl Style {
-    pub const ALL: [Style; 3] = [Style::Waves, Style::Space, Style::Aurora];
+    pub const ALL: [Style; 6] = [
+        Style::Waves,
+        Style::Space,
+        Style::Aurora,
+        Style::Meteor,
+        Style::Lagoon,
+        Style::Fireflies,
+    ];
 
     /// Имя в настройках.
     pub fn name(self) -> &'static str {
@@ -27,6 +39,9 @@ impl Style {
             Style::Waves => "waves",
             Style::Space => "space",
             Style::Aurora => "aurora",
+            Style::Meteor => "live:meteor",
+            Style::Lagoon => "live:lagoon",
+            Style::Fireflies => "live:fireflies",
         }
     }
 
@@ -53,6 +68,7 @@ pub fn draw(style: Style, w: u32, h: u32) -> Option<Pixmap> {
         Style::Waves => waves_sky(&mut soft),
         Style::Space => nebula(&mut soft, &mut rng),
         Style::Aurora => aurora(&mut soft),
+        _ => return scenes::landscape(style, w, h),
     }
     blur(&mut soft, (sw / 40).max(2) as usize);
     let mut pm = Pixmap::new(w, h)?;
@@ -66,7 +82,7 @@ pub fn draw(style: Style, w: u32, h: u32) -> Option<Pixmap> {
     match style {
         Style::Waves => waves(&mut pm),
         Style::Space => stars(&mut pm, &mut rng),
-        Style::Aurora => {}
+        _ => {}
     }
     dither(&mut pm, &mut rng);
     Some(pm)

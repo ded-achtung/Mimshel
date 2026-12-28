@@ -62,7 +62,35 @@ pub fn draw(l: &Layout, scene: Scene, fonts: &mut Fonts) -> Option<Pixmap> {
         }
     };
     darken(&mut pm, 0.88);
+    controls(l, pm, scene.face, scene.user, fonts, false)
+}
 
+/// Static controls over video. Keep the centre clear and shade the clock
+/// and password area even when the picture underneath turns bright.
+pub fn video_overlay(
+    l: &Layout,
+    face: Option<Pixmap>,
+    user: &str,
+    fonts: &mut Fonts,
+) -> Option<Pixmap> {
+    let (w, h) = (u32::try_from(l.w).ok()?, u32::try_from(l.h).ok()?);
+    let mut pm = Pixmap::new(w, h)?;
+    for (y, row) in pm.pixels_mut().chunks_exact_mut(w as usize).enumerate() {
+        let edge = (y as f32 / h as f32 - 0.47).abs();
+        let alpha = (28. + 106. * (edge * 3.).min(1.)) as u8;
+        row.fill(tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, alpha)?);
+    }
+    controls(l, pm, face, user, fonts, true)
+}
+
+fn controls(
+    l: &Layout,
+    mut pm: Pixmap,
+    face: Option<Pixmap>,
+    user: &str,
+    fonts: &mut Fonts,
+    video: bool,
+) -> Option<Pixmap> {
     let s = l.s as f32;
     let (px, py, pw, ph) = (
         l.pill_x as f32,
@@ -71,13 +99,19 @@ pub fn draw(l: &Layout, scene: Scene, fonts: &mut Fonts) -> Option<Pixmap> {
         l.pill_h as f32,
     );
     // Матовое стекло: под полем размыто.
-    let radius = round(14.0 * l.s).max(4) as usize;
-    blur_region(&mut pm, l.pill_x, l.pill_y, l.pill_w, l.pill_h, radius);
+    if !video {
+        let radius = round(14.0 * l.s).max(4) as usize;
+        blur_region(&mut pm, l.pill_x, l.pill_y, l.pill_w, l.pill_h, radius);
+    }
     if let Some(pill) = rounded(px, py, pw, ph, ph / 2.0) {
         let id = Transform::identity();
         pm.fill_path(
             &pill,
-            &paint([255, 255, 255, 56]),
+            &paint(if video {
+                [45, 49, 58, 158]
+            } else {
+                [255, 255, 255, 56]
+            }),
             FillRule::Winding,
             id,
             None,
@@ -91,17 +125,17 @@ pub fn draw(l: &Layout, scene: Scene, fonts: &mut Fonts) -> Option<Pixmap> {
 
     let a = l.avatar as f32;
     let (ax, ay) = (((l.w - l.avatar) / 2) as f32, l.avatar_y as f32);
-    draw_avatar(&mut pm, scene.face, scene.user, ax, ay, a, fonts);
+    draw_avatar(&mut pm, face, user, ax, ay, a, fonts);
 
     let name = Style {
         size: (17.0 * s).round(),
         color: [255, 255, 255, 255],
         weight: 600,
     };
-    let nw = fonts.measure(scene.user, &name);
+    let nw = fonts.measure(user, &name);
     fonts.draw_pixels(
         &mut pm,
-        scene.user,
+        user,
         &name,
         ((l.w as f32 - nw) / 2.0).round(),
         l.name_y as f32 + text_shift(&name),
@@ -378,6 +412,30 @@ mod tests {
 
     fn background() -> (Layout, Pixmap) {
         background_at(640, 400)
+    }
+
+    #[test]
+    fn video_shades_the_controls_and_leaves_the_picture_visible() {
+        let l = Layout::new(960, 600);
+        let mut fonts = Fonts::new("Inter");
+        let base = video_overlay(&l, None, "ded", &mut fonts).unwrap();
+        let centre = base.pixel(1, 300).unwrap().alpha();
+        assert!(centre > 0 && centre < 50);
+        assert!(base.pixel(1, l.time_y as u32).unwrap().alpha() > centre);
+        assert!(base.pixel(480, l.ind_y as u32).unwrap().alpha() > 200);
+        let mut state = Frame {
+            time: "15:31",
+            date: "Monday",
+            placeholder: "Password",
+            typed: 0,
+            phase: Phase::Idle,
+            message: "",
+        };
+        let empty = frame(&l, &base, &state, &mut fonts).unwrap();
+        state.typed = 4;
+        let dots = frame(&l, &base, &state, &mut fonts).unwrap();
+        assert_ne!(empty.data(), dots.data());
+        assert_eq!(empty.pixel(1, 300), dots.pixel(1, 300));
     }
 
     #[test]

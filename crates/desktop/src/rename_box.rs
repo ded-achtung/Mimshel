@@ -69,7 +69,11 @@ impl RenameBox {
         match k.key {
             Key::Return => self.commit(),
             Key::Escape => RenameResult::Cancel,
-            _ => match self.field.key(k) {
+            Key::Char('a') if k.ctrl => {
+                self.field.select_all();
+                RenameResult::Redraw
+            }
+            _ => match self.field.key_with_selection(k) {
                 Edit::Changed | Edit::Moved => RenameResult::Redraw,
                 Edit::Ignored => RenameResult::Nothing,
             },

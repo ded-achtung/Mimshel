@@ -10,7 +10,7 @@ use mimshel_text::{Fonts, Style};
 use tiny_skia::{FillRule, FilterQuality, PixmapPaint, Rect, Stroke, Transform};
 
 use crate::Dock;
-use crate::layout::{PAD_BOTTOM, SEPARATOR};
+use crate::layout::{ARROW, PAD_BOTTOM, PAD_X, SEPARATOR};
 use mimshel_widgets::shape::{circle, paint, rounded};
 
 use mimshel_core::theme::{alpha, current as theme};
@@ -67,11 +67,34 @@ impl Dock {
             );
         }
 
-        let max = self.max_icon();
-        let quality = PixmapPaint {
-            quality: FilterQuality::Bicubic,
-            ..PixmapPaint::default()
-        };
+        let page = self.page();
+        if page.paged() {
+            let side = PAD_X + ARROW / 2.0;
+            let cy = (bottom + top) / 2.0;
+            for (cx, arrow, enabled) in [
+                (bar_x + side, "‹", page.start > 0),
+                (bar_x + bar_w - side, "›", page.end < page.total),
+            ] {
+                let style = Style {
+                    size: 23.0,
+                    weight: 600,
+                    color: if enabled {
+                        theme().text()
+                    } else {
+                        theme().off()
+                    },
+                };
+                let x = cx - fonts.measure(arrow, &style) / 2.0;
+                fonts.draw(
+                    &mut pm,
+                    arrow,
+                    &style,
+                    x,
+                    cy - style.line_height() / 2.0,
+                    None,
+                );
+            }
+        }
         let mut hovered = None;
         let dragged = self.drag.map(|d| d.index);
         for s in &slots {
@@ -94,16 +117,7 @@ impl Dock {
             let jump = self.bounce(&item.key, now) * self.look.icon as f32;
             let ix = s.center() - s.size / 2.0;
             let iy = bottom - PAD_BOTTOM - s.size - jump;
-            let icon = match (&item.app, item.windows.first()) {
-                (Some(app), _) => app.icon.as_deref().and_then(|n| icons.get(n, max)),
-                (None, Some(&w)) => self.window_icon(w),
-                (None, None) => None,
-            };
-            if let Some(icon) = icon {
-                let k = s.size / icon.width() as f32;
-                let t = Transform::from_scale(k, k).post_translate(ix, iy);
-                pm.draw_pixmap(0, 0, icon.as_ref(), &quality, t, None);
-            }
+            self.draw_icon(&mut pm, fonts, icons, item, (ix, iy, s.size));
             if let Some(&percent) = self.progress.get(&item.key) {
                 let w = s.size.max(12.0);
                 let x = s.center() - w / 2.0;
@@ -179,6 +193,80 @@ impl Dock {
         pm
     }
 
+    /// One rendering path for the dock and the icon following the pointer.
+    fn draw_icon(
+        &self,
+        pm: &mut Canvas,
+        fonts: &mut Fonts,
+        icons: &mut Icons,
+        item: &crate::Item,
+        (x, y, size): (f32, f32, f32),
+    ) {
+        let icon = item
+            .app
+            .as_ref()
+            .and_then(|app| app.icon.as_deref())
+            .and_then(|name| icons.get(name, self.max_icon()))
+            .or_else(|| item.windows.iter().find_map(|&w| self.window_icon(w)));
+        if let Some(icon) = icon {
+            let k = size / icon.width() as f32;
+            let t = Transform::from_scale(k, k).post_translate(x, y);
+            let quality = PixmapPaint {
+                quality: FilterQuality::Bicubic,
+                ..PixmapPaint::default()
+            };
+            pm.draw_pixmap(0, 0, icon.as_ref(), &quality, t, None);
+            return;
+        }
+        Self::draw_initial(pm, fonts, &item.name, x, y, size);
+    }
+
+    pub(crate) fn draw_initial(
+        pm: &mut Canvas,
+        fonts: &mut Fonts,
+        name: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+    ) {
+        let pad = size * 0.07;
+        if let Some(tile) = rounded(
+            x + pad,
+            y + pad,
+            size - 2.0 * pad,
+            size - 2.0 * pad,
+            size * 0.19,
+        ) {
+            pm.fill_path(
+                &tile,
+                &paint(theme().selected()),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        let label = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        let style = Style {
+            size: size * 0.51,
+            weight: 600,
+            color: theme().text(),
+        };
+        let left = x + (size - fonts.measure(&label, &style)) / 2.0;
+        fonts.draw(
+            pm,
+            &label,
+            &style,
+            left,
+            y + (size - style.line_height()) / 2.0,
+            Some(size),
+        );
+    }
+
     /// Картинка перетаскиваемого значка (для окна, которое едет за мышью) и
     /// где в ней середина иконки. Утащен прочь закреплённый — над ним «Удалить».
     pub fn drag_image(&self, fonts: &mut Fonts, icons: &mut Icons) -> Option<(Canvas, (f32, f32))> {
@@ -191,20 +279,7 @@ impl Dock {
         let top = if label.is_some() { th + 8.0 } else { 0.0 };
         let w = size.max(tw).ceil();
         let mut pm = Canvas::new(w as u32, (top + size).ceil() as u32)?;
-        let icon = match (&item.app, item.windows.first()) {
-            (Some(app), _) => app.icon.as_deref().and_then(|n| icons.get(n, size as u32)),
-            (None, Some(&win)) => self.window_icon(win),
-            (None, None) => None,
-        };
-        if let Some(icon) = icon {
-            let k = size / icon.width() as f32;
-            let t = Transform::from_scale(k, k).post_translate((w - size) / 2.0, top);
-            let quality = PixmapPaint {
-                quality: FilterQuality::Bicubic,
-                ..PixmapPaint::default()
-            };
-            pm.draw_pixmap(0, 0, icon.as_ref(), &quality, t, None);
-        }
+        self.draw_icon(&mut pm, fonts, icons, item, ((w - size) / 2.0, top, size));
         if let Some(text) = label {
             tip(&mut pm, fonts, text, ((w - tw) / 2.0).round(), 0.0);
         }
@@ -303,6 +378,22 @@ mod tests {
     }
 
     #[test]
+    fn missing_launcher_and_theme_still_draw_a_drag_icon() {
+        let mut fonts = Fonts::new("Inter");
+        let mut icons = Icons::with_dirs("none", vec![], vec![]);
+        let mut d = dock();
+        for i in [0, 1] {
+            if i == 1 {
+                d.items[i].app.as_mut().unwrap().icon = None;
+            }
+            d.start_drag(i, 700.0, d.window_height() as f32 - 30.0);
+            let (pm, _) = d.drag_image(&mut fonts, &mut icons).unwrap();
+            assert!(pm.pixels().iter().filter(|p| p.alpha() > 100).count() > 500);
+            d.cancel_drag();
+        }
+    }
+
+    #[test]
     fn renders_bar_dot_and_tooltip() {
         let mut fonts = Fonts::new("Inter");
         let mut icons = Icons::with_dirs("none", vec![], vec![]);
@@ -313,7 +404,7 @@ mod tests {
         assert_eq!((pm.width(), pm.height()), (1600, d.window_height()));
         let bar = d.bar_rect(d.window_height());
         // Полоса тёмная полупрозрачная, над ней пусто.
-        let inside = pm.pixel(bar.x as u32 + 30, bar.y as u32 + 30).unwrap();
+        let inside = pm.pixel(bar.x as u32 + 5, bar.y as u32 + 30).unwrap();
         assert!(inside.alpha() > 150 && inside.red() < 60);
         assert_eq!(pm.pixel(bar.x as u32 + 30, 2).unwrap().alpha(), 0);
         // Точка под Firefox (второй значок).

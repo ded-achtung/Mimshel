@@ -21,12 +21,13 @@ impl Rect {
 }
 
 /// Прятать ли док. `bar` — где док стоит, когда виден; `active` — рамка
-/// активного окна и развёрнуто ли оно; `pointer_inside` — указатель над доком
+/// активного окна, maximized — развёрнуто ли оно; `pointer_inside` — указатель над доком
 /// (тогда док не прячется никогда).
 pub fn should_hide(
     mode: DockHide,
     bar: Rect,
-    active: Option<(Rect, bool)>,
+    active: Option<Rect>,
+    maximized: bool,
     pointer_inside: bool,
 ) -> bool {
     if pointer_inside {
@@ -35,8 +36,8 @@ pub fn should_hide(
     match mode {
         DockHide::Never => false,
         DockHide::Auto => true,
-        DockHide::Smart => active.is_some_and(|(r, _)| r.overlaps(&bar)),
-        DockHide::Maximized => active.is_some_and(|(_, maximized)| maximized),
+        DockHide::Smart => active.is_some_and(|r| r.overlaps(&bar)),
+        DockHide::Maximized => maximized,
     }
 }
 
@@ -62,16 +63,16 @@ mod tests {
 
     #[test]
     fn modes() {
-        let low = Some((win(900, 500), false)); // доходит до дока
-        let high = Some((win(100, 500), false));
-        let max = Some((win(0, 1413), true));
-        assert!(should_hide(DockHide::Smart, BAR, low, false));
-        assert!(!should_hide(DockHide::Smart, BAR, high, false));
-        assert!(!should_hide(DockHide::Smart, BAR, None, false));
-        assert!(!should_hide(DockHide::Smart, BAR, low, true));
-        assert!(should_hide(DockHide::Auto, BAR, None, false));
-        assert!(!should_hide(DockHide::Never, BAR, max, false));
-        assert!(should_hide(DockHide::Maximized, BAR, max, false));
-        assert!(!should_hide(DockHide::Maximized, BAR, low, false));
+        let low = Some(win(900, 500));
+        let high = Some(win(100, 500));
+        assert!(should_hide(DockHide::Smart, BAR, low, false, false));
+        assert!(!should_hide(DockHide::Smart, BAR, high, false, false));
+        assert!(!should_hide(DockHide::Smart, BAR, None, false, false));
+        assert!(!should_hide(DockHide::Smart, BAR, low, false, true));
+        assert!(should_hide(DockHide::Auto, BAR, None, false, false));
+        assert!(!should_hide(DockHide::Never, BAR, low, true, false));
+        assert!(should_hide(DockHide::Maximized, BAR, None, true, false));
+        assert!(!should_hide(DockHide::Maximized, BAR, low, false, false));
+        assert!(!should_hide(DockHide::Maximized, BAR, None, true, true));
     }
 }

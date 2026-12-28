@@ -2,7 +2,7 @@
 //! the last frame and are never armed if the user disabled motion.
 use super::*;
 use mimshel_core::theme::mix;
-use mimshel_core::trackpad::Gesture;
+use mimshel_core::trackpad::{Gesture, Rules};
 use std::time::{Duration, Instant};
 
 mod test_area;
@@ -20,10 +20,7 @@ pub(super) struct Preview {
 
 impl Preview {
     pub fn visible(&self, key: &str) -> bool {
-        self.tab != 0
-            || !Gesture::ALL
-                .into_iter()
-                .any(|g| g.key() == key && g.fingers() != self.fingers())
+        self.tab != 0 || gesture_for_row(key).is_none_or(|g| g.fingers() == self.fingers())
     }
 
     fn fingers(&self) -> u32 {
@@ -48,7 +45,90 @@ impl Preview {
     }
 }
 
+fn gesture_for_row(key: &str) -> Option<Gesture> {
+    if let Some(rule) = key.strip_prefix("manage.swipe.") {
+        Gesture::from_key(rule.split_once('.')?.0)
+    } else {
+        Gesture::from_key(key)
+    }
+}
+
+/// Keep global controls intact. The UI can display inherited bindings without
+/// persisting a second copy, so future global changes still take effect.
+pub(super) fn swipe_rows(
+    lang: Language,
+    pages: &mut [Page],
+    values: &mut HashMap<String, String>,
+    running: &[String],
+) {
+    let Some(page) = pages.iter_mut().find(|p| p.id == "trackpad") else {
+        return;
+    };
+    let PageKind::Rows(groups) = &mut page.kind else {
+        return;
+    };
+    let rows = &mut groups[0].rows;
+    let rules = Rules::parse(
+        values
+            .get("trackpad.rules")
+            .into_iter()
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )
+    .unwrap_or_default();
+    let apps = running
+        .iter()
+        .map(String::as_str)
+        .chain(rules.apps())
+        .collect::<std::collections::BTreeSet<_>>();
+    values.retain(|key, _| !key.starts_with("manage.swipe."));
+    let scope = "local.swipe_app";
+    if let Some(app) = values.get(scope).filter(|s| !s.is_empty()).cloned() {
+        if apps.contains(app.as_str()) {
+            for row in rows.iter_mut() {
+                let Some(g) = gesture_for_row(&row.key) else {
+                    continue;
+                };
+                if let Control::Choice(options) = &mut row.control {
+                    options.insert(0, ("inherit".into(), t(lang, "trackpad.inherit").into()));
+                    row.key = format!("manage.swipe.{}.{app}", g.short());
+                    values.insert(
+                        row.key.clone(),
+                        rules.get(&app, g).map_or("inherit", |a| a.name()).into(),
+                    );
+                }
+            }
+        } else {
+            values.remove(scope);
+        }
+    }
+    if apps.is_empty() {
+        return;
+    }
+    let mut options = vec![(String::new(), t(lang, "trackpad.all_apps").into())];
+    options.extend(apps.into_iter().map(|app| (app.into(), app.into())));
+    rows.insert(
+        1,
+        Row {
+            key: scope.into(),
+            label: t(lang, "trackpad.app").into(),
+            hint: None,
+            control: Control::Choice(options),
+        },
+    );
+}
+
 impl SettingsView {
+    pub fn set_swipe_apps(&mut self, apps: Vec<String>) -> bool {
+        if self.swipe_apps == apps {
+            return false;
+        }
+        self.swipe_apps = apps;
+        self.rebuild();
+        true
+    }
+
     pub(super) fn pad_fingers(&mut self, n: u32) -> Action {
         if self.pad.fingers() == n {
             return Action::Nothing;
@@ -80,6 +160,7 @@ impl SettingsView {
 
     pub(super) fn pad_tab(&mut self, tab: usize) -> Action {
         self.pad.select(tab);
+        self.focus = None;
         // A motion can follow the click in the same event batch. Old row
         // targets would preview the previous group before the next frame.
         self.hits.retain(|(_, hit)| {
@@ -100,7 +181,7 @@ impl SettingsView {
         let Some(g) = self
             .rows()
             .get(index)
-            .and_then(|row| Gesture::ALL.into_iter().find(|g| g.key() == row.key))
+            .and_then(|row| gesture_for_row(&row.key))
         else {
             return;
         };
@@ -240,7 +321,17 @@ impl SettingsView {
         let x = PAD + device_w + 33.;
         let room = PAD + w - x - 10.;
         let (heading, subtitle) = if let Some(g) = self.pad.selected {
-            let action = format!("trackpad.{}", self.value(g.key()));
+            let scoped = self.value(&format!(
+                "manage.swipe.{}.{}",
+                g.short(),
+                self.value("local.swipe_app")
+            ));
+            let binding = if matches!(scoped, "" | "inherit") {
+                self.value(g.key())
+            } else {
+                scoped
+            };
+            let action = format!("trackpad.{binding}");
             let label = if self.value("trackpad.enabled") == "false" {
                 t(self.lang, "trackpad.paused")
             } else if !self.env.trackpad {

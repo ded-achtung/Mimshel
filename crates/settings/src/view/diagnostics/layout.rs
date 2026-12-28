@@ -124,6 +124,21 @@ impl SettingsView {
             }
             y += 8.;
         }
+        let label = t(lang, "settings.summary");
+        let width = p.texts.measure(p.fonts, label, &text_style()) + 24.;
+        let r = (x, y + 8., width, 30.);
+        if r.1 < bottom {
+            fill(p.pm, r, theme().toolbar(), 7.);
+            p.text(
+                label,
+                style(13., theme().link(), 550),
+                x + 12.,
+                y + 14.,
+                width - 16.,
+            );
+            p.hit(r, Target::Summary);
+        }
+        y += 42.;
         self.diagnostics.reveal = false;
         // render() repeats the page pass if the target lies outside the viewport.
         let end = y + self.scroll + 12.;
@@ -139,6 +154,7 @@ impl SettingsView {
 }
 
 struct Detail {
+    related: Option<&'static str>,
     ok: bool,
     found: bool,
     lines: Vec<String>,
@@ -448,8 +464,11 @@ impl Painter<'_> {
             self.texts
                 .wrap(self.fonts, &check.hint, &small_style(), width)
         };
+        let related = (!check.ok && setting(check.part).is_some()).then_some(check.part);
         Detail {
+            related,
             height: 14.
+                + if related.is_some() { 26. } else { 0. }
                 + lines.len().max(1) as f32 * 17.
                 + if hint.is_empty() {
                     0.
@@ -483,6 +502,17 @@ impl Painter<'_> {
         for hint in &detail.hint {
             self.text(hint, small_style(), x + 25., top, w - 34.);
             top += HINT_H;
+        }
+        if let Some(part) = detail.related {
+            let label = t(self.lang, "settings.open_related");
+            self.text(
+                label,
+                style(12.5, theme().link(), 600),
+                x + 25.,
+                top + 3.,
+                w - 34.,
+            );
+            self.hit((x + 18., top, w - 22., 23.), Target::Related(part));
         }
     }
 }

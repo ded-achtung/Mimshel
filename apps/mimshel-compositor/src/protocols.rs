@@ -1,6 +1,7 @@
 //! Shell protocols and the policy shared by rendering and input.
 
 mod foreign;
+mod frame;
 mod layout;
 mod lock;
 
@@ -37,6 +38,7 @@ pub struct Protocols {
     foreign: ForeignToplevelListState,
     toplevels: Vec<(crate::model::WindowId, ForeignToplevelHandle)>,
     management: foreign::Management,
+    frames: frame::Frames,
     layouts: layout::Layouts,
     pub(crate) toplevels_dirty: bool,
     activation: XdgActivationState,
@@ -61,6 +63,7 @@ impl Protocols {
             ),
             toplevels: Vec::new(),
             management: foreign::Management::new(dh),
+            frames: frame::Frames::new(dh),
             layouts: layout::Layouts::new(dh),
             toplevels_dirty: true,
             activation: XdgActivationState::new::<State>(dh),
@@ -84,6 +87,7 @@ impl State {
         self.refresh_lock();
         self.arrange_layers();
         self.publish_toplevels();
+        self.publish_active_frame();
         self.publish_keyboard_layout();
     }
 
@@ -162,10 +166,25 @@ impl State {
         }
     }
 
+    /// Keep exclusive zones stable while a fullscreen window covers the
+    /// panels. Overlays and the lock screen have their own higher priority.
+    pub(crate) fn layer_visible(&self, layer: Layer) -> bool {
+        layer != Layer::Top
+            || !self.model.focus.is_some_and(|id| {
+                self.model
+                    .windows
+                    .iter()
+                    .any(|w| w.id == id && w.mode == crate::model::Mode::Fullscreen)
+            })
+    }
+
     pub(crate) fn exclusive_layer_focus(&self) -> Option<WlSurface> {
         let output = self.space.outputs().next()?;
         let map = layer_map_for_output(output);
         for kind in [Layer::Overlay, Layer::Top] {
+            if !self.layer_visible(kind) {
+                continue;
+            }
             if let Some(layer) = map.layers_on(kind).rev().find(|l| {
                 l.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive
                     && buffered(l.wl_surface())
@@ -181,7 +200,11 @@ impl State {
         let output = self.space.outputs().next()?;
         let map = layer_map_for_output(output);
         map.layer_for_surface(&focus, WindowSurfaceType::ALL)
-            .filter(|l| l.can_receive_keyboard_focus() && buffered(l.wl_surface()))
+            .filter(|l| {
+                self.layer_visible(l.layer())
+                    && l.can_receive_keyboard_focus()
+                    && buffered(l.wl_surface())
+            })
             .map(|_| focus)
     }
 
@@ -203,6 +226,9 @@ impl State {
         } else {
             [Layer::Bottom, Layer::Background]
         } {
+            if !self.layer_visible(kind) {
+                continue;
+            }
             for layer in map.layers_on(kind).rev() {
                 if !buffered(layer.wl_surface()) {
                     continue;

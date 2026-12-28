@@ -3,6 +3,7 @@
 //! вниз, потом следующая колонка левее.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use mimshel_render::Canvas;
@@ -48,7 +49,7 @@ pub struct IconGrid {
     places: Vec<Slot>,
     /// Запомненные клетки по имени файла: куда значок перетащили или где
     /// создали папку. У остальных — первая свободная клетка.
-    saved: HashMap<String, Slot>,
+    saved: HashMap<OsString, Slot>,
     /// Где можно ставить значки (без строки меню и дока).
     area: Rect,
     /// Выделенные значки (по возрастанию).
@@ -177,12 +178,12 @@ impl IconGrid {
     }
 
     /// Запомненные клетки (сохранить в файл).
-    pub fn saved(&self) -> &HashMap<String, Slot> {
+    pub fn saved(&self) -> &HashMap<OsString, Slot> {
         &self.saved
     }
 
     /// Клетки, прочитанные из файла.
-    pub fn set_saved(&mut self, saved: HashMap<String, Slot>) {
+    pub fn set_saved(&mut self, saved: HashMap<OsString, Slot>) {
         self.saved = saved;
         self.layout();
     }
@@ -196,7 +197,7 @@ impl IconGrid {
             .map(|i| i.path.clone())
             .collect();
         self.items = items;
-        let names: HashSet<String> = self.items.iter().map(file_name).collect();
+        let names: HashSet<OsString> = self.items.iter().map(file_name).collect();
         let keep: HashSet<PathBuf> = keep.into_iter().collect();
         self.saved.retain(|name, _| names.contains(name));
         self.selected = (0..self.items.len())
@@ -302,9 +303,9 @@ impl IconGrid {
     }
 
     /// Запомнить клетку для файла с этим именем (значок появится там).
-    pub fn place_name(&mut self, name: &str, slot: Slot) {
+    pub fn place_name(&mut self, name: impl AsRef<OsStr>, slot: Slot) {
         self.freeze();
-        self.saved.insert(name.to_string(), slot);
+        self.saved.insert(name.as_ref().to_owned(), slot);
         self.layout();
     }
 
@@ -321,13 +322,14 @@ impl IconGrid {
     }
 
     /// Файл переименовали — клетка остаётся за ним.
-    pub fn rename_saved(&mut self, old: &str, new: &str) {
+    pub fn rename_saved(&mut self, old: impl AsRef<OsStr>, new: impl AsRef<OsStr>) {
+        let (old, new) = (old.as_ref(), new.as_ref());
         if let Some(slot) = self.saved.remove(old) {
-            self.saved.insert(new.to_string(), slot);
+            self.saved.insert(new.to_owned(), slot);
         } else if let Some(i) = self.items.iter().position(|it| file_name(it) == old) {
             // Значок стоял в клетке по порядку — запомнить её, чтобы новое
             // имя (другое место по алфавиту) не сдвинуло значок.
-            self.saved.insert(new.to_string(), self.places[i]);
+            self.saved.insert(new.to_owned(), self.places[i]);
         }
     }
 
@@ -555,10 +557,10 @@ impl IconGrid {
 }
 
 /// Имя файла значка — по нему запоминается клетка.
-fn file_name(item: &Item) -> String {
+fn file_name(item: &Item) -> OsString {
     item.path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(OsStr::to_owned)
         .unwrap_or_default()
 }
 
@@ -598,6 +600,7 @@ mod tests {
 
     fn item(name: &str) -> Item {
         Item {
+            id: None,
             path: PathBuf::from(format!("/стол/{name}")),
             name: name.into(),
             kind: Kind::File,
@@ -743,19 +746,20 @@ mod tests {
 
     #[test]
     fn long_names_wrap_in_two_lines() {
-        let mut fonts = Fonts::new("Inter");
+        let mut fonts = Fonts::new("DejaVu Sans");
         assert_eq!(
             label_lines(&mut fonts, "Проекты", &LABEL, LABEL_W),
             ["Проекты"]
         );
+        // Fit part of the second word regardless of font substitution.
+        let width = fonts.measure("Очень дли", &LABEL);
         let lines = label_lines(
             &mut fonts,
             "Очень длинное название документа.pdf",
             &LABEL,
-            LABEL_W,
+            width,
         );
-        assert_eq!(lines.len(), 2);
-        assert!(fonts.measure(&lines[0], &LABEL) <= LABEL_W);
-        assert_eq!(lines[0], "Очень", "по пробелу, не посреди слова");
+        assert_eq!(lines, ["Очень", "длинное название документа.pdf"]);
+        assert!(fonts.measure(&lines[0], &LABEL) <= width);
     }
 }

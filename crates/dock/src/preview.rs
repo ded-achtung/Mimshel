@@ -24,6 +24,8 @@ pub struct PreviewCard {
 pub struct Preview {
     pub key: String,
     pub cards: Vec<PreviewCard>,
+    /// Link to the full window list if only a subset fits on screen.
+    pub more: Option<String>,
     /// Карточка под указателем.
     pub hover: Option<usize>,
 }
@@ -35,6 +37,7 @@ const PAD: f32 = 10.0;
 const GAP: f32 = 10.0;
 /// Между картинкой и заголовком.
 const TITLE_GAP: f32 = 6.0;
+const MORE_H: f32 = 30.0;
 const RADIUS: f32 = 10.0;
 
 const BG: [u8; 4] = [0x28, 0x28, 0x28, 0xf0];
@@ -62,7 +65,7 @@ impl Preview {
     pub fn size(&self) -> (u32, u32) {
         let n = self.cards.len().max(1) as f32;
         let w = 2.0 * PAD + n * THUMB_W as f32 + (n - 1.0) * GAP;
-        let h = 2.0 * PAD + Self::card_h();
+        let h = 2.0 * PAD + Self::card_h() + if self.more.is_some() { MORE_H } else { 0.0 };
         (w as u32, h.ceil() as u32)
     }
 
@@ -82,9 +85,20 @@ impl Preview {
         })
     }
 
+    pub fn more_at(&self, x: f32, y: f32) -> bool {
+        let (w, h) = self.size();
+        self.more.is_some()
+            && x >= PAD
+            && x < w as f32 - PAD
+            && y >= h as f32 - PAD - MORE_H + 4.0
+            && y < h as f32 - PAD
+    }
+
     /// Указатель сдвинулся. `true` — подсветка поменялась.
     pub fn motion(&mut self, x: f32, y: f32) -> bool {
-        let hover = self.card_at(x, y);
+        let hover = self
+            .card_at(x, y)
+            .or_else(|| self.more_at(x, y).then_some(self.cards.len()));
         let changed = hover != self.hover;
         self.hover = hover;
         changed
@@ -151,11 +165,46 @@ impl Preview {
                     let path = tiny_skia::PathBuilder::from_rect(r);
                     pm.stroke_path(&path, &paint(FRAME), &stroke, Transform::identity(), None);
                 }
+            } else {
+                crate::Dock::draw_initial(
+                    &mut pm,
+                    fonts,
+                    &card.title,
+                    x + (THUMB_W as f32 - 64.0) / 2.0,
+                    y + (THUMB_H as f32 - 64.0) / 2.0,
+                    64.0,
+                );
             }
             let tw = fonts.measure(&card.title, &TITLE).min(THUMB_W as f32);
             let tx = (x + (THUMB_W as f32 - tw) / 2.0).round();
             let ty = y + THUMB_H as f32 + TITLE_GAP;
             fonts.draw(&mut pm, &card.title, &TITLE, tx, ty, Some(THUMB_W as f32));
+        }
+        if let Some(label) = &self.more {
+            let top = hf - PAD - MORE_H + 4.0;
+            let bg = if self.hover == Some(self.cards.len()) {
+                HOVER
+            } else {
+                EDGE
+            };
+            if let Some(path) = rounded(PAD, top, wf - 2.0 * PAD, MORE_H - 4.0, 6.0) {
+                pm.fill_path(
+                    &path,
+                    &paint(bg),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            let x = (wf - fonts.measure(label, &TITLE)) / 2.0;
+            fonts.draw(
+                &mut pm,
+                label,
+                &TITLE,
+                x,
+                top + (MORE_H - 4.0 - TITLE.line_height()) / 2.0,
+                None,
+            );
         }
         pm
     }
@@ -206,6 +255,7 @@ mod tests {
     fn preview(n: usize) -> Preview {
         Preview {
             key: "firefox.desktop".into(),
+            more: None,
             cards: (0..n)
                 .map(|i| PreviewCard {
                     window: 10 + i as u32,
@@ -215,6 +265,19 @@ mod tests {
                 .collect(),
             hover: None,
         }
+    }
+
+    #[test]
+    fn overflow_link_has_its_own_hit_box() {
+        let mut p = preview(4);
+        let (w, h) = p.size();
+        assert!(!p.more_at(100.0, h as f32));
+        p.more = Some("Ещё 20".into());
+        assert_eq!(p.size(), (w, h + MORE_H as u32));
+        assert_eq!(p.card_at(100.0, h as f32), None);
+        assert!(p.more_at(100.0, h as f32));
+        assert!(p.motion(100.0, h as f32));
+        assert_eq!(p.hover, Some(4));
     }
 
     #[test]
@@ -260,8 +323,11 @@ mod tests {
         assert!(red.red() > 150 && red.green() < 60);
         // Подсветка второй карточки светлее фона.
         let (x1, y1) = Preview::card_pos(1);
-        let lit = pm.pixel((x1 + 100.0) as u32, (y1 + 62.0) as u32).unwrap();
+        let lit = pm.pixel((x1 + 100.0) as u32, (y1 + 2.0) as u32).unwrap();
         let bg = pm.pixel((x0 + 100.0) as u32, (y0 + 2.0) as u32).unwrap();
         assert!(lit.red() > bg.red(), "{lit:?} {bg:?}");
+        // В центре карточки без снимка и значка есть плитка с буквой.
+        let tile = pm.pixel((x1 + 100.0) as u32, (y1 + 62.0) as u32).unwrap();
+        assert_ne!(tile, lit);
     }
 }

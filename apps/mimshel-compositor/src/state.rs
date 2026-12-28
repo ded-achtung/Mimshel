@@ -80,7 +80,7 @@ pub struct State {
     shm: ShmState,
     xdg: XdgShellState,
     _decoration: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
-    requested_modes: Vec<(ToplevelSurface, crate::model::Mode)>,
+    requested_modes: Vec<(ToplevelSurface, crate::model::Mode, bool)>,
     /// Window whose button group is hovered.
     pub hovered: Option<crate::model::WindowId>,
     /// Whether the current left-button press belongs to a compositor control.
@@ -106,6 +106,9 @@ pub struct State {
     pub pointer_handle: smithay::input::pointer::PointerHandle<Self>,
     /// Current logical pointer position.
     pub pointer: Point<f64, Logical>,
+    // Smithay exposes the current target but not its last origin.
+    pub(crate) pointer_origin: Option<Point<f64, Logical>>,
+    pub(crate) pointer_time: u32,
     /// Whether the pointer is inside the host window.
     pub pointer_inside: bool,
     /// Current interactive operation.
@@ -191,6 +194,8 @@ impl State {
             keyboard_layouts,
             pointer_handle,
             pointer: (0.0, 0.0).into(),
+            pointer_origin: None,
+            pointer_time: 0,
             pointer_inside: false,
             drag: None,
             dnd_icon: None,
@@ -255,6 +260,9 @@ impl State {
         if !dead.is_empty() {
             self.sync_focus();
         }
+        if self.dirty || !dead.is_empty() || self.pointer_origin.is_none() {
+            self.refresh_pointer();
+        }
     }
 
     /// Apply the policy stack and positions to the desktop space.
@@ -295,8 +303,16 @@ impl State {
             self.model.set_mode(id, mode);
             self.model.rect(id).map(|r| (r.width, r.height))
         } else {
-            self.requested_modes.retain(|(t, _)| t != surface);
-            self.requested_modes.push((surface.clone(), mode));
+            let from_maximized = mode == Mode::Fullscreen
+                && self
+                    .requested_modes
+                    .iter()
+                    .any(|(t, previous, was_maximized)| {
+                        t == surface && (*previous == Mode::Maximized || *was_maximized)
+                    });
+            self.requested_modes.retain(|(t, ..)| t != surface);
+            self.requested_modes
+                .push((surface.clone(), mode, from_maximized));
             let area = self.model.area;
             match mode {
                 Mode::Maximized => Some((
@@ -333,6 +349,11 @@ impl State {
         surface.send_pending_configure();
         self.sync_positions();
         self.sync_focus();
+    }
+
+    pub(crate) fn leave_fullscreen(&mut self, id: crate::model::WindowId) {
+        self.model.exit_fullscreen(id);
+        self.configure_windows();
     }
 
     /// Publish geometry and state after output resize or restoring a hidden window.
@@ -558,15 +579,19 @@ impl CompositorHandler for State {
                     let decorated = server_decorated(top);
                     if let Some(record) = self.model.windows.iter_mut().find(|w| w.id == id) {
                         record.decorated = decorated;
+                        size_hints(&root, record);
                     }
                     let requested = self
                         .requested_modes
                         .iter()
-                        .find(|(t, _)| t == top)
-                        .map(|(_, m)| *m);
-                    self.requested_modes.retain(|(t, _)| t != top);
+                        .find(|(t, ..)| t == top)
+                        .map(|(_, m, from_maximized)| (*m, *from_maximized));
+                    self.requested_modes.retain(|(t, ..)| t != top);
                     self.windows.push((id, window));
-                    if let Some(mode) = requested {
+                    if let Some((mode, from_maximized)) = requested {
+                        if from_maximized {
+                            self.model.set_mode(id, crate::model::Mode::Maximized);
+                        }
                         self.model.set_mode(id, mode);
                     }
                     self.sync_positions();
@@ -581,6 +606,9 @@ impl CompositorHandler for State {
                 window.on_commit();
                 if buffered {
                     let size = window.geometry().size;
+                    if let Some(record) = self.model.windows.iter_mut().find(|w| w.id == id) {
+                        size_hints(&root, record);
+                    }
                     let Some(mut rect) = self.model.rect(id) else {
                         return;
                     };
@@ -642,7 +670,7 @@ impl XdgShellHandler for State {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.pending.retain(|w| w.toplevel() != Some(&surface));
-        self.requested_modes.retain(|(t, _)| t != &surface);
+        self.requested_modes.retain(|(t, ..)| t != &surface);
         if let Some(index) = self
             .windows
             .iter()
@@ -691,7 +719,27 @@ impl XdgShellHandler for State {
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        self.request_mode(&surface, crate::model::Mode::Normal);
+        use crate::model::Mode;
+        if let Some(&(id, _)) = self
+            .windows
+            .iter()
+            .find(|(_, w)| w.toplevel() == Some(&surface))
+        {
+            self.leave_fullscreen(id);
+        } else if let Some((_, Mode::Fullscreen, maximized)) =
+            self.requested_modes.iter().find(|(t, ..)| t == &surface)
+        {
+            self.request_mode(
+                &surface,
+                if *maximized {
+                    Mode::Maximized
+                } else {
+                    Mode::Normal
+                },
+            );
+        } else {
+            surface.send_configure();
+        }
     }
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
@@ -810,6 +858,19 @@ impl smithay::wayland::dmabuf::DmabufHandler for State {
 }
 smithay::delegate_dmabuf!(State);
 
+/// Size hints are double-buffered: read the committed XDG surface state,
+/// including changes after the first buffer has been mapped.
+fn size_hints(surface: &WlSurface, record: &mut crate::model::Window) {
+    smithay::wayland::compositor::with_states(surface, |state| {
+        let mut hints = state
+            .cached_state
+            .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+        let current = hints.current();
+        record.min_size = (current.min_size.w, current.min_size.h);
+        record.max_size = (current.max_size.w, current.max_size.h);
+    });
+}
+
 /// Whether the client has accepted compositor decorations (also the default without the protocol).
 pub fn server_decorated(top: &ToplevelSurface) -> bool {
     use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
@@ -857,8 +918,8 @@ impl State {
         } else if let Some(mode) = self
             .requested_modes
             .iter()
-            .find(|(t, _)| t == &top)
-            .map(|(_, m)| *m)
+            .find(|(t, ..)| t == &top)
+            .map(|(_, m, _)| *m)
         {
             self.request_mode(&top, mode);
         }

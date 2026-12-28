@@ -113,6 +113,17 @@ pub fn background(wallpaper: &str, w: i64, h: i64) -> Option<PathBuf> {
     cached.exists().then_some(cached)
 }
 
+/// The same account image as on the poster, rendered once per screen size.
+pub fn video_overlay(
+    layout: &Layout,
+    user: &str,
+    fonts: &mut mimshel_text::Fonts,
+) -> Option<tiny_skia::Pixmap> {
+    let a = u32::try_from(layout.avatar).ok()?;
+    let face = mimshel_icons::render_file(&home().join(".face"), a, a, mimshel_icons::Fit::Cover);
+    mimshel_lock::video_overlay(layout, face, user, fonts)
+}
+
 /// Нарисовать фон (если готового с тем же ключом нет) и вернуть путь к нему.
 pub fn draw_background(wallpaper: &Path, w: i64, h: i64) -> Result<PathBuf, String> {
     let dir = mimshel_core::names::dir_in(&home().join(".cache")).join("lock");

@@ -23,7 +23,7 @@ enum Watched {
     Apps,
     /// Родитель ещё не созданной папки с ярлыками: важно только появление
     /// папки с этим именем (например, `applications` в `~/.local/share`).
-    ParentOf(OsString),
+    ParentOf(Vec<OsString>),
 }
 
 pub struct Watcher {
@@ -94,22 +94,40 @@ impl Watcher {
             | WatchMask::MOVED_TO
             | WatchMask::DELETE_SELF
             | WatchMask::MOVE_SELF;
-        let parent_mask = WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::ONLYDIR;
-
+        let old = std::mem::take(&mut self.watches);
+        // Use the same mask for all registrations. Inotify returns the same
+        // descriptor if a directory is also the ancestor of another root.
+        let mask = apps_mask | WatchMask::ONLYDIR;
         for root in self.roots.clone() {
             if root.is_dir() {
-                let mut dirs = Vec::new();
-                collect_dirs(&root, &mut dirs);
-                for dir in dirs {
-                    // Нет прав или папка уже пропала — просто пропускаем.
-                    if let Ok(wd) = self.inotify.watches().add(&dir, apps_mask) {
+                crate::index::walk(&root, |dir, is_dir| {
+                    if is_dir && let Ok(wd) = self.inotify.watches().add(dir, mask) {
                         self.watches.insert(wd, Watched::Apps);
                     }
+                });
+            } else {
+                // In a fresh profile even .local/share may not exist yet.
+                for child in root.ancestors() {
+                    let (Some(parent), Some(name)) = (child.parent(), child.file_name()) else {
+                        break;
+                    };
+                    let Ok(wd) = self.inotify.watches().add(parent, mask) else {
+                        continue;
+                    };
+                    if let Watched::ParentOf(names) = self
+                        .watches
+                        .entry(wd)
+                        .or_insert_with(|| Watched::ParentOf(Vec::new()))
+                    {
+                        names.push(name.to_owned());
+                    }
+                    break;
                 }
-            } else if let (Some(parent), Some(name)) = (root.parent(), root.file_name())
-                && let Ok(wd) = self.inotify.watches().add(parent, parent_mask)
-            {
-                self.watches.insert(wd, Watched::ParentOf(name.to_owned()));
+            }
+        }
+        for wd in old.into_keys() {
+            if !self.watches.contains_key(&wd) {
+                let _ = self.inotify.watches().remove(wd);
             }
         }
     }
@@ -125,22 +143,11 @@ fn is_important(watched: Option<&Watched>, mask: EventMask, name: Option<&OsStr>
             mask.intersects(EventMask::ISDIR | EventMask::DELETE_SELF | EventMask::MOVE_SELF)
                 || name.is_some_and(|n| Path::new(n).extension() == Some(OsStr::new("desktop")))
         }
-        Some(Watched::ParentOf(wanted)) => name == Some(wanted.as_os_str()),
-        None => false,
-    }
-}
-
-/// Папка и все вложенные папки.
-fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
-    out.push(dir.to_path_buf());
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for item in read.flatten() {
-        let path = item.path();
-        if path.is_dir() {
-            collect_dirs(&path, out);
+        Some(Watched::ParentOf(wanted)) => {
+            mask.intersects(EventMask::MOVE_SELF | EventMask::DELETE_SELF)
+                || name.is_some_and(|n| wanted.iter().any(|w| w == n))
         }
+        None => false,
     }
 }
 
@@ -187,6 +194,26 @@ mod tests {
             }
         }
         panic!("no refresh during a continuous stream of changes");
+    }
+
+    #[test]
+    fn watches_missing_ancestors_and_sibling_roots() {
+        let base = TempDir::new("watch-deep");
+        let rx = start(vec![
+            base.0.join("left/share/applications"),
+            base.0.join("right/share/applications"),
+        ]);
+        for name in ["left", "right"] {
+            base.write(
+                &format!("{name}/share/applications/test.desktop"),
+                "[Desktop Entry]\n",
+            );
+            rx.recv_timeout(SOON).unwrap();
+        }
+        std::fs::remove_dir_all(base.0.join("left")).unwrap();
+        rx.recv_timeout(SOON).unwrap();
+        base.write("left/share/applications/again.desktop", "[Desktop Entry]\n");
+        rx.recv_timeout(SOON).unwrap();
     }
 
     #[test]

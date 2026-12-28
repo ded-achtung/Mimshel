@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod backup;
+pub mod config_store;
 pub mod crash;
 pub mod displays;
 pub mod doctor;
@@ -14,8 +15,10 @@ pub mod gtk_links;
 pub mod kept;
 pub mod keyboards;
 pub mod lock;
+pub mod movie;
 pub mod parts;
 pub mod paths;
+pub mod playback;
 pub mod png_icons;
 pub mod report;
 pub mod shortcuts;

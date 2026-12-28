@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mimshel_core::input::{Key, KeyPress, latin};
-use mimshel_desktop::files::{Item, Kind};
+use mimshel_desktop::files::{FileId, Item, Kind};
 use mimshel_desktop::icon_grid::label_lines;
 use mimshel_icons::Icons;
 use mimshel_render::Canvas;
@@ -22,6 +22,8 @@ use mimshel_widgets::shape::{paint, rounded};
 use tiny_skia::{FillRule, FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use crate::places::{Place, Section};
+mod batch;
+pub use batch::{BatchRename, RenameStep};
 mod navigation;
 pub use navigation::Preview;
 
@@ -36,7 +38,22 @@ const STATUS_H: f32 = 30.0;
 const LIST_HEADER_H: f32 = 30.0;
 const LIST_ICON: u32 = 20;
 const LIST_NAME_X: f32 = 38.0;
-const SIZE_COLUMN: f32 = 92.0;
+const SIZE_COLUMN: f32 = 104.0;
+const DATE_COLUMN: f32 = 170.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Column {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Sort {
+    by: Column,
+    descending: bool,
+}
 /// Картинка значка файла.
 pub const ICON: u32 = 56;
 const PAD: f32 = 10.0;
@@ -172,6 +189,7 @@ pub enum Action {
         y: f32,
     },
     Rename(PathBuf),
+    BatchRename,
     Trash(Vec<PathBuf>),
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
@@ -228,13 +246,105 @@ enum SideRow {
     Place(usize),
 }
 
+/// Keep the scanner's items once. Filtering only changes the mapping from
+/// screen positions to the original listing, never the path or icon buffers.
+#[derive(Default)]
+struct VisibleItems {
+    all: Vec<Item>,
+    order: Vec<usize>,
+    sorted: Vec<usize>,
+    folded: Vec<String>,
+    // Only callers that explicitly need a contiguous filtered slice pay for it.
+    slice: std::sync::OnceLock<Vec<Item>>,
+}
+
+impl VisibleItems {
+    // The scanner already returns folders first, each group sorted by
+    // name. Keep that order for ties and avoid re-sorting on each keystroke.
+    fn sort(&mut self, sort: Sort) {
+        self.sorted.clear();
+        if sort == Sort::default() {
+            return;
+        }
+        self.sorted.extend(0..self.all.len());
+        self.sorted.sort_by(|&a, &b| {
+            let (left, right) = (&self.all[a], &self.all[b]);
+            (left.kind != Kind::Folder)
+                .cmp(&(right.kind != Kind::Folder))
+                .then_with(|| {
+                    let order = match sort.by {
+                        Column::Name => a.cmp(&b),
+                        Column::Size => left.size.cmp(&right.size),
+                        Column::Modified => left
+                            .id
+                            .map(|v| v.modified)
+                            .cmp(&right.id.map(|v| v.modified)),
+                    };
+                    if sort.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                })
+        });
+    }
+
+    fn filter(&mut self, search: &str) {
+        self.slice.take();
+        self.order.clear();
+        if self.sorted.is_empty() {
+            self.order.extend(0..self.all.len());
+        } else {
+            self.order.extend_from_slice(&self.sorted);
+        }
+        if search.is_empty() {
+            return;
+        }
+        let needle = search.to_lowercase();
+        if self.folded.is_empty() {
+            self.folded = self
+                .all
+                .iter()
+                .map(|item| item.name.to_lowercase())
+                .collect();
+        }
+        self.order.retain(|&i| self.folded[i].contains(&needle));
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+    fn get(&self, i: usize) -> Option<&Item> {
+        self.order.get(i).map(|&j| &self.all[j])
+    }
+    fn iter(&self) -> impl Iterator<Item = &Item> {
+        self.order.iter().map(|&i| &self.all[i])
+    }
+    fn as_slice(&self) -> &[Item] {
+        if self.sorted.is_empty() && self.len() == self.all.len() {
+            &self.all
+        } else {
+            self.slice.get_or_init(|| self.iter().cloned().collect())
+        }
+    }
+}
+
+impl std::ops::Index<usize> for VisibleItems {
+    type Output = Item;
+    fn index(&self, i: usize) -> &Item {
+        &self.all[self.order[i]]
+    }
+}
+
 pub struct FolderView {
     nav: navigation::Navigation,
     dir: PathBuf,
     home: PathBuf,
     /// Все файлы папки и те, что видны (с поиском — только подходящие).
-    all: Vec<Item>,
-    items: Vec<Item>,
+    items: VisibleItems,
     places: Vec<Place>,
     /// Особые папки (Документы, Загрузки…) — своими значками.
     special: Vec<(PathBuf, &'static str)>,
@@ -243,6 +353,7 @@ pub struct FolderView {
     size: (f32, f32),
     scroll: f32,
     layout: Layout,
+    sort: Sort,
     side_scroll: f32,
     /// Выделенные (по возрастанию) и с какого начинать выделение с Shift.
     selected: Vec<usize>,
@@ -289,8 +400,7 @@ impl FolderView {
             nav: navigation::Navigation::default(),
             dir,
             home: PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
-            all: Vec::new(),
-            items: Vec::new(),
+            items: VisibleItems::default(),
             places,
             special: Vec::new(),
             back: Vec::new(),
@@ -298,6 +408,7 @@ impl FolderView {
             size: (w as f32, h as f32),
             scroll: 0.0,
             layout: Layout::Grid,
+            sort: Sort::default(),
             side_scroll: 0.0,
             selected: Vec::new(),
             anchor: None,
@@ -351,7 +462,7 @@ impl FolderView {
     }
 
     pub fn items(&self) -> &[Item] {
-        &self.items
+        self.items.as_slice()
     }
 
     pub fn set_places(&mut self, places: Vec<Place>) -> bool {
@@ -382,8 +493,28 @@ impl FolderView {
             .collect()
     }
 
-    fn selected_paths(&self) -> Vec<PathBuf> {
-        self.selected_items().into_iter().map(|i| i.path).collect()
+    pub fn selected_entries(&self) -> impl ExactSizeIterator<Item = &Item> {
+        self.selected.iter().map(|&i| &self.items[i])
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn item(&self, index: usize) -> &Item {
+        &self.items[index]
+    }
+
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.items.iter().position(|item| item.path == path)
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selected
+            .iter()
+            .filter_map(|&i| self.items.get(i))
+            .map(|item| item.path.clone())
+            .collect()
     }
 
     /// Новый список файлов папки (сразу после перехода и после перемен).
@@ -400,13 +531,14 @@ impl FolderView {
                 item.icons.insert(0, (*icon).to_string());
             }
         }
-        self.all = items;
         self.loaded = true;
         self.drop_target = None;
         self.last_click = None;
-        self.apply_search();
+        self.update_visible(Some(items));
+        self.restore_position();
         if let Some(path) = self.pending_select.take() {
-            match self.items.iter().position(|i| i.path == path) {
+            let position = self.items.iter().position(|i| i.path == path);
+            match position {
                 Some(i) => {
                     self.select(Some(i));
                     self.ensure_visible(i);
@@ -418,32 +550,91 @@ impl FolderView {
 
     /// Видны файлы, в имени которых есть текст поиска (без учёта регистра).
     fn apply_search(&mut self) {
-        // By path, in a set: with a plain list this was files × selected
-        // comparisons on every refresh — a stall in a big folder after Ctrl+A.
-        let keep: std::collections::HashSet<PathBuf> = self.selected_paths().into_iter().collect();
+        self.update_visible(None);
+    }
+
+    fn update_visible(&mut self, listing: Option<Vec<Item>>) {
         // The Shift anchor follows its file; a number kept from the old
         // list pointed at another file or past the end of the new one.
         let anchor = self
             .anchor
             .and_then(|i| self.items.get(i))
             .map(|i| i.path.clone());
-        let needle = self.search.to_lowercase();
-        self.items = self
-            .all
-            .iter()
-            .filter(|i| needle.is_empty() || i.name.to_lowercase().contains(&needle))
-            .cloned()
-            .collect();
-        self.selected = (0..self.items.len())
-            .filter(|&i| keep.contains(&self.items[i].path))
-            .collect();
+        let pressed = self
+            .press
+            .as_ref()
+            .and_then(|p| self.items.get(p.index))
+            .map(|i| i.path.clone());
+        if let Some(all) = listing {
+            let mut next = VisibleItems {
+                all,
+                ..Default::default()
+            };
+            next.sort(self.sort);
+            next.filter(&self.search);
+            if !self.selected.is_empty() {
+                let keep: std::collections::HashSet<(&Path, Option<FileId>)> = self
+                    .selected
+                    .iter()
+                    .filter_map(|&i| self.items.get(i))
+                    .map(|item| (item.path.as_path(), item.id))
+                    .collect();
+                self.selected = next
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        keep.contains(&(item.path.as_path(), item.id)).then_some(i)
+                    })
+                    .collect();
+            }
+            self.items = next;
+        } else {
+            // Search alone never changes the underlying indices.
+            let mut selected = vec![false; self.items.all.len()];
+            for &i in &self.selected {
+                selected[self.items.order[i]] = true;
+            }
+            self.items.filter(&self.search);
+            self.selected = self
+                .items
+                .order
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &source)| selected[source].then_some(i))
+                .collect();
+        }
         self.anchor = anchor.and_then(|a| self.items.iter().position(|i| i.path == a));
+        // A refresh may land between button down and up. Keep the gesture
+        // attached to the original path, including during a drag.
+        if let Some(mut press) = self.press.take() {
+            if let Some(index) = pressed.and_then(|p| self.items.iter().position(|i| i.path == p)) {
+                press.index = index;
+                self.press = Some(press);
+            } else if press.collapse {
+                self.select(None);
+            }
+        }
         self.scroll = self.scroll.min(self.max_scroll());
     }
 
     /// Выделить файл, когда он появится в списке.
     pub fn select_later(&mut self, path: PathBuf) {
         self.pending_select = Some(path);
+    }
+
+    pub fn reveal_created(&mut self, path: PathBuf) {
+        if !self.search.is_empty() {
+            self.input = None;
+            self.search.clear();
+            self.apply_search();
+        }
+        self.pending_select = None;
+        if let Some(i) = self.index_of(&path) {
+            self.select(Some(i));
+            self.ensure_visible(i);
+        } else {
+            self.select_later(path);
+        }
     }
 
     pub fn rename_started(&mut self, path: PathBuf) {
@@ -456,7 +647,8 @@ impl FolderView {
         }
         if let Some(target) = target {
             // The watcher may already have delivered the new directory contents.
-            if let Some(i) = self.items.iter().position(|item| item.path == target) {
+            let position = self.items.iter().position(|item| item.path == target);
+            if let Some(i) = position {
                 self.select(Some(i));
                 self.ensure_visible(i);
             } else {
@@ -527,11 +719,16 @@ impl FolderView {
     /// Только что перешли: список ещё не прочитан, поиск сброшен.
     fn entered(&mut self) {
         self.nav.crumbs.borrow_mut().clear();
+        self.nav.pending = None;
         self.nav.picture = None;
+        self.drop_target = None;
+        self.renaming = None;
+        self.typed.clear();
+        self.last_click = None;
+        self.sb_drag = None;
         self.free = None;
         self.pending_renames.clear();
-        self.all.clear();
-        self.items.clear();
+        self.items = VisibleItems::default();
         self.selected.clear();
         self.anchor = None;
         self.scroll = 0.0;
@@ -784,7 +981,7 @@ impl FolderView {
     /// Папка под точкой (не из переносимых) — сюда упадут файлы.
     pub fn folder_at(&self, x: f32, y: f32, except_selected: bool) -> Option<usize> {
         self.item_at(x, y)
-            .filter(|i| !(except_selected && self.selected.contains(i)))
+            .filter(|i| !(except_selected && self.selected.binary_search(i).is_ok()))
             .filter(|&i| self.items[i].kind == Kind::Folder)
     }
 
@@ -1050,6 +1247,13 @@ impl FolderView {
 
     /// Нажали кнопку мыши в точке окна (Ctrl, Shift — зажаты ли).
     pub fn press(&mut self, x: f32, y: f32, button: u8, ctrl: bool, shift: bool) -> Action {
+        // Resolve wheel and middle clicks over the tabs before handling
+        // scrolling in the file list. Keep mouse Back/Forward global.
+        if matches!(button, 1..=5)
+            && let Some(action) = self.tab_click(x, y, button)
+        {
+            return action;
+        }
         if matches!(button, 4 | 5) && x < SIDEBAR_W && y >= TOOLBAR_H {
             let delta = if button == 4 {
                 -SCROLL_STEP
@@ -1068,6 +1272,34 @@ impl FolderView {
             1 | 3 => {}
             _ => return Action::Nothing,
         }
+        if button == 1
+            && self.layout == Layout::List
+            && (self.files_top()..self.files_top() + LIST_HEADER_H).contains(&y)
+        {
+            let (left, _, width, _) = self.content();
+            if (left..left + width).contains(&x) {
+                let from_right = left + width - PAD - x;
+                let by = if from_right <= SIZE_COLUMN {
+                    Column::Size
+                } else if self.date_width() > 0.0 && from_right <= SIZE_COLUMN + DATE_COLUMN {
+                    Column::Modified
+                } else {
+                    Column::Name
+                };
+                let descending = if self.sort.by == by {
+                    !self.sort.descending
+                } else {
+                    by != Column::Name
+                };
+                self.sort = Sort { by, descending };
+                self.items.sort(self.sort);
+                self.update_visible(None);
+                self.last_click = None;
+                self.hover = Hit::Nothing;
+                self.scroll = 0.0;
+                return Action::Redraw;
+            }
+        }
         // The scrollbar: take the thumb and drag it; a press beside the
         // thumb brings it there first (as in macOS with «jump to here»).
         if button == 1
@@ -1082,9 +1314,6 @@ impl FolderView {
             };
             self.sb_drag = Some(grab);
             return Action::Redraw;
-        }
-        if let Some(action) = self.tab_click(x, y, button) {
-            return action;
         }
         let hit = self.hit(x, y);
         if button == 1 && hit == Hit::PathField && self.input.is_none() && self.search.is_empty() {
@@ -1240,7 +1469,13 @@ impl FolderView {
         if let Some((start, _)) = self.band {
             self.band = Some((start, (x, y)));
             let (bx, by, bw, bh) = band_rect(start, (x, y));
-            let inside: Vec<usize> = (0..self.items.len())
+            // Only rows touched by the rectangle can intersect it. Allow
+            // one extra row for grid labels that reach past the cell edge.
+            let (_, top, _, height) = self.cell(0);
+            let columns = self.columns();
+            let first = (((by - top) / height) as usize).saturating_sub(1) * columns;
+            let end = (((by + bh - top) / height) as usize + 1) * columns;
+            let inside: Vec<usize> = (first..end.min(self.items.len()))
                 .filter(|&i| {
                     let (ix, iy, iw, ih) = self.item_rect(i);
                     ix < bx + bw && bx < ix + iw && iy < by + bh && by < iy + ih
@@ -1288,6 +1523,12 @@ impl FolderView {
         Action::Nothing
     }
 
+    pub fn cancel_drag(&mut self) {
+        self.press = None;
+        self.drop_target = None;
+        self.last_click = None;
+    }
+
     /// Значок, который тащат (ведущий), если тащат.
     pub fn dragged(&self) -> Option<usize> {
         self.press.as_ref().filter(|p| p.dragging).map(|p| p.index)
@@ -1307,7 +1548,10 @@ impl FolderView {
     // ---- Клавиши ----
 
     pub fn key(&mut self, k: KeyPress) -> Action {
-        if self.input.is_some() {
+        let tab_shortcut = k.ctrl
+            && (k.key == Key::Tab
+                || matches!(k.key, Key::Char(c) if latin(c) == 't' || (k.shift && latin(c) == 'n')));
+        if self.input.is_some() && !tab_shortcut {
             return self.input_key(k);
         }
         if k.ctrl {
@@ -1389,7 +1633,8 @@ impl FolderView {
                     Some(item) => Action::Rename(item.path.clone()),
                     None => Action::Nothing,
                 },
-                _ => Action::Nothing,
+                [] => Action::Nothing,
+                _ => Action::BatchRename,
             },
             Key::Delete if !self.selected.is_empty() => Action::Trash(self.selected_paths()),
             Key::Escape if !self.search.is_empty() => {
@@ -1447,7 +1692,7 @@ impl FolderView {
     /// The contents of the folder or the current selection.
     fn status(&self) -> String {
         if let Some(error) = self.read_error {
-            let key = if self.all.is_empty() {
+            let key = if self.items.all.is_empty() {
                 "folder.retry_read"
             } else {
                 "folder.partial_read"
@@ -1460,7 +1705,11 @@ impl FolderView {
         if !self.pending_renames.is_empty() {
             return mimshel_core::i18n::t(self.language, "folder.renaming").into();
         }
-        let items = self.selected_items();
+        let items: Vec<&Item> = self
+            .selected
+            .iter()
+            .filter_map(|&i| self.items.get(i))
+            .collect();
         match &items[..] {
             [] => {
                 let folders = self.items.iter().filter(|i| i.kind == Kind::Folder).count();
@@ -1668,7 +1917,7 @@ impl FolderView {
         };
         let (x, y, cw, _) = self.cell(i);
         let (x, y) = (x - origin.0, y - origin.1);
-        let selected = self.selected.contains(&i) || self.drop_target == Some(i);
+        let selected = self.selected.binary_search(&i).is_ok() || self.drop_target == Some(i);
         let renaming = self.renaming.as_ref() == Some(&item.path);
         if self.layout == Layout::List {
             let row = (x, y + 1.0, cw, theme().density(34.0, 28.0) - 2.0);
@@ -1705,7 +1954,7 @@ impl FolderView {
                     &label_style(),
                     x + LIST_NAME_X,
                     y + (theme().density(34.0, 28.0) - label_style().line_height()) / 2.0,
-                    Some(cw - LIST_NAME_X - SIZE_COLUMN),
+                    Some((cw - LIST_NAME_X - SIZE_COLUMN - self.date_width()).max(1.0)),
                 );
             }
             let size = if item.kind == Kind::Folder {
@@ -1713,6 +1962,27 @@ impl FolderView {
             } else {
                 human_size(self.language, item.size)
             };
+            if self.date_width() > 0.0
+                && let Some(id) = item.id
+            {
+                let time = id.modified.0;
+                let (year, month, day) =
+                    mimshel_core::crash::civil_from_days(time.div_euclid(86400));
+                let minutes = time.rem_euclid(86400) / 60;
+                let value = format!(
+                    "{year:04}-{month:02}-{day:02}  {:02}:{:02}",
+                    minutes / 60,
+                    minutes % 60
+                );
+                fonts.draw(
+                    pm,
+                    &value,
+                    &status_style(),
+                    x + cw - SIZE_COLUMN - DATE_COLUMN + 8.0,
+                    y + (self.cell_h() - status_style().line_height()) / 2.0,
+                    Some(DATE_COLUMN - 12.0),
+                );
+            }
             let left = x + cw - 12.0 - fonts.measure(&size, &status_style());
             fonts.draw(
                 pm,
@@ -1812,6 +2082,14 @@ impl FolderView {
         fill_rounded(pm, (right - w, y, w, bar_h), w / 2.0, color);
     }
 
+    fn date_width(&self) -> f32 {
+        if self.content().2 >= 490.0 {
+            DATE_COLUMN
+        } else {
+            0.0
+        }
+    }
+
     fn draw_list_header(&self, pm: &mut Canvas, fonts: &mut Fonts) {
         use mimshel_core::i18n::t;
         let (x, bottom, w, _) = self.content();
@@ -1822,17 +2100,38 @@ impl FolderView {
             theme().line(),
         );
         let y = self.files_top() + (LIST_HEADER_H - heading_style().line_height()) / 2.0;
+        let label = |column, key| {
+            let suffix = if column != self.sort.by {
+                ""
+            } else if self.sort.descending {
+                " ▼"
+            } else {
+                " ▲"
+            };
+            format!("{}{suffix}", t(self.language, key))
+        };
+        let right = x + w - PAD;
         fonts.draw(
             pm,
-            t(self.language, "folder.name"),
+            &label(Column::Name, "folder.name"),
             &heading_style(),
             x + PAD + LIST_NAME_X,
             y,
-            None,
+            Some((w - 2.0 * PAD - LIST_NAME_X - SIZE_COLUMN - self.date_width()).max(1.0)),
         );
-        let size = t(self.language, "folder.size");
-        let left = x + w - PAD - 12.0 - fonts.measure(size, &heading_style());
-        fonts.draw(pm, size, &heading_style(), left, y, None);
+        if self.date_width() > 0.0 {
+            fonts.draw(
+                pm,
+                &label(Column::Modified, "folder.modified"),
+                &heading_style(),
+                right - SIZE_COLUMN - DATE_COLUMN + 8.0,
+                y,
+                Some(DATE_COLUMN - 12.0),
+            );
+        }
+        let size = label(Column::Size, "folder.size");
+        let left = right - 12.0 - fonts.measure(&size, &heading_style());
+        fonts.draw(pm, &size, &heading_style(), left, y, None);
     }
 
     fn current_place(&self) -> Option<usize> {
@@ -2353,11 +2652,197 @@ mod tests {
 
     fn item(name: &str, kind: Kind) -> Item {
         Item {
+            id: None,
             path: PathBuf::from(format!("/дом/{name}")),
             name: name.into(),
             kind,
             icons: vec![],
             size: 1000,
+        }
+    }
+
+    #[test]
+    fn search_reuses_items_and_resets_keys_after_refresh() {
+        let mut v = view(0);
+        v.set_items(vec![
+            item("Январь", Kind::File),
+            item("Февраль", Kind::File),
+        ]);
+        let original = v.items[0].name.as_ptr();
+        v.select_all();
+        v.search = "ян".into();
+        v.apply_search();
+        assert_eq!(v.items[0].name.as_ptr(), original);
+        assert_eq!(v.selected, [0]);
+        assert_eq!(v.items()[0].name, "Январь");
+        v.set_items(vec![
+            item("Декабрь", Kind::File),
+            item("Январь", Kind::File),
+        ]);
+        assert_eq!(v.items()[0].name, "Январь");
+        v.search.clear();
+        v.apply_search();
+        assert_eq!(v.selected, [1]);
+    }
+
+    #[test]
+    fn tab_strip_consumes_middle_button_and_wheel_only_in_its_bounds() {
+        let mut v = view(3);
+        v.new_tab();
+        v.navigate("/дом/B".into());
+        let (x, y) = (SIDEBAR_W + 30.0, TOOLBAR_H + 12.0);
+        assert_eq!(v.press(x, y, 4, false, false), Action::Load);
+        assert_eq!(v.dir(), Path::new("/дом"));
+        assert_eq!(v.press(x, y, 5, false, false), Action::Load);
+        assert_eq!(v.dir(), Path::new("/дом/B"));
+        v.set_items(view(200).items.all);
+        assert_eq!(v.press(x, 190.0, 5, false, false), Action::Redraw);
+        assert!(v.scroll > 0.0);
+        assert_eq!(v.dir(), Path::new("/дом/B"));
+        assert_eq!(v.press(x, y, 2, false, false), Action::Redraw);
+        assert_eq!(v.dir(), Path::new("/дом/B"));
+        assert_eq!(v.close_tab(), Action::Close);
+    }
+
+    #[test]
+    fn search_editor_allows_new_folder_and_reveals_it_in_either_message_order() {
+        for already_visible in [false, true] {
+            let mut v = view(6);
+            let mut all = v.items().to_vec();
+            v.key(KeyPress {
+                ctrl: true,
+                ..KeyPress::plain(Key::Char('f'))
+            });
+            v.key(KeyPress::plain(Key::Char('3')));
+            assert_eq!(
+                v.key(KeyPress {
+                    ctrl: true,
+                    shift: true,
+                    ..KeyPress::plain(Key::Char('n'))
+                }),
+                Action::NewFolder
+            );
+            let created = item("Новая папка", Kind::Folder);
+            all.insert(0, created.clone());
+            if already_visible {
+                v.set_items(all.clone());
+            }
+            v.reveal_created(created.path.clone());
+            if !already_visible {
+                v.set_items(all);
+            }
+            assert!(v.input.is_none() && v.search.is_empty());
+            assert_eq!(v.selected_paths(), [created.path]);
+        }
+    }
+
+    #[test]
+    fn last_row_stays_visible_when_the_tab_strip_appears() {
+        let mut v = view(120);
+        let all = v.items().to_vec();
+        v.change_layout(Layout::List);
+        v.key(KeyPress::plain(Key::End));
+        let before = v.selected_paths();
+        assert_eq!(v.scroll, v.max_scroll());
+        v.new_tab();
+        v.cycle_tab(false);
+        v.set_items(all);
+        assert_eq!(v.scroll, v.max_scroll());
+        assert_eq!(v.selected_paths(), before);
+        let (_, y, _, h) = v.cell(v.items.len() - 1);
+        let (_, top, _, height) = v.content();
+        assert!(y + h <= top + height);
+    }
+
+    #[test]
+    fn tab_position_survives_two_switches_before_the_listing_arrives() {
+        let mut v = view(150);
+        let all = v.items().to_vec();
+        v.change_layout(Layout::List);
+        v.search = "файл".into();
+        v.apply_search();
+        v.selected = vec![35, 38, 39];
+        v.anchor = Some(38);
+        v.scroll = 980.;
+        let id = v.tab_id();
+        let selected = v.selected_paths();
+        v.new_tab();
+        let second = v.tab_id();
+        assert_ne!(id, second);
+        assert!(v.search.is_empty());
+        v.set_items(all.clone());
+        v.scroll = 402.;
+        v.cycle_tab(false);
+        v.cycle_tab(true);
+        v.cycle_tab(false);
+        v.set_items(all.clone());
+        assert_eq!(v.tab_id(), id);
+        assert_eq!(v.search, "файл");
+        assert_eq!(v.anchor, Some(38));
+        assert_eq!(v.selected_paths(), selected);
+        assert_eq!(v.scroll, 980.);
+        v.close_tab();
+        v.set_items(all);
+        assert_eq!(v.scroll, 402.);
+        assert!(v.selected.is_empty() && !v.has_tab(id));
+    }
+
+    #[test]
+    fn list_header_sorts_both_directions_and_preserves_selection_through_search() {
+        let mut v = view(4);
+        v.change_layout(Layout::List);
+        v.items.all[1].size = 32;
+        v.items.all[2].size = 2;
+        v.items.all[3].size = 18;
+        v.selected = vec![1, 3];
+        let keep = v.selected_paths();
+        let header = TOOLBAR_H + 10.;
+        v.press(835., header, 1, false, false);
+        assert_eq!(
+            v.items().iter().map(|i| i.size).collect::<Vec<_>>(),
+            [1000, 32, 18, 2]
+        );
+        assert_eq!(v.selected_paths(), keep);
+        v.search = "файл".into();
+        v.apply_search();
+        v.press(835., header, 1, false, false);
+        assert_eq!(
+            v.items().iter().map(|i| i.size).collect::<Vec<_>>(),
+            [2, 18, 32]
+        );
+        assert_eq!(v.selected_paths(), vec![keep[1].clone(), keep[0].clone()]);
+        v.press(300., header, 1, false, false);
+        assert_eq!(v.selected_paths(), keep);
+        assert!(matches!(
+            v.key(KeyPress::plain(Key::F2)),
+            Action::BatchRename
+        ));
+    }
+
+    #[test]
+    fn band_matches_full_scan_after_scrolling_in_both_layouts() {
+        let mut v = view(500);
+        for layout in [Layout::Grid, Layout::List] {
+            v.change_layout(layout);
+            for scroll in [0., 191.5, v.max_scroll()] {
+                v.scroll = scroll;
+                for (start, end) in [
+                    ((197., 88.), (608., 260.)),
+                    ((802., 400.), (201., 111.)),
+                    ((380., 84.), (532., 85.)),
+                ] {
+                    let (bx, by, bw, bh) = band_rect(start, end);
+                    let all: Vec<_> = (0..v.items.len())
+                        .filter(|&i| {
+                            let (x, y, w, h) = v.item_rect(i);
+                            x < bx + bw && bx < x + w && y < by + bh && by < y + h
+                        })
+                        .collect();
+                    v.band = Some((start, start));
+                    v.motion(end.0, end.1);
+                    assert_eq!(all, v.selected);
+                }
+            }
         }
     }
 
@@ -2429,6 +2914,25 @@ mod tests {
         // A selection number that is stale all the same must not panic.
         v.selected = vec![7];
         assert_eq!(v.key(KeyPress::plain(Key::F2)), Action::Nothing);
+    }
+
+    #[test]
+    fn pending_click_follows_its_file_or_cancels_when_it_disappears() {
+        for names in [vec!["A", "B", "C"], vec!["C", "B"], vec!["B", "D"]] {
+            let mut v = view(2);
+            v.set_items(vec![item("B", Kind::File), item("C", Kind::File)]);
+            v.select_all();
+            let (x, y) = center(&v, 1);
+            v.press(x, y, 1, false, false);
+            v.set_items(names.iter().map(|n| item(n, Kind::File)).collect());
+            v.release(x, y);
+            let target = if names.contains(&"C") {
+                Action::Trash(vec![item("C", Kind::File).path])
+            } else {
+                Action::Nothing
+            };
+            assert_eq!(v.key(KeyPress::plain(Key::Delete)), target);
+        }
     }
 
     #[test]
@@ -2637,7 +3141,7 @@ mod tests {
         };
         assert_eq!(v.key(k), Action::Load);
         assert_eq!(v.dir(), Path::new("/дом"));
-        v.set_items(view(5).all);
+        v.set_items(view(5).items.all);
         assert_eq!(v.selected, [0], "выделена папка, из которой вышли");
         assert_eq!(v.key(KeyPress::plain(Key::Right)), Action::Redraw);
         assert_eq!(v.selected, [1]);
@@ -2883,7 +3387,7 @@ mod tests {
         );
         assert_eq!(v.dir(), Path::new("/дом"));
         v.set_special(vec![(PathBuf::from("/дом/Папка"), "folder-documents")]);
-        v.set_items(view(2).all);
+        v.set_items(view(2).items.all);
         assert_eq!(v.items()[0].icons[0], "folder-documents");
     }
 

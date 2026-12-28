@@ -13,6 +13,7 @@ pub mod shortcuts;
 pub mod theme;
 pub mod trackpad;
 pub mod uri;
+pub mod wallpaper;
 pub mod windows;
 
 /// Package version and source revision, when available at build time.

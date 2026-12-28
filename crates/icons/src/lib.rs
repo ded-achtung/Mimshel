@@ -375,7 +375,7 @@ fn render_foreign(path: &Path, size: u32) -> Option<Pixmap> {
     render_data(&data, size, size, Fit::Contain)
 }
 
-/// Limits for [`render_foreign`]: file size and pixels of a PNG or JPEG.
+/// Limits for [`render_foreign`]: file size and pixels of a raster image.
 const FOREIGN_FILE_MAX: u64 = 4 * 1024 * 1024;
 const FOREIGN_PIXELS_MAX: u64 = 2048 * 2048;
 /// Pictures by full path kept in the cache at most; past that they are
@@ -384,20 +384,28 @@ const FOREIGN_CACHED_MAX: usize = 64;
 
 /// Only bounded raster images for the file manager, never interpreted as SVG.
 pub fn preview_raster(data: &[u8], size: u32) -> Option<Pixmap> {
+    preview_raster_fit(data, size, size, Fit::Contain)
+}
+
+/// A bounded PNG/JPEG/WebP preview, also suitable for a remote thumbnail.
+pub fn preview_raster_fit(data: &[u8], width: u32, height: u32, fit: Fit) -> Option<Pixmap> {
     let (w, h) = raster_size(data)?;
     if w == 0
         || h == 0
         || w.max(h) > 16384
         || u64::from(w) * u64::from(h) > 12_000_000
-        || size > 1024
+        || width.max(height) > 1024
     {
         return None;
     }
-    render_data(data, size, size, Fit::Contain)
+    render_data(data, width, height, fit)
 }
 
-/// Width and height from a PNG or JPEG header, without decoding.
+/// Width and height from a raster header, without decoding the pixels.
 fn raster_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(b"RIFF") {
+        return Some(webp(data)?.dimensions());
+    }
     if data.starts_with(b"\x89PNG") {
         let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
         let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
@@ -448,8 +456,35 @@ fn render_data(data: &[u8], w: u32, h: u32, fit: Fit) -> Option<Pixmap> {
     Some(out)
 }
 
-/// PNG или JPEG (по первым байтам файла).
+fn webp(data: &[u8]) -> Option<image_webp::WebPDecoder<std::io::Cursor<&[u8]>>> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(data)).ok()?;
+    decoder.set_memory_limit(32 * 1024 * 1024);
+    Some(decoder)
+}
+
+/// PNG, JPEG или статичный WebP (по первым байтам файла).
 fn decode_raster(data: &[u8]) -> Option<Pixmap> {
+    if data.starts_with(b"RIFF") {
+        let mut decoder = webp(data)?;
+        let (w, h) = decoder.dimensions();
+        if decoder.is_animated() || u64::from(w) * u64::from(h) > 12_000_000 {
+            return None;
+        }
+        let mut bytes = vec![0; decoder.output_buffer_size()?];
+        decoder.read_image(&mut bytes).ok()?;
+        let mut pm = Pixmap::new(w, h)?;
+        let channels = if decoder.has_alpha() { 4 } else { 3 };
+        for (pixel, rgb) in pm.pixels_mut().iter_mut().zip(bytes.chunks_exact(channels)) {
+            *pixel = tiny_skia::ColorU8::from_rgba(
+                rgb[0],
+                rgb[1],
+                rgb[2],
+                rgb.get(3).copied().unwrap_or(255),
+            )
+            .premultiply();
+        }
+        return Some(pm);
+    }
     if data.starts_with(b"\x89PNG") {
         return Pixmap::decode_png(data).ok();
     }
@@ -504,6 +539,18 @@ fn shrink(src: &Pixmap, n: u32) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webp_posters_are_bounded_and_premultiplied() {
+        let mut data = Vec::new();
+        image_webp::WebPEncoder::new(&mut data)
+            .encode(&[255, 0, 0, 127], 1, 1, image_webp::ColorType::Rgba8)
+            .unwrap();
+        let decoded = preview_raster_fit(&data, 1, 1, Fit::Cover).unwrap();
+        assert_eq!(decoded.data(), [127, 0, 0, 127]);
+        assert!(preview_raster_fit(&data, 1025, 1, Fit::Cover).is_none());
+        assert!(preview_raster(b"RIFF....WEBP", 64).is_none());
+    }
 
     #[test]
     fn a_path_that_is_no_regular_file_is_no_picture() {

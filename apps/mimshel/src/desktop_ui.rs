@@ -32,11 +32,12 @@ use mimshel_widgets::{Menu, MenuEntry, MenuResult};
 use tiny_skia::{IntRect, Pixmap};
 
 use crate::desktop_files;
-use crate::desktop_wallpaper::{WALLPAPERS, painter, pick_file, save_wallpaper, thumb};
+use crate::desktop_wallpaper::{painter, pick_file, thumb};
 use crate::platform::{
     self, Background, Display, DragTarget, Event, Key, KeyPress, Popup, Property, SelectionOverlay,
 };
 use crate::ui::{Msg, Result};
+use mimshel_core::{i18n::t, wallpaper};
 
 /// Пункты меню стола и значков.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,6 +49,10 @@ pub enum DesktopCommand {
     Arrange,
     Terminal,
     ChangeWallpaper,
+    WallpaperSettings,
+    ToggleWallpaper,
+    ExternalWallpaper,
+    SetWallpaper,
     // На значке.
     Open,
     Rename,
@@ -69,7 +74,7 @@ pub enum DesktopMsg {
     /// Миниатюра для окна «Обои».
     Thumb(String, Pixmap),
     /// Окно выбора файла закрыто: путь к картинке или `None` (отмена).
-    Picked(Option<String>),
+    Picked(std::result::Result<Option<String>, String>),
     /// Список файлов на столе (сразу и после каждой перемены в папке).
     Files(Vec<Item>),
 }
@@ -121,6 +126,8 @@ pub struct DesktopUi {
     /// Another program's desktop window (a video wallpaper) is under ours:
     /// draw only the icons, transparent elsewhere, so it shows through.
     video: bool,
+    foreign: bool,
+    live: crate::live_wallpaper::Live,
     /// The other desktop windows last found above ours, and how many times
     /// in a row ours was put over them: with a window manager that does
     /// not put it on top, or a program that keeps raising its window back,
@@ -166,6 +173,7 @@ pub struct DesktopUi {
     full_dirty: bool,
     cells_dirty: Vec<usize>,
     /// Старые и новые прямоугольники после переноса значков: фон вокруг них.
+    video_dirty: bool,
     regions_dirty: Vec<(f32, f32, f32, f32)>,
     terminal: Vec<String>,
     /// Папки открывать своим окном папки (`parts.folders`), а не Thunar.
@@ -185,18 +193,36 @@ impl DesktopUi {
     /// without restarting the daemon. The desktop is fully redrawn on
     /// the next flush; a new wallpaper is painted by the painter thread
     /// and applied when its DesktopMsg arrives.
-    pub fn set_language(
-        &mut self,
-        d: &Display,
-        lang: mimshel_core::i18n::Language,
-        wallpaper: &str,
-    ) {
-        self.language = lang;
+    pub fn set_config(&mut self, d: &Display, config: &Config) {
+        self.language = config.language;
+        self.terminal = crate::ui::terminal_command(config);
+        self.live.configure(config);
+        self.video = self.foreign && self.live.external;
+        if let Some(picker) = &mut self.picker {
+            picker.set_current(&config.wallpaper, self.live.play, self.video);
+            self.picker_dirty = true;
+        }
         self.full_dirty = true;
-        if wallpaper != self.wallpaper {
-            self.wallpaper = wallpaper.to_string();
+        if config.wallpaper != self.wallpaper {
+            self.wallpaper.clone_from(&config.wallpaper);
             self.load_wallpaper(d);
         }
+    }
+
+    pub fn active_decoder(&self) -> Option<&'static str> {
+        self.live.active_decoder()
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.live.deadline
+    }
+
+    pub fn set_covered(&mut self, covered: bool) {
+        self.live.covered = covered;
+    }
+
+    pub fn suppress_external(&self) -> bool {
+        self.foreign && !self.live.external
     }
 
     pub fn new(d: &Display, config: &Config, tx: Sender<Msg>) -> Result<DesktopUi> {
@@ -219,6 +245,8 @@ impl DesktopUi {
             wallpaper: config.wallpaper.clone(),
             wall: None,
             video: false,
+            foreign: false,
+            live: crate::live_wallpaper::Live::default(),
             lifts: (Vec::new(), 0),
             lift: None,
             grid: IconGrid::new((0.0, 0.0, 1.0, 1.0)),
@@ -244,6 +272,7 @@ impl DesktopUi {
             typed_at: Instant::now(),
             full_dirty: false,
             cells_dirty: Vec::new(),
+            video_dirty: false,
             regions_dirty: Vec::new(),
             terminal: crate::ui::terminal_command(config),
             folders: config.folders,
@@ -257,6 +286,7 @@ impl DesktopUi {
         ui.drag_popup.pass_through(d)?;
         ui.grid.set_saved(desktop_files::load_places());
         ui.place_icons(d);
+        ui.live.configure(config);
         ui.load_wallpaper(d);
         // A video wallpaper may be running already.
         ui.check_video(d)?;
@@ -303,20 +333,33 @@ impl DesktopUi {
     }
 
     /// Нарисовать обои под нынешние мониторы (в потоке рисовальщика).
-    fn load_wallpaper(&self, d: &Display) {
+    fn load_wallpaper(&mut self, d: &Display) {
         let (sw, sh) = d.screen_pixels();
-        let _ = self.painter.send((
-            self.wallpaper.clone(),
-            (u32::from(sw), u32::from(sh)),
-            d.monitors(),
-        ));
+        let size = (u32::from(sw), u32::from(sh));
+        let mut monitors = d.monitors();
+        if monitors.is_empty() {
+            monitors.push((0, 0, size.0, size.1));
+        }
+        self.live.reset(monitors.clone());
+        // A previous full-size background can cover startup. Decode the
+        // new video in parallel with its still frame, even on a cache miss.
+        self.live.ready = wallpaper::video(&self.wallpaper)
+            && self
+                .wall
+                .as_ref()
+                .is_some_and(|p| (p.width(), p.height()) == size);
+        let _ = self.painter.send((self.wallpaper.clone(), size, monitors));
     }
 
     /// Пришло из потока.
     pub fn message(&mut self, d: &Display, msg: DesktopMsg) -> Result<()> {
         match msg {
             // Пока рисовались одни обои, могли выбрать другие — старые не ставим.
-            DesktopMsg::Wallpaper(value, image, drawn) if value == self.wallpaper => {
+            DesktopMsg::Wallpaper(value, image, drawn)
+                if value == self.wallpaper
+                    && d.screen_pixels() == (image.width() as u16, image.height() as u16) =>
+            {
+                self.live.ready = true;
                 // Сколько от выбора в окне «Обои» до обоев на столе.
                 if let Some(chosen) = self.chosen_at.take() {
                     eprintln!(
@@ -327,7 +370,8 @@ impl DesktopUi {
                     );
                 }
                 self.wall = Some(image);
-                self.full_dirty = true;
+                // A late poster is only needed if playback subsequently fails.
+                self.full_dirty |= !self.live.has_video();
             }
             DesktopMsg::Wallpaper(..) => {}
             DesktopMsg::Thumb(value, image) => {
@@ -336,17 +380,21 @@ impl DesktopUi {
                     self.picker_dirty = true;
                 }
             }
-            DesktopMsg::Picked(path) => {
-                if let Some(path) = path {
-                    self.apply(d, &path);
+            DesktopMsg::Picked(result) => {
+                match result {
+                    Ok(Some(value)) => self.apply(d, &value),
+                    Ok(None) => {}
+                    Err(e) => {
+                        desktop_files::error(&e);
+                        return Ok(());
+                    }
                 }
                 self.open_picker(d)?;
             }
             DesktopMsg::Created(path, at) => self.created(path, at),
             DesktopMsg::Renamed { path, target } => {
                 if let (Some(old), Some(name)) = (path.file_name(), target.file_name()) {
-                    self.grid
-                        .rename_saved(&old.to_string_lossy(), &name.to_string_lossy());
+                    self.grid.rename_saved(old, name);
                     desktop_files::save_places(self.grid.saved());
                 }
                 self.grid.select_path(&target);
@@ -379,6 +427,7 @@ impl DesktopUi {
         };
         let open = self.menu.is_some() || self.picker.is_some() || self.rename.is_some();
         match *ev {
+            Event::MovieFrame => true,
             Event::Button { window, .. }
             | Event::Release { window, .. }
             | Event::Motion { window, .. }
@@ -400,6 +449,11 @@ impl DesktopUi {
     }
 
     pub fn event(&mut self, d: &Display, fonts: &mut Fonts, ev: Event) -> Result<()> {
+        if ev == Event::MovieFrame {
+            self.live.buffer_updated();
+            self.video_dirty = true;
+            return Ok(());
+        }
         if let Event::Configure { window } = ev
             && d.is_screen(window)
         {
@@ -746,7 +800,7 @@ impl DesktopUi {
             if folder.is_none() {
                 slot = self.grid.free_slot_near(slot, None);
                 if let Some(n) = dest.file_name() {
-                    self.grid.place_name(&n.to_string_lossy(), slot);
+                    self.grid.place_name(n, slot);
                 }
                 // Следующий — в клетку ниже.
                 slot.1 += 1;
@@ -879,7 +933,7 @@ impl DesktopUi {
                 let path = rename.path.clone();
                 self.close_rename(d)?;
                 let tx = self.tx.clone();
-                desktop_files::rename_async(path, name, move |path, target| {
+                desktop_files::rename_async(path, name, None, move |path, target| {
                     if let Some(target) = target {
                         let _ =
                             tx.send(Msg::Desktop(Box::new(DesktopMsg::Renamed { path, target })));
@@ -901,6 +955,24 @@ impl DesktopUi {
 
     /// Меню по правому щелчку: на значке — что сделать с ним, на пустом месте
     /// — со столом.
+    fn monitor(&self, d: &Display) -> (i32, i32, u32, u32) {
+        let scale = d.scale();
+        let px = (self.menu_at.0 * scale) as i32;
+        let py = (self.menu_at.1 * scale) as i32;
+        for &(x, y, w, h) in &self.live.monitors {
+            if px >= x && px < x + w as i32 && py >= y && py < y + h as i32 {
+                return (
+                    (x as f32 / scale).round() as i32,
+                    (y as f32 / scale).round() as i32,
+                    (w as f32 / scale) as u32,
+                    (h as f32 / scale) as u32,
+                );
+            }
+        }
+        let (w, h) = d.screen_size();
+        (0, 0, w.into(), h.into())
+    }
+
     fn open_menu(
         &mut self,
         d: &Display,
@@ -917,12 +989,23 @@ impl DesktopUi {
             enabled: true,
             indent: false,
         };
-        let entries = if on_icon {
+        let mut entries = if on_icon {
             let mut e = vec![entry(
                 mimshel_core::i18n::t(self.language, "folder.open"),
                 DesktopCommand::Open,
                 false,
             )];
+            if self
+                .grid
+                .selected()
+                .is_some_and(|i| i.kind != Kind::Folder && wallpaper::supported(&i.path))
+            {
+                e.push(entry(
+                    t(self.language, "wallpaper.set"),
+                    DesktopCommand::SetWallpaper,
+                    false,
+                ));
+            }
             // Переименовать можно только один значок.
             if self.grid.selected().is_some() {
                 e.push(entry(
@@ -981,12 +1064,38 @@ impl DesktopUi {
                 ),
             ]
         };
+        if !on_icon {
+            if !self.video && wallpaper::live(&self.wallpaper) {
+                let key = if self.live.play {
+                    "wallpaper.pause_menu"
+                } else {
+                    "wallpaper.play_menu"
+                };
+                entries.push(entry(
+                    t(self.language, key),
+                    DesktopCommand::ToggleWallpaper,
+                    false,
+                ));
+            }
+            if self.foreign && !self.video {
+                entries.push(entry(
+                    t(self.language, "wallpaper.external_back"),
+                    DesktopCommand::ExternalWallpaper,
+                    false,
+                ));
+            }
+            entries.push(entry(
+                t(self.language, "wallpaper.settings"),
+                DesktopCommand::WallpaperSettings,
+                false,
+            ));
+        }
         let mut menu = Menu::new("desktop".into(), entries);
         let (w, h) = menu.measure(fonts);
         // Меню под указателем; у края экрана — сдвинуть, чтобы влезло.
-        let (sw, sh) = d.screen_size();
-        let mx = i32::from(x).min(i32::from(sw) - w as i32 - 4).max(0);
-        let my = i32::from(y).min(i32::from(sh) - h as i32 - 4).max(0);
+        let (ox, oy, sw, sh) = self.monitor(d);
+        let mx = i32::from(x).min(ox + sw as i32 - w as i32 - 4).max(ox);
+        let my = i32::from(y).min(oy + sh as i32 - h as i32 - 4).max(oy);
         self.menu_popup
             .show(d, mx as i16, my as i16, w as u16, h as u16)?;
         self.menu = Some(menu);
@@ -1049,6 +1158,18 @@ impl DesktopUi {
             }
             DesktopCommand::Terminal => desktop_files::terminal(&self.terminal, &self.dir),
             DesktopCommand::ChangeWallpaper => self.open_picker(d)?,
+            DesktopCommand::SetWallpaper => {
+                if let Some(item) = item {
+                    crate::desktop_wallpaper::set_file(item.path, self.language);
+                }
+            }
+            DesktopCommand::WallpaperSettings => Self::wallpaper_settings()?,
+            DesktopCommand::ToggleWallpaper => self.change(
+                d,
+                "look.wallpaper_play",
+                if self.live.play { "false" } else { "true" },
+            ),
+            DesktopCommand::ExternalWallpaper => self.change(d, "look.wallpaper_external", "true"),
             DesktopCommand::Open => {
                 for item in self.grid.selected_items() {
                     self.open_item(item);
@@ -1092,7 +1213,7 @@ impl DesktopUi {
             .grid
             .free_slot_near(self.grid.slot_at(at.0, at.1), None);
         if let Some(name) = path.file_name() {
-            self.grid.place_name(&name.to_string_lossy(), slot);
+            self.grid.place_name(name, slot);
             desktop_files::save_places(self.grid.saved());
         }
         self.pending_select = Some(path.clone());
@@ -1108,14 +1229,21 @@ impl DesktopUi {
 
     /// Окно «Обои» посередине экрана; миниатюры рисуются в фоне.
     fn open_picker(&mut self, d: &Display) -> Result<()> {
-        let mut picker = WallpaperPicker::new(WALLPAPERS, &self.wallpaper);
-        picker.set_language(self.language);
+        let (ox, oy, sw, sh) = self.monitor(d);
+        let values = wallpaper::gallery(&self.wallpaper, &self.live.picture, &self.live.movie);
+        let picker = WallpaperPicker::new(
+            self.language,
+            values,
+            &self.wallpaper,
+            self.live.play,
+            self.video,
+            (sw, sh),
+        );
         let (w, h) = picker.size();
-        let (sw, sh) = d.screen_size();
-        let x = (i32::from(sw) - w as i32) / 2;
-        let y = (i32::from(sh) - h as i32) / 3;
+        let x = ox + (sw as i32 - w as i32).max(0) / 2;
+        let y = oy + (sh as i32 - h as i32).max(0) / 2;
         self.picker_popup
-            .show(d, x.max(0) as i16, y.max(0) as i16, w as u16, h as u16)?;
+            .show(d, x as i16, y as i16, w as u16, h as u16)?;
         let values = picker.values();
         self.picker = Some(picker);
         self.picker_dirty = true;
@@ -1149,9 +1277,12 @@ impl DesktopUi {
                     PickerResult::Nothing
                 }
             }
-            Event::Button { window, x, y, .. } if window == popup => {
-                picker.click(f32::from(x), f32::from(y))
-            }
+            Event::Button {
+                window,
+                x,
+                y,
+                button: 1,
+            } if window == popup => picker.click(f32::from(x), f32::from(y)),
             Event::Button { .. } => PickerResult::Close,
             Event::Key(k) => picker.key(k.key),
             Event::Expose { window } if window == popup => PickerResult::Redraw,
@@ -1162,16 +1293,39 @@ impl DesktopUi {
             PickerResult::Redraw => self.picker_dirty = true,
             PickerResult::Close => self.close_picker(d)?,
             PickerResult::Apply(value) => {
-                self.apply(d, &value);
-                if let Some(picker) = &mut self.picker {
-                    picker.set_current(&value);
+                if wallpaper::supported(std::path::Path::new(&value)) {
+                    self.close_picker(d)?;
+                    let (lang, tx) = (self.language, self.tx.clone());
+                    std::thread::spawn(move || {
+                        let result = if crate::desktop_wallpaper::valid(&value) {
+                            Ok(Some(value))
+                        } else {
+                            Err(t(lang, "wallpaper.invalid").into())
+                        };
+                        let _ = tx.send(Msg::Desktop(Box::new(DesktopMsg::Picked(result))));
+                    });
+                } else {
+                    self.apply(d, &value);
                 }
-                self.picker_dirty = true;
             }
-            PickerResult::PickFile => {
-                // Окно выбора файла не получит мышь, пока «Обои» её держат.
+            PickerResult::Toggle => self.change(
+                d,
+                "look.wallpaper_play",
+                if self.live.play { "false" } else { "true" },
+            ),
+            PickerResult::Settings => {
                 self.close_picker(d)?;
-                pick_file(self.tx.clone());
+                Self::wallpaper_settings()?;
+            }
+            PickerResult::Catalog => {
+                self.close_picker(d)?;
+                if let Err(e) = crate::catalog::open() {
+                    desktop_files::error(&e.to_string());
+                }
+            }
+            PickerResult::PickFile(movie) => {
+                self.close_picker(d)?;
+                pick_file(self.tx.clone(), self.language, movie);
             }
         }
         Ok(())
@@ -1187,14 +1341,25 @@ impl DesktopUi {
     /// Поставить обои: запомнить в настройках, перерисовать стол и фон
     /// блокировки. Служба не перезапускается.
     fn apply(&mut self, d: &Display, value: &str) {
-        if let Err(e) = save_wallpaper(value) {
-            eprintln!("Обои не сохранены в настройках: {e}");
-        }
-        self.wallpaper = value.to_string();
-        if self.chosen_at.replace(Instant::now()).is_some() {
+        if value != self.wallpaper && self.chosen_at.replace(Instant::now()).is_some() {
             self.skipped += 1;
         }
-        self.load_wallpaper(d);
+        self.change(d, "look.wallpaper", value);
+    }
+
+    fn change(&mut self, d: &Display, key: &str, value: &str) {
+        match crate::setup::write_setting(key, value, true) {
+            Ok(_) => self.set_config(d, &crate::ui::load_config()),
+            Err(crate::setup::SetError::Value(_, e) | crate::setup::SetError::Write(e)) => {
+                desktop_files::error(&e)
+            }
+        }
+    }
+
+    fn wallpaper_settings() -> std::io::Result<()> {
+        let mut command = std::process::Command::new(crate::guard::own_exe());
+        command.args(["settings", "wallpaper"]);
+        crate::ui::spawn_detached(command)
     }
 
     /// Открыть значок: папку — своим окном папки (если оно включено),
@@ -1214,7 +1379,13 @@ impl DesktopUi {
         self.close_picker(d)
     }
 
-    pub fn flush(&mut self, d: &Display, fonts: &mut Fonts, icons: &mut Icons) -> Result<()> {
+    pub fn flush(
+        &mut self,
+        d: &Display,
+        fonts: &mut Fonts,
+        icons: &mut Icons,
+        overlay: bool,
+    ) -> Result<()> {
         if self.menu_dirty {
             self.menu_dirty = false;
             if let Some(menu) = &self.menu {
@@ -1230,6 +1401,33 @@ impl DesktopUi {
         self.flush_rename(d, fonts)?;
         self.flush_drag(d, fonts, icons)?;
         self.flush_band(d)?;
+        let had_frame = self.live.has_video();
+        let changes = self.live.tick(
+            &self.wallpaper,
+            self.video,
+            overlay,
+            d.movie_playback(),
+            Some(&self.window),
+            Instant::now(),
+        );
+        self.full_dirty |= had_frame != self.live.has_video();
+        use crate::live_wallpaper::Change;
+        let present = std::mem::take(&mut self.video_dirty)
+            || matches!(changes, Change::Video | Change::Poster)
+            || self.full_dirty
+            || !self.regions_dirty.is_empty()
+            || !self.cells_dirty.is_empty();
+        let k = d.scale();
+        if let Change::Regions(rects) = changes {
+            for r in rects {
+                self.regions_dirty.push((
+                    r.x() as f32 / k,
+                    r.y() as f32 / k,
+                    r.width() as f32 / k,
+                    r.height() as f32 / k,
+                ));
+            }
+        }
         if self.full_dirty {
             self.full_dirty = false;
             self.cells_dirty.clear();
@@ -1237,8 +1435,14 @@ impl DesktopUi {
             self.draw_all(d, fonts, icons)?;
         } else {
             // Старые клетки нужно очистить даже если значка в них больше нет.
+            let mut patches = Vec::new();
             for region in std::mem::take(&mut self.regions_dirty) {
-                self.draw_region(d, fonts, icons, region)?;
+                if let Some(patch) = self.draw_region(d, fonts, icons, region) {
+                    patches.push(patch);
+                }
+            }
+            if !patches.is_empty() {
+                self.window.update_many(d, &patches)?;
             }
             let mut cells = std::mem::take(&mut self.cells_dirty);
             cells.sort_unstable();
@@ -1246,6 +1450,11 @@ impl DesktopUi {
             for i in cells {
                 self.draw_cell(d, fonts, icons, i)?;
             }
+        }
+        if present && let Err(e) = self.live.present(d, &self.window) {
+            eprintln!("Video wallpaper unavailable: {e}");
+            self.live.failed_presentation();
+            self.draw_all(d, fonts, icons)?;
         }
         Ok(())
     }
@@ -1438,8 +1647,14 @@ impl DesktopUi {
                 }
             }
         }
+        self.foreign = video;
+        let video = video && self.live.external;
         if video != self.video {
             self.video = video;
+            if let Some(picker) = &mut self.picker {
+                picker.set_current(&self.wallpaper, self.live.play, self.video);
+                self.picker_dirty = true;
+            }
             self.full_dirty = true;
             eprintln!(
                 "Стол: {}",
@@ -1458,12 +1673,21 @@ impl DesktopUi {
     /// wallpaper window is under the desktop.
     fn base(&self, rect: Option<IntRect>) -> Option<Pixmap> {
         let wall = self.wall.as_ref()?;
-        match (self.video, rect) {
-            (false, None) => Some(wall.clone()),
-            (false, Some(r)) => wall.clone_rect(r),
-            (true, None) => Pixmap::new(wall.width(), wall.height()),
-            (true, Some(r)) => Pixmap::new(r.width(), r.height()),
+        if self.video || self.live.has_video() {
+            return rect.map_or_else(
+                || Pixmap::new(wall.width(), wall.height()),
+                |r| Pixmap::new(r.width(), r.height()),
+            );
         }
+        let mut part = match rect {
+            None => wall.clone(),
+            Some(r) => wall.clone_rect(r)?,
+        };
+        let origin = rect.map_or((0, 0), |r| (r.x(), r.y()));
+        for light in &self.live.lights {
+            light.paint(&mut part, origin);
+        }
+        Some(part)
     }
 
     /// Весь стол: обои и все значки — новой картинкой-фоном.
@@ -1477,7 +1701,8 @@ impl DesktopUi {
             let icon = item_icon(icons, &self.grid.items()[i]);
             self.grid.draw(&mut pm, (0.0, 0.0), i, icon.as_ref(), fonts);
         }
-        self.window.set_wallpaper(d, pm.pixmap())?;
+        self.window
+            .set_wallpaper(d, pm.pixmap(), self.live.has_video())?;
         if mimshel_core::names::flag("TIMING") {
             eprintln!(
                 "Стол: {} значков, перерисован за {:?}",
@@ -1496,23 +1721,16 @@ impl DesktopUi {
         fonts: &mut Fonts,
         icons: &mut Icons,
         (x, y, w, h): (f32, f32, f32, f32),
-    ) -> Result<()> {
-        let Some(wall) = &self.wall else {
-            return Ok(());
-        };
+    ) -> Option<(Pixmap, i32, i32)> {
+        let wall = self.wall.as_ref()?;
         let k = d.scale();
         let rect = IntRect::from_ltrb(
             (x * k).floor().max(0.0) as i32,
             (y * k).floor().max(0.0) as i32,
             ((x + w) * k).ceil().min(wall.width() as f32) as i32,
             ((y + h) * k).ceil().min(wall.height() as f32) as i32,
-        );
-        let Some(rect) = rect else {
-            return Ok(());
-        };
-        let Some(piece) = self.base(Some(rect)) else {
-            return Ok(());
-        };
+        )?;
+        let piece = self.base(Some(rect))?;
         let mut canvas = Canvas::from_pixmap(piece, k);
         let (x0, y0) = (rect.left(), rect.top());
         let origin = (x0 as f32 / k, y0 as f32 / k);
@@ -1523,7 +1741,7 @@ impl DesktopUi {
                 self.grid.draw(&mut canvas, origin, i, icon.as_ref(), fonts);
             }
         }
-        self.window.update(d, canvas.pixmap(), x0, y0)
+        Some((canvas.into_pixmap(), x0, y0))
     }
 
     /// Только клетка значка `i`: кусок обоев и значок на нём.

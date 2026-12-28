@@ -2,7 +2,8 @@
 //! и проверочные команды.
 
 mod about_ui;
-mod config_store;
+mod catalog;
+mod config_io;
 mod crash;
 mod desktop_files;
 mod desktop_ui;
@@ -12,11 +13,13 @@ mod folder_ui;
 mod guard;
 mod ipc;
 mod level_osd;
+mod live_wallpaper;
 mod lock_ui;
 mod menubar_ui;
 mod notify_ui;
 mod overview;
 mod platform;
+mod screenshot;
 mod settings_system;
 mod settings_ui;
 mod setup;
@@ -38,13 +41,14 @@ const HELP: &str = "\
   mimshel search          открыть или закрыть окно «Поиск» (через службу, без неё — сам)
   mimshel apps            открыть или закрыть окно «Программы» (так же)
   mimshel overview        показать все открытые окна
+  mimshel screenshot      снимок экрана, окна или области (подробнее — screenshot --help)
   mimshel daemon          служба: строка меню, док, уведомления, окна «Поиск» и «Программы»;
                         упадёт — сторож запустит заново (журнал: ~/.local/state/mimshel/daemon.log)
   mimshel snapshot search|apps ТЕКСТ ФАЙЛ.png
                         нарисовать окно с этим текстом в картинку
   mimshel --version       версия программы
   mimshel settings [РАЗДЕЛ] окно «Системные настройки» (appearance wallpaper menubar dock
-                        lock apps terminal parts health trackpad)
+                        lock apps terminal parts health trackpad catalog)
   mimshel snapshot transfer ФАЙЛ.png
   mimshel snapshot settings РАЗДЕЛ ФАЙЛ.png
                         нарисовать окно настроек в картинку (проверка вида)
@@ -67,7 +71,7 @@ const HELP: &str = "\
                         поменять настройку и применить (например: mimshel set dock.icon_size 56,
                         mimshel set parts.dock plank — вернуть Plank)
   mimshel apply [ЧАСТЬ…]  применить заново: menubar dock notify desktop folders
-                        launchers lock power icons look wallpaper service
+                        launchers screenshot lock power icons look wallpaper service
                         (launchers — сочетания клавиш окон «Поиск» и «Программы»;
                         без частей — все)
   mimshel apply greeter [--dry-run]
@@ -85,7 +89,24 @@ const HELP: &str = "\
                         --dry-run — только показать, что будет сделано";
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|s| s == "folder") {
+        crash::install("folder");
+        for path in folder_ui::folder_args(&raw[1..]) {
+            if !ui::ask_daemon_folder(&path) {
+                folder_ui::open_elsewhere(&path);
+            }
+        }
+        return;
+    }
+    let Ok(args) = raw
+        .into_iter()
+        .map(|s| s.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("Не удалось прочитать аргумент команды в кодировке UTF-8");
+        std::process::exit(2);
+    };
     if args.first().is_some_and(|s| s == "--wallpaper-control") {
         video_pause::worker();
         return;
@@ -97,6 +118,7 @@ fn main() {
     // the hook before anything else.
     crash::install(component(&args));
     match args.first().map(String::as_str) {
+        Some("screenshot") => std::process::exit(screenshot::run(&args[1..])),
         Some("test-apps") => list_apps(),
         Some("test-clipboard") => match platform::clipboard_files() {
             Some((cut, files)) => {
@@ -233,13 +255,6 @@ fn main() {
             let (dir, command) = term_ui::parse_args(&args[1..]);
             std::process::exit(term_ui::run(dir, command))
         }
-        Some("folder") => {
-            for path in folder_ui::folder_args(&args[1..]) {
-                if !ui::ask_daemon_folder(&path) {
-                    folder_ui::open_elsewhere(&path);
-                }
-            }
-        }
         // «Об этом компьютере» — своё окно в службе; без неё — окно zenity.
         Some("action") if args.len() == 2 && args[1] == "about" && ui::ask_daemon_about() => {}
         Some("action") if args.len() == 2 => {
@@ -292,8 +307,8 @@ fn component(args: &[String]) -> &'static str {
         (Some("daemon"), Some("--child")) => "service",
         (Some("lock-screen"), _) => "lock-screen",
         (Some("terminal"), _) => "terminal",
-        (Some("folder"), _) => "folder",
         (Some("settings"), _) => "settings",
+        (Some("screenshot"), _) => "screenshot",
         _ => "cli",
     }
 }

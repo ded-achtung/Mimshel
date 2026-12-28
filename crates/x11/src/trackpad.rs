@@ -1,7 +1,10 @@
 //! XInput 2.4 supplies gestures on the regular shell connection. No access
 //! to raw input devices, polling or helper daemon is necessary.
 use crate::{Display, Event, Result, XEvent};
-use mimshel_core::trackpad::{Stroke, Trackpad};
+use mimshel_core::trackpad::{Gesture, Outcome, Sample, Stroke, Trackpad};
+use x11rb::wrapper::ConnectionExt as _;
+mod testing;
+use testing::Route;
 use x11rb::connection::Connection;
 use x11rb::protocol::{xinput as xi, xproto as xp, xtest};
 use xi::ConnectionExt as _;
@@ -17,35 +20,39 @@ const PINCH: u32 = (1 << 27) | (1 << 28) | (1 << 29);
 pub(super) struct Tracker {
     stroke: Stroke,
     sensitivity: u32,
+    pinch_sensitivity: u32,
+    grabs: Option<(bool, bool, bool)>,
+    route: Option<Route>,
+    local: Option<u32>,
+    token: u32,
 }
 
 impl Tracker {
-    pub fn translate(&mut self, ev: XEvent) -> Event {
+    fn feed(&mut self, ev: XEvent) -> Option<Sample> {
         let fp = |x: i32| x as f32 / 65536.;
         let (source, cancelled) = match ev {
             XEvent::XinputGestureSwipeBegin(e) => {
                 self.stroke.begin(e.sourceid, e.detail, false);
-                return Event::Other;
+                return None;
             }
             XEvent::XinputGestureSwipeUpdate(e) => {
                 self.stroke.swipe(e.sourceid, fp(e.delta_x), fp(e.delta_y));
-                return Event::Other;
+                return None;
             }
             XEvent::XinputGesturePinchBegin(e) => {
                 self.stroke.begin(e.sourceid, e.detail, true);
-                return Event::Other;
+                return None;
             }
             XEvent::XinputGesturePinchUpdate(e) => {
                 self.stroke.pinch(e.sourceid, fp(e.scale));
-                return Event::Other;
+                return None;
             }
             XEvent::XinputGestureSwipeEnd(e) => (e.sourceid, u32::from(e.flags) & 1 != 0),
             XEvent::XinputGesturePinchEnd(e) => (e.sourceid, u32::from(e.flags) & 1 != 0),
-            _ => return Event::Other,
+            _ => return None,
         };
         self.stroke
-            .finish(source, cancelled, self.sensitivity)
-            .map_or(Event::Other, Event::Gesture)
+            .report(source, cancelled, self.sensitivity, self.pinch_sensitivity)
     }
 }
 
@@ -53,6 +60,22 @@ impl Display {
     fn xi_gestures(&self) -> Result<bool> {
         let v = self.conn.xinput_xi_query_version(2, 4)?.reply()?;
         Ok((v.major_version, v.minor_version) >= (2, 4))
+    }
+
+    /// Settings needs topology changes only. Leave gesture ownership to the daemon.
+    pub fn watch_input_devices(&self) -> Result<()> {
+        if self.xi_gestures()? {
+            self.conn
+                .xinput_xi_select_events(
+                    self.root,
+                    &[xi::EventMask {
+                        deviceid: 0,
+                        mask: vec![xi::XIEventMask::HIERARCHY],
+                    }],
+                )?
+                .check()?;
+        }
+        Ok(())
     }
 
     pub fn trackpad_capable(&self) -> bool {
@@ -78,11 +101,16 @@ impl Display {
         if !self.xi_gestures()? {
             return Ok(());
         }
-        *self.tracker.lock().unwrap_or_else(|p| p.into_inner()) = Tracker {
-            sensitivity: pad.sensitivity,
-            ..Tracker::default()
-        };
         let native = pad.pinches() && pad.native_zoom();
+        let wanted = (pad.swipes(), pad.pinches() && !native, native);
+        let mut tracker = self.tracker.lock().unwrap_or_else(|p| p.into_inner());
+        tracker.sensitivity = pad.sensitivity;
+        tracker.pinch_sensitivity = pad.pinch_sensitivity;
+        tracker.route = None;
+        if tracker.grabs == Some(wanted) {
+            return Ok(());
+        }
+        tracker.grabs = None;
         self.conn
             .xinput_xi_select_events(
                 self.root,
@@ -134,6 +162,7 @@ impl Display {
         if busy {
             return Err("another client owns the gesture".into());
         }
+        tracker.grabs = Some(wanted);
         Ok(())
     }
 
@@ -178,7 +207,13 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mimshel_core::trackpad::Gesture;
+    impl Tracker {
+        fn translate(&mut self, ev: XEvent) -> Event {
+            self.feed(ev)
+                .and_then(Sample::recognized)
+                .map_or(Event::Other, |g| Event::Gesture(g, 0))
+        }
+    }
 
     #[test]
     fn four_finger_swipes_keep_their_own_direction_and_honor_cancellation() {
@@ -187,9 +222,9 @@ mod tests {
             ..Tracker::default()
         };
         for (dx, dy, expected) in [
-            (-94, 8, Event::Gesture(Gesture::FourLeft)),
-            (111, -3, Event::Gesture(Gesture::FourRight)),
-            (10, 78, Event::Gesture(Gesture::FourDown)),
+            (-94, 8, Event::Gesture(Gesture::FourLeft, 0)),
+            (111, -3, Event::Gesture(Gesture::FourRight, 0)),
+            (10, 78, Event::Gesture(Gesture::FourDown, 0)),
             (90, 92, Event::Other),
         ] {
             for cancel in [false, true] {
@@ -235,7 +270,7 @@ mod tests {
         tracker.translate(XEvent::XinputGestureSwipeUpdate(swipe));
         assert_eq!(
             tracker.translate(XEvent::XinputGestureSwipeEnd(swipe)),
-            Event::Gesture(Gesture::FourUp)
+            Event::Gesture(Gesture::FourUp, 0)
         );
         let mut pinch = xi::GesturePinchBeginEvent {
             sourceid: 11,
@@ -254,7 +289,7 @@ mod tests {
                 if cancel {
                     Event::Other
                 } else {
-                    Event::Gesture(Gesture::Pinch)
+                    Event::Gesture(Gesture::Pinch, 0)
                 }
             );
         }

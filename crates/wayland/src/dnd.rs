@@ -222,6 +222,13 @@ impl Display {
         }
     }
 
+    pub fn drag_cancel(&self) {
+        let mut state = lock(&self.state);
+        if state.dnd.out.as_ref().is_some_and(|out| !out.dropped) {
+            state.dnd.out = None;
+        }
+    }
+
     /// The button is up: where the files went.
     pub fn drag_end(&self) -> DragTarget {
         let mut state = lock(&self.state);

@@ -48,7 +48,7 @@ impl Dock {
     fn is_out(&self, y: f32) -> bool {
         let h = self.window_height() as f32;
         let top = self.bar_bottom(h, 0.0) - self.bar_height();
-        y < top - self.look.icon as f32
+        y < top - self.icon()
     }
 
     /// Тащат закреплённый значок прочь — над ним подпись «Удалить».
@@ -97,12 +97,14 @@ impl Dock {
         // «плясало», пока остальные раздвигаются. Граница закреплённых —
         // разделитель.
         let all: Vec<usize> = (0..self.items.len()).collect();
-        let plain = with_separator(all.clone(), pinned_count(&all, None)).0;
+        let mut plain = with_separator(all.clone(), pinned_count(&all, None)).0;
+        let first = self.limit_page(&mut plain);
         let (slots, ..) = self.lay_out(&plain, &vec![1.0; plain.len()]);
-        let at = slots
-            .iter()
-            .filter(|s| s.item != d && s.center() < drag.x)
-            .count();
+        let at = first
+            + slots
+                .iter()
+                .filter(|s| s.item != d && s.center() < drag.x)
+                .count();
         let boundary = slots
             .iter()
             .find(|s| s.separator_before)

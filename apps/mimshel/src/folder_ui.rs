@@ -5,7 +5,7 @@
 //! переименование полем, перетаскивание (внутри окна, в другие окна и на
 //! стол — по XDND) и действия с файлами (общие со столом, `desktop_files`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +13,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use mimshel_core::config::Config;
-use mimshel_desktop::files::{Item, Kind, MimeDb, listing};
+use mimshel_desktop::files::{FileId, Item, Kind, MimeDb, listing};
 use mimshel_desktop::rename_box::{RenameBox, RenameResult};
+use mimshel_folder::view::{BatchRename, Hit, Layout, Preview};
 use mimshel_folder::view::{DEFAULT_SIZE, MIN_SIZE};
-use mimshel_folder::view::{Hit, Layout, Preview};
 mod tasks;
 use mimshel_folder::{Action, FolderView, Place};
 use mimshel_icons::Icons;
@@ -49,18 +49,29 @@ pub enum FolderMsg {
     Created {
         window: u32,
         watch_id: Arc<AtomicBool>,
-        path: Option<PathBuf>,
+        path: Option<(PathBuf, FileId)>,
     },
     Space {
         window: u32,
         watch_id: Arc<AtomicBool>,
         free: Option<u64>,
     },
+    DropReady {
+        ticket: u64,
+        moving: bool,
+        pairs: Vec<(PathBuf, PathBuf)>,
+    },
+    BatchDone {
+        window: u32,
+        tab: u64,
+        undo: Vec<Undo>,
+    },
     Renamed {
         window: u32,
         path: PathBuf,
         target: Option<PathBuf>,
-        undo: Option<Undo>,
+        tab: u64,
+        undo: Vec<Undo>,
     },
     AddressChecked {
         window: u32,
@@ -71,6 +82,7 @@ pub enum FolderMsg {
     Files {
         window: u32,
         dir: PathBuf,
+        directory_id: Option<FileId>,
         items: Vec<Item>,
         error: Option<std::io::ErrorKind>,
         watch_id: Arc<AtomicBool>,
@@ -97,6 +109,7 @@ enum Command {
     Open,
     OpenWindow,
     Rename,
+    SetWallpaper,
     Copy,
     CopyPath,
     CopyField,
@@ -115,9 +128,11 @@ struct PendingPaste {
 }
 
 struct FolderWindow {
+    incoming: Option<DropSite>,
+    directory_id: Option<FileId>,
     preview_running: bool,
     generation: u64,
-    undo: Option<Undo>,
+    undo: HashMap<u64, Vec<Undo>>,
     win: AppWindow,
     view: FolderView,
     paste: Option<PendingPaste>,
@@ -129,8 +144,64 @@ struct FolderWindow {
     opened: Option<std::time::Instant>,
 }
 
+type Sources = Vec<(PathBuf, FileId)>;
+
+impl FolderWindow {
+    fn selection(&self) -> Option<Sources> {
+        self.view
+            .selected_entries()
+            .map(|item| Some((item.path.clone(), item.id?)))
+            .collect()
+    }
+    fn incoming_site(&self, x: f32, y: f32) -> Option<DropSite> {
+        if self.view.folder_at(x, y, false).is_some() || self.view.place_at(x, y).is_some() {
+            return drop_site(&self.view, x, y, false);
+        }
+        Some(DropSite {
+            path: self.view.dir().to_owned(),
+            id: Some(self.directory_id?),
+        })
+    }
+    fn can_undo(&self) -> bool {
+        self.undo
+            .get(&self.view.tab_id())
+            .and_then(|list| list.first())
+            .is_some_and(|entry| entry.dir() == Some(self.view.dir()))
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct DropSite {
+    path: PathBuf,
+    id: Option<FileId>,
+}
+
+impl DropSite {
+    fn unchanged(&self) -> bool {
+        self.id
+            .is_none_or(|id| FileId::read(&self.path).is_some_and(|now| id.same_object(now)))
+    }
+}
+
+fn drop_site(view: &FolderView, x: f32, y: f32, own: bool) -> Option<DropSite> {
+    if let Some(i) = view.folder_at(x, y, own) {
+        let item = view.item(i);
+        Some(DropSite {
+            path: item.path.clone(),
+            id: Some(item.id?),
+        })
+    } else {
+        view.place_at(x, y).map(|p| DropSite {
+            path: p.to_owned(),
+            id: None,
+        })
+    }
+}
+
 /// Перетаскивание значков из окна: какое окно, где его угол на экране.
 struct Drag {
+    sources: Sources,
+    site: Option<DropSite>,
     window: u32,
     origin: (f32, f32),
     at: (f32, f32),
@@ -153,11 +224,12 @@ pub struct FolderUi {
     /// Открытое меню: в каком окне.
     menu: Option<(u32, Menu<Command>)>,
     menu_dirty: bool,
+    batch: Option<(u32, BatchRename)>,
     rename_popup: Popup,
-    rename: Option<(u32, RenameBox)>,
+    rename: Option<(u32, RenameBox, FileId)>,
     rename_dirty: bool,
     /// Начать переименование, когда файл появится в списке окна.
-    rename_start: Option<(u32, PathBuf)>,
+    rename_start: Option<(u32, PathBuf, FileId)>,
     drag_popup: Popup,
     drag: Option<Drag>,
     drag_dirty: bool,
@@ -184,6 +256,7 @@ impl FolderUi {
             menu: None,
             menu_dirty: false,
             rename_popup: d.create_popup("folder-rename")?,
+            batch: None,
             rename: None,
             rename_dirty: false,
             rename_start: None,
@@ -202,6 +275,7 @@ impl FolderUi {
     /// so the next flush redraws sidebar, title and status bar.
     pub fn reload(&mut self, d: &Display, config: &Config) -> Result<()> {
         let lang = config.language;
+        self.terminal = crate::ui::terminal_command(config);
         self.pinned.clone_from(&config.pinned_folders);
         self.language = lang;
         self.update_places();
@@ -230,6 +304,7 @@ impl FolderUi {
             .iter()
             .filter_map(|(path, icon)| {
                 Some(Item {
+                    id: None,
                     name: path.file_name()?.to_string_lossy().into_owned(),
                     path: path.clone(),
                     kind: Kind::Folder,
@@ -267,10 +342,12 @@ impl FolderUi {
             self.tx.clone(),
         );
         self.windows.push(FolderWindow {
+            incoming: None,
+            directory_id: None,
             win,
             preview_running: false,
             generation: 0,
-            undo: None,
+            undo: HashMap::new(),
             view,
             stop,
             dirty: true,
@@ -300,7 +377,10 @@ impl FolderUi {
 
     pub fn wants(&self, d: &Display, ev: &Event) -> bool {
         let popups = |w: u32| w == self.menu_popup.id() || w == self.rename_popup.id();
-        let open = self.menu.is_some() || self.rename.is_some() || self.drag.is_some();
+        let open = self.batch.is_some()
+            || self.menu.is_some()
+            || self.rename.is_some()
+            || self.drag.is_some();
         match *ev {
             Event::Button { window, .. }
             | Event::Release { window, .. }
@@ -358,17 +438,42 @@ impl FolderUi {
                     w.dirty |= w.view.set_free(free);
                 }
             }
+            FolderMsg::DropReady {
+                ticket,
+                moving,
+                pairs,
+            } => {
+                if pairs.is_empty() {
+                    d.finish_drop(ticket, false);
+                } else {
+                    if !moving {
+                        d.drop_copied(ticket);
+                    }
+                    desktop_files::bring(pairs, moving, ticket, self.tx.clone());
+                }
+            }
+            FolderMsg::BatchDone { window, tab, undo } => {
+                if let Some(w) = self.find(window)
+                    && w.view.has_tab(tab)
+                    && !undo.is_empty()
+                {
+                    w.undo.insert(tab, undo);
+                }
+            }
             FolderMsg::Renamed {
                 window,
                 path,
                 target,
+                tab,
                 undo,
             } => {
                 if let Some(w) = self.find(window) {
-                    if target.is_some() {
-                        w.undo = undo;
+                    if !undo.is_empty() && w.view.has_tab(tab) {
+                        w.undo.insert(tab, undo);
                     }
-                    w.view.rename_done(&path, target);
+                    if w.view.tab_id() == tab {
+                        w.view.rename_done(&path, target);
+                    }
                     w.dirty = true;
                 }
             }
@@ -403,6 +508,7 @@ impl FolderUi {
             FolderMsg::Files {
                 window,
                 dir,
+                directory_id,
                 items,
                 error,
                 watch_id,
@@ -415,10 +521,37 @@ impl FolderUi {
                         w.opened.map(|o| o.elapsed())
                     );
                 }
-                if let Some(w) = self.find(window)
-                    && w.view.dir() == dir
-                    && Arc::ptr_eq(&w.stop, &watch_id)
+                if !self
+                    .find(window)
+                    .is_some_and(|w| w.view.dir() == dir && Arc::ptr_eq(&w.stop, &watch_id))
                 {
+                    return Ok(());
+                }
+                self.cancel_drag(d, window)?;
+                if self.menu.as_ref().is_some_and(|(id, _)| *id == window) {
+                    self.close_menu(d)?;
+                }
+                if let Some((id, batch)) = &mut self.batch
+                    && *id == window
+                {
+                    batch.refresh(&items);
+                    self.rename_dirty = true;
+                }
+                if let Some((id, editor, expected)) = &self.rename
+                    && *id == window
+                {
+                    if items
+                        .iter()
+                        .any(|i| i.path == editor.path && i.id == Some(*expected))
+                    {
+                        self.rename_dirty = true;
+                    } else {
+                        self.close_rename(d)?;
+                    }
+                }
+                if let Some(w) = self.find(window) {
+                    w.incoming = None;
+                    w.directory_id = directory_id;
                     w.generation = w.generation.wrapping_add(1);
                     w.view.set_listing(items, error);
                     w.dirty = true;
@@ -429,6 +562,20 @@ impl FolderUi {
     }
 
     pub fn event(&mut self, d: &Display, fonts: &mut Fonts, ev: Event) -> Result<()> {
+        if let Event::Close { window } = ev {
+            eprintln!("Окно папки {window:#x}: закрыто снаружи (рамка или X-сервер)");
+            return self.close(d, window);
+        }
+        if let Event::Dropped { ticket, .. } = ev
+            && (self.batch.is_some() || self.rename.is_some() || self.menu.is_some())
+        {
+            d.take_drop(ticket);
+            d.finish_drop(ticket, false);
+            return Ok(());
+        }
+        if self.batch.is_some() {
+            return self.batch_event(d, ev);
+        }
         if self.rename.is_some() {
             return self.rename_event(d, ev);
         }
@@ -448,10 +595,6 @@ impl FolderUi {
                 {
                     w.dirty = true;
                 }
-            }
-            Event::Close { window } => {
-                eprintln!("Окно папки {window:#x}: закрыто снаружи (рамка или X-сервер)");
-                self.close(d, window)?;
             }
             Event::Leave { window } => {
                 if let Some(w) = self.find(window) {
@@ -495,6 +638,7 @@ impl FolderUi {
             }
             Event::DropHover { window, x, y } => {
                 if let Some(w) = self.find(window) {
+                    w.incoming = w.incoming_site(f32::from(x), f32::from(y));
                     let target = w.view.folder_at(f32::from(x), f32::from(y), false);
                     if w.view.set_drop_target(target) {
                         w.dirty = true;
@@ -502,10 +646,9 @@ impl FolderUi {
                 }
             }
             Event::DropLeave { window } => {
-                if let Some(w) = self.find(window)
-                    && w.view.set_drop_target(None)
-                {
-                    w.dirty = true;
+                if let Some(w) = self.find(window) {
+                    w.incoming = None;
+                    w.dirty |= w.view.set_drop_target(None);
                 }
             }
             Event::Dropped {
@@ -522,6 +665,15 @@ impl FolderUi {
 
     /// Выполнить то, что попросил вид окна `window`.
     fn key(&mut self, d: &Display, fonts: &mut Fonts, window: u32, key: KeyPress) -> Result<()> {
+        if self.drag.as_ref().is_some_and(|drag| drag.window == window) {
+            if key.key == Key::Other {
+                return Ok(());
+            }
+            self.cancel_drag(d, window)?;
+            if key.key == Key::Escape {
+                return Ok(());
+            }
+        }
         let Some(w) = self.find(window) else {
             return Ok(());
         };
@@ -538,16 +690,21 @@ impl FolderUi {
         let Some(w) = self.find(window) else {
             return Ok(());
         };
+        if matches!(action, Action::Load | Action::Redraw) {
+            w.undo.retain(|id, _| w.view.has_tab(*id));
+        }
         match action {
             Action::TogglePin => {
                 let path = w.view.dir().to_owned();
                 tasks::pin(path, self.tx.clone());
             }
             Action::Undo => {
-                if let Some(undo) = w.undo.take() {
+                if w.can_undo()
+                    && let Some(undo) = w.undo.remove(&w.view.tab_id())
+                {
                     let tx = self.tx.clone();
                     std::thread::spawn(move || {
-                        if let Err(message) = undo.run() {
+                        if let Err(message) = tasks::undo_group(undo) {
                             desktop_files::error(&message)
                         }
                         let _ = tx.send(Msg::Tick);
@@ -564,6 +721,8 @@ impl FolderUi {
             // новое — начать.
             Action::Load | Action::ToggleHidden => {
                 w.paste = None;
+                w.incoming = None;
+                w.directory_id = None;
                 w.stop.store(true, Ordering::Relaxed);
                 w.stop = Arc::new(AtomicBool::new(false));
                 w.win.set_title(d, &w.view.title())?;
@@ -578,6 +737,7 @@ impl FolderUi {
                     stop,
                     self.tx.clone(),
                 );
+                self.cancel_transient(d, window)?;
             }
             Action::Eject(path) => {
                 w.dirty = true;
@@ -615,15 +775,16 @@ impl FolderUi {
                 self.open_menu(d, fonts, window, at, target)?;
             }
             Action::DragStart => {
-                let paths: Vec<PathBuf> = w
-                    .view
-                    .selected_items()
-                    .into_iter()
-                    .map(|i| i.path)
-                    .collect();
+                let Some(sources) = w.selection().filter(|s| !s.is_empty()) else {
+                    w.view.cancel_drag();
+                    return Ok(());
+                };
+                let paths: Vec<_> = sources.iter().map(|(p, _)| p.clone()).collect();
                 let origin = w.win.origin(d).unwrap_or((0, 0));
                 d.drag_begin(window, &paths);
                 self.drag = Some(Drag {
+                    sources,
+                    site: None,
                     window,
                     origin: (f32::from(origin.0), f32::from(origin.1)),
                     at: (0.0, 0.0),
@@ -631,8 +792,36 @@ impl FolderUi {
             }
             Action::DragMove { x, y } => self.drag_move(d, window, x, y),
             Action::Drop { x, y } => self.drag_drop(d, window, x, y)?,
-            Action::Rename(path) => self.rename_start = Some((window, path)),
-            Action::Trash(paths) => trash(&paths),
+            Action::Rename(path) => {
+                let expected = w
+                    .view
+                    .selected_entries()
+                    .find(|i| i.path == path)
+                    .and_then(|i| i.id);
+                if let Some(id) = expected {
+                    self.rename_start = Some((window, path, id));
+                }
+            }
+            Action::BatchRename => self.start_batch(d, window)?,
+            Action::Trash(paths) => {
+                let sources: Option<Sources> = paths
+                    .into_iter()
+                    .zip(w.view.selected_entries())
+                    .map(|(p, item)| {
+                        if p != item.path {
+                            return None;
+                        }
+                        Some((p, item.id?))
+                    })
+                    .collect();
+                if let Some(sources) =
+                    sources.filter(|s| s.len() == w.view.selected_entries().len())
+                {
+                    desktop_files::trash_checked(sources)
+                } else {
+                    desktop_files::error(desktop_files::changed_message());
+                }
+            }
             Action::CheckAddress { request, path } => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
@@ -685,6 +874,7 @@ impl FolderUi {
         let watch_id = w.stop.clone();
         let tx = self.tx.clone();
         desktop_files::create_async(dir, folder, move |path| {
+            let path = path.and_then(|p| Some((p.clone(), FileId::read(&p)?)));
             let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Created {
                 window,
                 watch_id,
@@ -693,23 +883,39 @@ impl FolderUi {
         });
     }
 
-    fn created(&mut self, window: u32, path: Option<PathBuf>) {
-        let Some(path) = path else {
+    fn created(&mut self, window: u32, path: Option<(PathBuf, FileId)>) {
+        let Some((path, id)) = path else {
             return;
         };
         if let Some(w) = self.find(window) {
-            w.view.select_later(path.clone());
+            w.view.reveal_created(path.clone());
+            w.dirty = true;
         }
-        self.rename_start = Some((window, path));
+        self.rename_start = Some((window, path, id));
     }
 
     fn close(&mut self, d: &Display, window: u32) -> Result<()> {
+        self.cancel_transient(d, window)?;
         if let Some(i) = self.windows.iter().position(|w| w.win.id() == window) {
             let w = self.windows.remove(i);
             w.stop.store(true, Ordering::Relaxed);
             w.win.destroy(d)?;
         }
-        if self.rename.as_ref().is_some_and(|(w, _)| *w == window) {
+        Ok(())
+    }
+
+    fn cancel_transient(&mut self, d: &Display, window: u32) -> Result<()> {
+        self.cancel_drag(d, window)?;
+        if self
+            .rename_start
+            .as_ref()
+            .is_some_and(|(w, ..)| *w == window)
+        {
+            self.rename_start = None;
+        }
+        if self.batch.as_ref().is_some_and(|(w, _)| *w == window)
+            || self.rename.as_ref().is_some_and(|(w, ..)| *w == window)
+        {
             self.close_rename(d)?;
         }
         if self.menu.as_ref().is_some_and(|(w, _)| *w == window) {
@@ -720,6 +926,20 @@ impl FolderUi {
 
     // ---- Перетаскивание из окна ----
 
+    fn cancel_drag(&mut self, d: &Display, window: u32) -> Result<()> {
+        if self.drag.as_ref().is_some_and(|drag| drag.window == window) {
+            self.drag = None;
+            self.drag_dirty = false;
+            d.drag_cancel();
+            if let Some(w) = self.find(window) {
+                w.view.cancel_drag();
+                w.dirty = true;
+            }
+            self.drag_popup.hide_passive(d)?;
+        }
+        Ok(())
+    }
+
     fn drag_move(&mut self, d: &Display, window: u32, x: f32, y: f32) {
         let Some(drag) = &mut self.drag else {
             return;
@@ -728,7 +948,10 @@ impl FolderUi {
         self.drag_dirty = true;
         let (sx, sy) = (drag.origin.0 + x, drag.origin.1 + y);
         let over = d.drag_motion(sx.round() as i16, sy.round() as i16, d.modifiers().0);
-        if let Some(w) = self.find(window) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.win.id() == window) {
+            drag.site = (over == DragTarget::Own)
+                .then(|| drop_site(&w.view, x, y, true))
+                .flatten();
             // Над своим окном — подсветить папку, куда упадут.
             let target = (over == DragTarget::Own)
                 .then(|| w.view.folder_at(x, y, true))
@@ -743,7 +966,10 @@ impl FolderUi {
     /// файлы её; над своим окном — в папку под указателем или в место
     /// боковой панели; иначе — ничего (значки остаются на месте).
     fn drag_drop(&mut self, d: &Display, window: u32, x: f32, y: f32) -> Result<()> {
-        self.drag = None;
+        let Some(drag) = self.drag.take() else {
+            return Ok(());
+        };
+        self.drag_dirty = false;
         self.drag_popup.hide_passive(d)?;
         let over = d.drag_end();
         let Some(w) = self.find(window) else {
@@ -754,29 +980,31 @@ impl FolderUi {
         if over != DragTarget::Own {
             return Ok(());
         }
-        let target = w
-            .view
-            .folder_at(x, y, true)
-            .map(|i| w.view.items()[i].path.clone())
-            .or_else(|| w.view.place_at(x, y).map(Path::to_path_buf));
-        let Some(folder) = target.filter(|f| f != w.view.dir()) else {
+        let Some(site) = drag.site.filter(|site| {
+            site.path != w.view.dir() && Some(site) == drop_site(&w.view, x, y, true).as_ref()
+        }) else {
             return Ok(());
         };
-        // Like Finder: onto another disk (a USB stick in the side bar) the
-        // files are copied, not moved; Ctrl copies anywhere.
-        let items: Vec<PathBuf> = w
-            .view
-            .selected_items()
-            .into_iter()
-            .map(|i| i.path)
-            .collect();
-        if is_trash(&folder) {
-            trash(&items);
+        if is_trash(&site.path) {
+            desktop_files::trash_checked(drag.sources);
             return Ok(());
         }
-        let copy = d.modifiers().0 || !desktop_files::drop_moves(&items, &folder);
-        let pairs = desktop_files::pairs_into(items.into_iter(), &folder, !copy);
-        desktop_files::transfer_async(pairs, !copy);
+        let copy = d.modifiers().0;
+        std::thread::spawn(move || {
+            let paths: Vec<_> = drag.sources.iter().map(|(p, _)| p.clone()).collect();
+            let moving = !copy && desktop_files::drop_moves(&paths, &site.path);
+            let pairs = desktop_files::pairs_into(paths.into_iter(), &site.path, moving);
+            if drag
+                .sources
+                .iter()
+                .any(|(path, id)| FileId::read(path) != Some(*id))
+                || !site.unchanged()
+            {
+                desktop_files::error(desktop_files::changed_message());
+                return;
+            }
+            desktop_files::transfer_async(pairs, moving);
+        });
         Ok(())
     }
 
@@ -790,27 +1018,37 @@ impl FolderUi {
         };
         w.view.set_drop_target(None);
         w.dirty = true;
-        let into = w
-            .view
-            .folder_at(x, y, false)
-            .map(|i| w.view.items()[i].path.clone())
-            .or_else(|| w.view.place_at(x, y).map(Path::to_path_buf))
-            .unwrap_or_else(|| w.view.dir().to_path_buf());
+        let Some(site) = w
+            .incoming
+            .take()
+            .filter(|site| Some(site) == w.incoming_site(x, y).as_ref())
+        else {
+            d.finish_drop(ticket, false);
+            return;
+        };
         if paths.is_empty() {
             d.finish_drop(ticket, false);
             return;
         }
-        if is_trash(&into) {
+        if is_trash(&site.path) {
             trash(&paths);
             d.finish_drop(ticket, true);
             return;
         }
-        let moving = moving && desktop_files::drop_moves(&paths, &into);
-        if !moving {
-            d.drop_copied(ticket);
-        }
-        let pairs = desktop_files::pairs_into(paths.into_iter(), &into, moving);
-        desktop_files::bring(pairs, moving, ticket, self.tx.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let moving = moving && desktop_files::drop_moves(&paths, &site.path);
+            let mut pairs = desktop_files::pairs_into(paths.into_iter(), &site.path, moving);
+            if !site.unchanged() {
+                pairs.clear();
+                desktop_files::error(desktop_files::changed_message());
+            }
+            let _ = tx.send(Msg::Folder(Box::new(FolderMsg::DropReady {
+                ticket,
+                moving,
+                pairs,
+            })));
+        });
     }
 
     // ---- Меню ----
@@ -831,11 +1069,15 @@ impl FolderUi {
             enabled: true,
             indent: false,
         };
-        let one = self
-            .windows
-            .iter()
-            .find(|w| w.win.id() == window)
-            .is_some_and(|w| w.view.selected_items().len() == 1);
+        let Some(w) = self.windows.iter().find(|w| w.win.id() == window) else {
+            return Ok(());
+        };
+        let mut selected = w.view.selected_entries();
+        let single = if selected.len() == 1 {
+            selected.next()
+        } else {
+            None
+        };
         let copy_path = entry(
             mimshel_core::i18n::t(self.language, "folder.copy_path"),
             Command::CopyPath,
@@ -867,13 +1109,28 @@ impl FolderUi {
                     false,
                 ),
             ];
-            if one {
+            if let Some(item) = single
+                && item.kind != Kind::Folder
+                && mimshel_core::wallpaper::supported(&item.path)
+            {
                 e.push(entry(
-                    mimshel_core::i18n::t(self.language, "folder.rename"),
-                    Command::Rename,
-                    true,
+                    mimshel_core::i18n::t(self.language, "wallpaper.set"),
+                    Command::SetWallpaper,
+                    false,
                 ));
             }
+            e.push(entry(
+                mimshel_core::i18n::t(
+                    self.language,
+                    if single.is_some() {
+                        "folder.rename"
+                    } else {
+                        "folder.batch"
+                    },
+                ),
+                Command::Rename,
+                true,
+            ));
             e.push(entry(
                 mimshel_core::i18n::t(self.language, "folder.copy"),
                 Command::Copy,
@@ -918,7 +1175,7 @@ impl FolderUi {
         };
         let mut entries = entries;
         let tr = |k| mimshel_core::i18n::t(self.language, k);
-        if matches!(target, Hit::Item(_)) && one {
+        if matches!(target, Hit::Item(_)) && single.is_some() {
             entries.push(entry(tr("folder.preview"), Command::Preview, true));
         }
         if target == Hit::Empty
@@ -934,7 +1191,7 @@ impl FolderUi {
                 Command::TogglePin,
                 false,
             ));
-            if w.undo.is_some() {
+            if w.can_undo() {
                 entries.push(entry(tr("folder.undo"), Command::Undo, true));
             }
         }
@@ -994,8 +1251,6 @@ impl FolderUi {
         let Some(w) = self.find(window) else {
             return Ok(());
         };
-        let items = w.view.selected_items();
-        let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
         let dir = w.view.dir().to_path_buf();
         match command {
             Command::NewTab => {
@@ -1013,7 +1268,7 @@ impl FolderUi {
                 self.act(d, fonts, window, action)?;
             }
             Command::OpenWindow => {
-                for item in items {
+                for item in w.view.selected_items() {
                     if item.kind == mimshel_desktop::files::Kind::Folder {
                         self.open(d, item.path)?;
                     } else {
@@ -1021,10 +1276,15 @@ impl FolderUi {
                     }
                 }
             }
-            Command::Rename => {
-                if let [path] = &paths[..] {
-                    self.rename_start = Some((window, path.clone()));
+            Command::SetWallpaper => {
+                let path = w.view.selected_entries().next().map(|i| i.path.clone());
+                if let Some(path) = path {
+                    crate::desktop_wallpaper::set_file(path, self.language);
                 }
+            }
+            Command::Rename => {
+                let action = w.view.key(KeyPress::plain(Key::F2));
+                self.act(d, fonts, window, action)?;
             }
             Command::CopyPath => {
                 let action = w.view.copy_paths();
@@ -1046,9 +1306,12 @@ impl FolderUi {
                     },
                 )?;
             }
-            Command::Copy => platform::copy_files(paths, false),
-            Command::Cut => platform::copy_files(paths, true),
-            Command::Trash => trash(&paths),
+            Command::Copy => platform::copy_files(w.view.selected_paths(), false),
+            Command::Cut => platform::copy_files(w.view.selected_paths(), true),
+            Command::Trash => {
+                let action = w.view.key(KeyPress::plain(Key::Delete));
+                self.act(d, fonts, window, action)?;
+            }
             Command::NewFolder => self.create(window, dir, true),
             Command::NewTextFile => self.create(window, dir, false),
             Command::Paste => desktop_files::paste(dir),
@@ -1066,6 +1329,88 @@ impl FolderUi {
 
     // ---- Переименование ----
 
+    fn start_batch(&mut self, d: &Display, window: u32) -> Result<()> {
+        let Some(w) = self.find(window) else {
+            return Ok(());
+        };
+        let Some(batch) = BatchRename::new(&w.view) else {
+            desktop_files::error(desktop_files::changed_message());
+            return Ok(());
+        };
+        let (width, height) = batch.size();
+        let (x, y) = w.win.origin(d).unwrap_or_default();
+        let size = w.win.size(d).unwrap_or(DEFAULT_SIZE);
+        let (sw, sh) = d.screen_size();
+        let center = |p: i16, window: u32, popup: u16, screen: u16| {
+            (i32::from(p) + (window as i32 - i32::from(popup)) / 2)
+                .clamp(0, i32::from(screen.saturating_sub(popup))) as i16
+        };
+        self.rename_popup.show(
+            d,
+            center(x, size.0, width, sw),
+            center(y, size.1, height, sh),
+            width,
+            height,
+        )?;
+        self.batch = Some((window, batch));
+        self.rename_dirty = true;
+        Ok(())
+    }
+
+    fn batch_event(&mut self, d: &Display, ev: Event) -> Result<()> {
+        let Some((window, batch)) = &mut self.batch else {
+            return Ok(());
+        };
+        let window = *window;
+        let popup = self.rename_popup.id();
+        let result = match ev {
+            Event::Key(k) => batch.key(k),
+            Event::Button { window: w, .. } if w != popup => RenameResult::Cancel,
+            Event::Button {
+                button: 1, x, y, ..
+            } => batch.click(f32::from(x), f32::from(y)),
+            Event::Button { button: 4, .. } => batch.key(KeyPress::plain(Key::Up)),
+            Event::Button { button: 5, .. } => batch.key(KeyPress::plain(Key::Down)),
+            Event::Expose { window: w } if w == popup => RenameResult::Redraw,
+            Event::Expose { window: w } => {
+                if let Some(w) = self.find(w) {
+                    w.dirty = true;
+                }
+                return Ok(());
+            }
+            _ => RenameResult::Nothing,
+        };
+        match result {
+            RenameResult::Cancel => self.close_rename(d)?,
+            RenameResult::Redraw => self.rename_dirty = true,
+            RenameResult::Nothing => {}
+            RenameResult::Commit(_) => {
+                let plan = batch.plan();
+                self.close_rename(d)?;
+                let Some(w) = self.find(window) else {
+                    return Ok(());
+                };
+                let tab = w.view.tab_id();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let (undo, failure) = match plan {
+                        Ok(steps) => tasks::execute(steps),
+                        Err(error) => (Vec::new(), Some(error)),
+                    };
+                    if let Some(message) = failure {
+                        desktop_files::error(&message);
+                    }
+                    let _ = tx.send(Msg::Folder(Box::new(FolderMsg::BatchDone {
+                        window,
+                        tab,
+                        undo,
+                    })));
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn rename_event(&mut self, d: &Display, ev: Event) -> Result<()> {
         // Пока открыто поле, окна всё равно перерисовываются.
         if let Event::Expose { window } = ev
@@ -1074,7 +1419,7 @@ impl FolderUi {
             w.dirty = true;
             return Ok(());
         }
-        let Some((window, rename)) = &mut self.rename else {
+        let Some((window, rename, expected)) = &mut self.rename else {
             return Ok(());
         };
         let window = *window;
@@ -1092,17 +1437,33 @@ impl FolderUi {
             RenameResult::Cancel => self.close_rename(d)?,
             RenameResult::Commit(name) => {
                 let path = rename.path.clone();
+                let expected = *expected;
                 self.close_rename(d)?;
+                let Some(w) = self.find(window) else {
+                    return Ok(());
+                };
+                let tab = w.view.tab_id();
                 let tx = self.tx.clone();
-                if desktop_files::rename_async(path.clone(), name, move |path, target| {
-                    let undo = target.as_ref().and_then(|dest| Undo::record(&path, dest));
-                    let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Renamed {
-                        window,
-                        undo,
-                        path,
-                        target,
-                    })));
-                }) && let Some(w) = self.find(window)
+                if desktop_files::rename_async(
+                    path.clone(),
+                    name,
+                    Some(expected),
+                    move |path, target| {
+                        let undo = target
+                            .as_ref()
+                            .and_then(|dest| Undo::record(&path, dest))
+                            .filter(|undo| undo.matches(expected))
+                            .into_iter()
+                            .collect();
+                        let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Renamed {
+                            window,
+                            tab,
+                            undo,
+                            path,
+                            target,
+                        })));
+                    },
+                ) && let Some(w) = self.find(window)
                 {
                     w.view.rename_started(path);
                     w.dirty = true;
@@ -1113,7 +1474,11 @@ impl FolderUi {
     }
 
     fn close_rename(&mut self, d: &Display) -> Result<()> {
-        if let Some((window, _)) = self.rename.take() {
+        self.rename_dirty = false;
+        if self.batch.take().is_some() {
+            self.rename_popup.hide(d)?;
+        }
+        if let Some((window, ..)) = self.rename.take() {
             self.rename_popup.hide(d)?;
             if let Some(w) = self.find(window) {
                 w.view.set_renaming(None);
@@ -1126,32 +1491,41 @@ impl FolderUi {
     /// Поле переименования: открыть (когда файл появился в окне) или
     /// перерисовать на месте подписи.
     fn flush_rename(&mut self, d: &Display, fonts: &mut Fonts) -> Result<()> {
-        if let Some((window, path)) = self.rename_start.take() {
+        if let Some((_, batch)) = &self.batch {
+            if std::mem::take(&mut self.rename_dirty) {
+                self.rename_popup.present(d, &batch.render(fonts))?;
+            }
+            return Ok(());
+        }
+        if let Some((window, path, id)) = self.rename_start.take() {
             let Some(w) = self.windows.iter_mut().find(|w| w.win.id() == window) else {
                 return Ok(());
             };
-            match w.view.items().iter().position(|i| i.path == path) {
+            match w.view.index_of(&path) {
                 Some(i) => {
-                    let is_dir = w.view.items()[i].kind == mimshel_desktop::files::Kind::Folder;
+                    if w.view.item(i).id != Some(id) {
+                        return Ok(());
+                    }
+                    let is_dir = w.view.item(i).kind == Kind::Folder;
                     w.view.set_renaming(Some(path.clone()));
                     w.dirty = true;
                     let rename = RenameBox::new(path, is_dir);
                     let (x, y) = rename_pos(d, w, i, rename.size(fonts).0);
                     let (bw, bh) = rename.size(fonts);
-                    self.rename = Some((window, rename));
+                    self.rename = Some((window, rename, id));
                     self.rename_popup.show(d, x, y, bw as u16, bh as u16)?;
                     self.rename_dirty = true;
                 }
                 // Ещё не появился в списке — подождём.
-                None => self.rename_start = Some((window, path)),
+                None => self.rename_start = Some((window, path, id)),
             }
         }
         if std::mem::take(&mut self.rename_dirty)
-            && let Some((window, rename)) = &self.rename
+            && let Some((window, rename, _)) = &self.rename
         {
             let (bw, bh) = rename.size(fonts);
             if let Some(w) = self.windows.iter().find(|w| w.win.id() == *window)
-                && let Some(i) = w.view.items().iter().position(|i| i.path == rename.path)
+                && let Some(i) = w.view.index_of(&rename.path)
             {
                 let (x, y) = rename_pos(d, w, i, bw);
                 self.rename_popup
@@ -1254,7 +1628,7 @@ impl FolderUi {
                     eprintln!(
                         "Окно папки «{}»: {} файлов, показано за {:?}",
                         w.view.title(),
-                        w.view.items().len(),
+                        w.view.item_count(),
                         t.elapsed()
                     );
                 }
@@ -1306,21 +1680,25 @@ pub fn snapshot(dir: &Path, file: &str) -> Result<()> {
 /// Открыть папку прежним Проводником (Thunar): свой выключен или служба не
 /// запущена.
 pub fn open_elsewhere(path: &Path) {
-    desktop_files::spawn(&["thunar", &path.display().to_string()], None);
+    desktop_files::spawn_path(&["thunar"], path);
 }
 
 /// Папки из командной строки (`mimshel folder %U` в ярлыке): пути и адреса
 /// `file://`; у файла — его папка. Ничего не дали — домашняя.
-pub fn folder_args(args: &[String]) -> Vec<PathBuf> {
+pub fn folder_args(args: &[std::ffi::OsString]) -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
     let mut out: Vec<PathBuf> = args
         .iter()
         .filter_map(|a| {
-            let path = match a.strip_prefix("file://") {
-                Some(_) => mimshel_core::uri::paths_of_uri_list(a).into_iter().next()?,
-                None if a.contains("://") => return None,
-                None => cwd.join(a),
+            let path = match a.to_str() {
+                Some(uri) if uri.starts_with("file://") => {
+                    mimshel_core::uri::paths_of_uri_list(uri)
+                        .into_iter()
+                        .next()?
+                }
+                Some(uri) if uri.contains("://") => return None,
+                _ => cwd.join(a),
             };
             let path = path.canonicalize().unwrap_or(path);
             if path.is_dir() {
@@ -1356,20 +1734,46 @@ fn trash(paths: &[PathBuf]) {
     desktop_files::trash(paths.iter().map(PathBuf::as_path));
 }
 
-/// Свободное место на диске папки (`df`: в стандартной библиотеке Rust
-/// такого нет, а `statvfs` напрямую — небезопасный код).
-fn free_space(dir: &Path) -> Option<u64> {
-    let out = std::process::Command::new("df")
-        .args(["-B1", "--output=avail", "--"])
-        .arg(dir)
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .nth(1)?
-        .trim()
-        .parse()
-        .ok()
+// A slow mount must not hold up inotify or start an unbounded queue of queries.
+fn request_space(
+    window: u32,
+    dir: &Path,
+    stop: &Arc<AtomicBool>,
+    busy: &Arc<AtomicBool>,
+    tx: &Sender<Msg>,
+) {
+    use std::sync::atomic::AtomicUsize;
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    if busy.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if RUNNING.fetch_add(1, Ordering::Relaxed) >= 8 {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+        busy.store(false, Ordering::Relaxed);
+        return;
+    }
+    let (dir, watch_id, tx, pending) = (dir.to_owned(), stop.clone(), tx.clone(), busy.clone());
+    if std::thread::Builder::new()
+        .name("folder-space".into())
+        .spawn(move || {
+            let free = rustix::fs::statvfs(&dir)
+                .ok()
+                .map(|s| s.f_bavail.saturating_mul(s.f_frsize));
+            if !watch_id.load(Ordering::Relaxed) {
+                let _ = tx.send(Msg::Folder(Box::new(FolderMsg::Space {
+                    window,
+                    watch_id,
+                    free,
+                })));
+            }
+            pending.store(false, Ordering::Relaxed);
+            RUNNING.fetch_sub(1, Ordering::Relaxed);
+        })
+        .is_err()
+    {
+        busy.store(false, Ordering::Relaxed);
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Извлечь диск (`gio mount -e`), потом перечитать места в боковой панели.
@@ -1617,11 +2021,17 @@ fn watch(
 ) {
     std::thread::spawn(move || {
         let locale = mimshel_apps::Locale::from_env();
-        let send = |tx: &Sender<Msg>| {
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut next_space = Instant::now();
+        let mut send = || {
             let scan = listing(&dir, &mime, locale.as_ref(), hidden);
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
             let msg = FolderMsg::Files {
                 window,
                 dir: dir.clone(),
+                directory_id: FileId::read(&dir),
                 items: scan.items,
                 error: scan.error,
                 watch_id: stop.clone(),
@@ -1629,34 +2039,50 @@ fn watch(
             if tx.send(Msg::Folder(Box::new(msg))).is_err() {
                 return false;
             }
-            if scan.error.is_none() && !stop.load(Ordering::Relaxed) {
-                let free = free_space(&dir);
-                return tx
-                    .send(Msg::Folder(Box::new(FolderMsg::Space {
-                        window,
-                        watch_id: stop.clone(),
-                        free,
-                    })))
-                    .is_ok();
+            if scan.error.is_none() && Instant::now() >= next_space {
+                request_space(window, &dir, &stop, &busy, &tx);
+                next_space = Instant::now() + Duration::from_secs(2);
             }
             true
         };
-        let watcher = desktop_files::DirectoryWatch::new(&dir);
-        if !send(&tx) {
+        // inotify follows the inode. If the path now names another folder,
+        // subscribe again before scanning so we cannot miss its first edits.
+        let identity = || {
+            use std::os::unix::fs::MetadataExt;
+            dir.metadata()
+                .ok()
+                .filter(|m| m.is_dir())
+                .map(|m| (m.dev(), m.ino()))
+        };
+        let mut watched = identity();
+        let mut watcher = desktop_files::DirectoryWatch::new(&dir).ok();
+        if !send() {
             return;
         }
-        let Ok(mut watcher) = watcher else {
-            return;
-        };
         let mut known = devices_state();
         let mut last_device_check = Instant::now();
+        let mut last_check = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            if watcher.changed() {
-                watcher.settle(QUIET);
-                if stop.load(Ordering::Relaxed) || !send(&tx) {
+            let changed = watcher.as_mut().is_some_and(|watch| {
+                if !watch.changed() {
+                    return false;
+                }
+                watch.settle(QUIET);
+                true
+            });
+            if changed || last_check.elapsed() >= Duration::from_secs(1) {
+                last_check = Instant::now();
+                let now = identity();
+                let rebind = now != watched || (now.is_some() && watcher.is_none());
+                if rebind {
+                    watched = now;
+                    watcher = desktop_files::DirectoryWatch::new(&dir).ok();
+                }
+                if (changed || rebind) && (stop.load(Ordering::Relaxed) || !send()) {
                     return;
                 }
-            } else {
+            }
+            if !changed {
                 std::thread::sleep(POLL);
             }
             if last_device_check.elapsed() >= Duration::from_secs(2) {

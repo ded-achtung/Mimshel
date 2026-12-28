@@ -60,6 +60,16 @@ pub struct Look {
     pub hide: DockHide,
 }
 
+impl Look {
+    pub fn from_config(config: &mimshel_core::config::Config) -> Self {
+        Self {
+            icon: config.dock_icon,
+            zoom: config.dock_zoom.map_or(1.0, |p| p as f32 / 100.0),
+            hide: config.dock_hide,
+        }
+    }
+}
+
 pub struct Dock {
     pub(crate) look: Look,
     apps: Vec<App>,
@@ -69,12 +79,14 @@ pub struct Dock {
     dgpu: Option<(Vec<String>, Vec<String>)>,
     /// Окна программ (снизу вверх) и номер программы, к которой окно относится.
     windows: Vec<(WindowInfo, Option<usize>)>,
-    /// Иконки окон без ярлыка.
-    window_icons: Vec<(u32, Pixmap)>,
+    /// Замены для отсутствующих значков. Пустой ответ запоминаем до смены иконки.
+    window_icons: std::collections::HashMap<u32, Option<Pixmap>>,
     active: Option<u32>,
     pub(crate) items: Vec<Item>,
     progress: std::collections::HashMap<String, u8>,
     pub(crate) screen_w: f32,
+    /// First application on a crowded dock. Trash stays visible.
+    first: usize,
     /// Где указатель (x в окне дока), пока он над доком.
     pub(crate) pointer: Option<f32>,
     /// Насколько спрятан: 0 — виден, 1 — совсем спрятан; и куда едет.
@@ -101,11 +113,12 @@ impl Dock {
             pinned,
             dgpu: None,
             windows: Vec::new(),
-            window_icons: Vec::new(),
+            window_icons: Default::default(),
             active: None,
             items: Vec::new(),
             progress: Default::default(),
             screen_w: screen_w as f32,
+            first: 0,
             pointer: None,
             hidden: 0.0,
             slide: None,
@@ -129,14 +142,43 @@ impl Dock {
         &self.apps
     }
 
-    /// Interface language for dock labels (see `crate::i18n` in core).
+    /// Update geometry and pinned apps without recreating the dock or losing its windows.
+    pub fn sync_config(&mut self, config: &mimshel_core::config::Config) -> bool {
+        if self.dgpu.is_some() {
+            self.set_dgpu(Some((
+                config.dgpu_apps.clone(),
+                config.no_dgpu_apps.clone(),
+            )));
+        }
+        let look = Look::from_config(config);
+        let resized = self.look != look;
+        self.look = look;
+        if resized {
+            self.first = self.page().start;
+        }
+        if self.pinned == config.dock_apps {
+            return resized;
+        }
+        self.pinned.clone_from(&config.dock_apps);
+        self.rebuild();
+        true
+    }
+
     pub fn set_language(&mut self, lang: mimshel_core::i18n::Language) {
         self.language = lang;
         self.rebuild();
     }
 
+    pub fn more_windows(&self, count: usize) -> Option<String> {
+        (count > 0).then(|| {
+            mimshel_core::i18n::t(self.language, "dock.more_windows")
+                .replace("{n}", &count.to_string())
+        })
+    }
+
     pub fn set_screen_width(&mut self, w: u32) {
         self.screen_w = w as f32;
+        self.first = self.page().start;
     }
 
     /// Новый список окон (снизу вверх) с подсказкой — ярлыком, из которого
@@ -150,7 +192,7 @@ impl Dock {
             })
             .collect();
         let alive: Vec<u32> = self.windows.iter().map(|(w, _)| w.id).collect();
-        self.window_icons.retain(|(id, _)| alive.contains(id));
+        self.window_icons.retain(|id, _| alive.contains(id));
         self.rebuild();
     }
 
@@ -171,26 +213,33 @@ impl Dock {
         shown
     }
 
-    /// Окна без ярлыка, для которых нужна иконка самого окна.
-    pub fn windows_without_icon(&self) -> Vec<u32> {
-        self.windows
+    /// Only read native icons for running apps with no usable launcher icon.
+    pub fn windows_without_icon(&self, mut available: impl FnMut(&str) -> bool) -> Vec<u32> {
+        self.items
             .iter()
-            .filter(|(w, app)| {
-                app.is_none() && !self.window_icons.iter().any(|(id, _)| *id == w.id)
+            .filter(|item| {
+                !item.windows.is_empty()
+                    && !item
+                        .app
+                        .as_ref()
+                        .and_then(|app| app.icon.as_deref())
+                        .is_some_and(&mut available)
             })
-            .map(|(w, _)| w.id)
+            .flat_map(|item| item.windows.iter().copied())
+            .filter(|id| !self.window_icons.contains_key(id))
             .collect()
     }
 
-    pub fn set_window_icon(&mut self, window: u32, icon: Pixmap) {
-        self.window_icons.push((window, icon));
+    pub fn set_window_icon(&mut self, window: u32, icon: Option<Pixmap>) {
+        self.window_icons.insert(window, icon);
+    }
+
+    pub fn invalidate_icon(&mut self, window: u32) -> bool {
+        self.window_icons.remove(&window).is_some()
     }
 
     pub(crate) fn window_icon(&self, window: u32) -> Option<&Pixmap> {
-        self.window_icons
-            .iter()
-            .find(|(id, _)| *id == window)
-            .map(|(_, p)| p)
+        self.window_icons.get(&window)?.as_ref()
     }
 
     pub fn set_active(&mut self, w: Option<u32>) {
@@ -218,6 +267,7 @@ impl Dock {
             self.trash,
             self.language,
         );
+        self.first = self.page().start;
         // Значки перестроились посреди перетаскивания — найти свой заново.
         if let Some(key) = dragged {
             match self.items.iter().position(|i| i.key == key) {
@@ -382,6 +432,21 @@ impl Dock {
         (!entries.is_empty()).then(|| Menu::new(item.key.clone(), entries))
     }
 
+    /// Меню относится к тем же окнам, даже если изменился порядок стопки.
+    /// Не даём «Завершить» закрыть окно, которого в меню ещё не было.
+    pub fn menu_current(&self, menu: &Menu) -> bool {
+        let Some(item) = self.items.iter().find(|item| item.key == menu.key) else {
+            return false;
+        };
+        let mut windows = item.windows.clone();
+        windows.sort_unstable();
+        let listed = menu.entries.iter().filter_map(|entry| match entry.command {
+            MenuCommand::Activate(id) => Some(id),
+            _ => None,
+        });
+        listed.eq(windows)
+    }
+
     /// Выполнить пункт меню значка `key`.
     pub fn command(&mut self, key: &str, command: MenuCommand, now: Instant) -> Action {
         let Some(item) = self.items.iter().find(|i| i.key == key) else {
@@ -404,7 +469,8 @@ impl Dock {
                 },
                 None => Action::Nothing,
             },
-            MenuCommand::Activate(w) => Action::Activate(w),
+            MenuCommand::Activate(w) if item.windows.contains(&w) => Action::Activate(w),
+            MenuCommand::Activate(_) => Action::Nothing,
             MenuCommand::OpenTrash => Action::OpenTrash,
             MenuCommand::EmptyTrash => Action::EmptyTrash,
             MenuCommand::TogglePin => {
@@ -604,6 +670,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reload_geometry_keeps_windows_and_pins() {
+        let mut d = dock();
+        d.set_windows(vec![(window(10, "xeyes", "XEyes"), None)]);
+        d.set_active(Some(10));
+        let ids = keys(&d);
+        let mut cfg = mimshel_core::config::Config {
+            dock_apps: d.pinned.clone(),
+            dock_icon: 72,
+            dock_zoom: Some(140),
+            dock_hide: DockHide::Smart,
+            ..Default::default()
+        };
+        let old = d.window_height();
+        assert!(d.sync_config(&cfg));
+        assert!(d.window_height() > old);
+        cfg.dock_zoom = Some(215);
+        assert!(d.sync_config(&cfg));
+        assert_eq!(d.look.zoom, 2.15);
+        cfg.dock_hide = DockHide::Never;
+        assert!(d.sync_config(&cfg));
+        assert_eq!(d.look.hide, DockHide::Never);
+        assert!(!d.sync_config(&cfg));
+        assert_eq!(d.active(), Some(10));
+        assert_eq!(keys(&d), ids);
+    }
+
+    #[test]
     fn pinned_then_running() {
         let mut d = dock();
         assert_eq!(
@@ -630,7 +723,12 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(d.items[2].windows, [11]);
-        assert_eq!(d.windows_without_icon(), [12]);
+        assert_eq!(d.windows_without_icon(|_| true), [12]);
+        assert_eq!(d.windows_without_icon(|n| n != "xfce4-terminal"), [10, 12]);
+        d.set_window_icon(10, None);
+        assert_eq!(d.windows_without_icon(|n| n != "xfce4-terminal"), [12]);
+        assert!(d.invalidate_icon(10));
+        assert_eq!(d.windows_without_icon(|n| n != "xfce4-terminal"), [10, 12]);
     }
 
     #[test]
@@ -791,6 +889,26 @@ pub(crate) mod tests {
             d.command(&m.key, MenuCommand::TogglePin, now),
             Action::Nothing
         );
+    }
+
+    #[test]
+    fn menu_tracks_membership_not_stack_order() {
+        let mut d = dock();
+        let app = |id| (window(id, "firefox", "Firefox"), None);
+        d.set_windows(vec![app(10), app(11)]);
+        let menu = d.menu(1).unwrap();
+        d.set_windows(vec![app(11), app(10)]);
+        assert!(d.menu_current(&menu));
+        d.set_windows(vec![app(12), app(10)]);
+        assert!(!d.menu_current(&menu));
+        assert_eq!(
+            d.command(&menu.key, MenuCommand::Activate(11), Instant::now()),
+            Action::Nothing
+        );
+        d.set_windows(vec![app(10), app(11), app(12)]);
+        assert!(!d.menu_current(&menu));
+        d.set_windows(vec![]);
+        assert!(!d.menu_current(&menu));
     }
 
     #[test]

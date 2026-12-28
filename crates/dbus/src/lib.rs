@@ -11,6 +11,7 @@ pub mod notify;
 pub mod progress;
 pub mod registrar;
 pub mod tray;
+pub mod wifi;
 
 /// How long a call to another program may take. zbus waits forever by
 /// default, and each of our services has one worker thread: a single hung

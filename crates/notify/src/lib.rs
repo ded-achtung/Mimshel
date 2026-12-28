@@ -159,6 +159,12 @@ impl Banners {
             return Vec::new();
         }
         self.items.insert(0, banner);
+        if let Some(i) = &mut self.hover {
+            *i += 1;
+            if *i >= MAX_BANNERS {
+                self.leave();
+            }
+        }
         let mut gone = Vec::new();
         while self.items.len() > MAX_BANNERS {
             if let Some(b) = self.items.pop() {
@@ -171,7 +177,11 @@ impl Banners {
     pub fn remove(&mut self, id: u32) -> Option<Banner> {
         let i = self.items.iter().position(|b| b.n.id == id)?;
         if self.hover == Some(i) {
-            self.hover = None;
+            self.leave();
+        } else if let Some(h) = &mut self.hover
+            && *h > i
+        {
+            *h -= 1;
         }
         Some(self.items.remove(i))
     }
@@ -184,15 +194,21 @@ impl Banners {
             .into_iter()
             .partition(|b| Some(b.n.id) == hover || b.expires().is_none_or(|t| t > now));
         self.items = keep;
-        if !gone.is_empty() {
-            self.hover = None;
+        self.hover = hover.and_then(|id| self.items.iter().position(|b| b.n.id == id));
+        if self.hover.is_none() {
+            self.hover_button = None;
         }
         gone
     }
 
     /// Ближайший момент, когда что-то исчезнет (разбудить службу).
     pub fn next_expiry(&self) -> Option<Instant> {
-        self.items.iter().filter_map(Banner::expires).min()
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != self.hover)
+            .filter_map(|(_, b)| b.expires())
+            .min()
     }
 
     /// Строки текста баннера (до двух, по словам).
@@ -480,15 +496,19 @@ fn header_text_style() -> Style {
 
 impl Center {
     /// Карточки из истории (иконки подобрала служба), в высоту не больше `max_h`.
-    pub fn new(fonts: &mut Fonts, items: Vec<Banner>, max_h: f32) -> Center {
+    pub fn new(fonts: &mut Fonts, items: impl IntoIterator<Item = Banner>, max_h: f32) -> Center {
         let mut list = Banners {
             language: mimshel_core::i18n::Language::Ru,
-            items,
-            hover: None,
-            hover_button: None,
+            ..Default::default()
         };
-        while list.items.len() > 1 && HEADER + GAP + list.size(fonts).1 as f32 > max_h {
-            list.items.pop();
+        let mut y = HEADER + GAP;
+        for banner in items {
+            let h = Banners::banner_height(fonts, &banner);
+            if !list.items.is_empty() && y + h > max_h {
+                break;
+            }
+            list.items.push(banner);
+            y += h + GAP;
         }
         Center {
             list,
@@ -627,15 +647,19 @@ pub fn wrap(fonts: &mut Fonts, text: &str, style: &Style, width: f32, max: usize
     for paragraph in text.lines() {
         let mut line = String::new();
         for word in paragraph.split_whitespace() {
+            if lines.len() + 1 >= max {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+                continue;
+            }
             let candidate = if line.is_empty() {
                 word.to_string()
             } else {
                 format!("{line} {word}")
             };
-            if line.is_empty()
-                || fonts.measure(&candidate, style) <= width
-                || lines.len() + 1 >= max
-            {
+            if line.is_empty() || fonts.measure(&candidate, style) <= width {
                 line = candidate;
             } else {
                 lines.push(std::mem::take(&mut line));
@@ -703,7 +727,61 @@ mod tests {
         assert_eq!(gone.iter().map(|b| b.n.id).collect::<Vec<_>>(), [1]);
         let left: Vec<u32> = b.items.iter().map(|x| x.n.id).collect();
         assert_eq!(left, [3, 2]);
+        assert_eq!(b.next_expiry(), None);
+        assert_eq!(b.hover, Some(0));
+        assert!(b.leave());
         assert_eq!(b.next_expiry(), Some(now + DEFAULT_TIMEOUT));
+    }
+
+    #[test]
+    fn replacement_and_pointer_recompute_the_next_deadline() {
+        let now = Instant::now();
+        let mut b = Banners::default();
+        for (id, ms) in [(1, 300), (2, 680), (1, 830)] {
+            let mut n = note(id, "");
+            n.expire_timeout = ms;
+            b.show(n, None, now);
+        }
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(b.expire(at(320)).is_empty());
+        assert_eq!(b.next_expiry(), Some(at(680)));
+        b.hover = Some(1);
+        assert_eq!(b.expire(at(700)).len(), 1);
+        assert_eq!(b.hover, Some(0));
+        assert_eq!(b.next_expiry(), None);
+        b.show(note(4, ""), None, now);
+        assert_eq!(b.hover, Some(1));
+        b.remove(4);
+        assert_eq!(b.hover, Some(0));
+        assert!(b.expire(at(900)).is_empty());
+        b.leave();
+        assert_eq!(b.next_expiry(), Some(at(830)));
+        assert_eq!(b.expire(at(900)).len(), 1);
+    }
+
+    #[test]
+    fn center_measures_only_visible_prefix_and_first_overflow() {
+        let mut fonts = Fonts::new("DejaVu Sans");
+        let banner = Banner {
+            n: note(1, "a b c"),
+            icon: None,
+            shown_at: Instant::now(),
+        };
+        let h = Banners::banner_height(&mut fonts, &banner);
+        let mut measured = 0;
+        let items = (0..50).map(|_| {
+            measured += 1;
+            banner.clone()
+        });
+        let c = Center::new(&mut fonts, items, HEADER + 2. * (GAP + h));
+        assert_eq!(c.list.items.len(), 2);
+        assert_eq!(measured, 3);
+        assert_eq!(Center::new(&mut fonts, [banner], 0.).list.items.len(), 1);
+        assert_eq!(
+            wrap(&mut fonts, "  a b    c   d e ", &body_style(), 1., 2),
+            ["a", "b c d e"]
+        );
+        assert!(wrap(&mut fonts, "a", &body_style(), 1., 0).is_empty());
     }
 
     #[test]
@@ -835,13 +913,13 @@ mod tests {
 
     #[test]
     fn long_buttons_get_own_rows_inside_banner() {
-        let mut fonts = Fonts::new("Inter");
+        let mut fonts = Fonts::new("DejaVu Sans");
         let now = Instant::now();
         let mut b = Banners::default();
         let mut n = note(9, "Ваша батарея практически разряжена.");
         n.actions = vec![
-            ("sleep".into(), "Переход в ждущий режим".into()),
-            ("off".into(), "Выключить систему".into()),
+            ("sleep".into(), "Переход в ждущий режим".repeat(2)),
+            ("off".into(), "Выключить систему".repeat(2)),
         ];
         b.show(n.clone(), None, now);
         let (top, h) = b.layout(&mut fonts)[0];
@@ -850,7 +928,7 @@ mod tests {
         for &(x, _, w) in &rects {
             assert!(x + w <= WIDTH - PAD + 0.5, "кнопка внутри баннера: {x}+{w}");
         }
-        assert!(rects[0].1 < rects[1].1, "вторая — ниже первой");
+        assert!(rects[0].1 + BUTTON_H <= rects[1].1);
         assert!(rects[1].1 + BUTTON_H <= h, "и внутри по высоте");
         let y = top + rects[1].1 + 5.0;
         assert_eq!(

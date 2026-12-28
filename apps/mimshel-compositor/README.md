@@ -24,9 +24,13 @@ The left buttons close, minimize, and toggle maximize; double-clicking the
 title bar also toggles maximize. **Super+U temporarily restores the most
 recently minimized window**, until the dock provides this action. Minimized
 windows remain mapped in policy but leave the desktop space and keyboard focus.
-Client maximize, fullscreen, restore, and minimize requests are supported;
-fullscreen hides our frame. Output size changes reconfigure maximized and
-fullscreen clients.
+Fullscreen hides the frame and ordinary top panels. Leaving fullscreen
+restores the previous maximized or floating mode, even after minimization.
+After an output resize the compositor moves floating windows and saved
+positions into the work area, keeping the title bar reachable. Interactive
+resizes respect committed XDG size limits and the reserved upper edge.
+When windows move, appear or disappear under a stationary pointer, focus
+and local coordinates follow the visible surface once any grab ends.
 
 `xdg-decoration` advertises server-side mode. An explicit client-side mode
 request is respected; clients without the protocol receive our decorations.
@@ -47,8 +51,10 @@ protocols, XWayland and the clipboard came in later steps, described below.
 
 The model has no Smithay types. Protocol surfaces become model windows when
 they attach a buffer, and leave the stack on unmap or destruction. Rendering
-uses `OutputDamageTracker`, a solid background, and buffer age. A blocking
-calloop loop waits for host input and client activity with no periodic timer.
+uses `OutputDamageTracker`, a solid background, and buffer age. The
+calloop loop waits for host input and client activity. An empty commit can
+set one deadline for frame callbacks so other clients can still get replies.
+Presenting a frame clears that deadline. Idle sessions have no periodic timer.
 Timing includes GPU completion and excludes presentation/vsync waiting.
 
 `cargo test -p mimshel-compositor --locked` tests model policy and a real

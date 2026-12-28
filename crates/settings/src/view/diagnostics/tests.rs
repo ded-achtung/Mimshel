@@ -44,6 +44,25 @@ fn view() -> SettingsView {
 }
 
 #[test]
+fn failing_check_opens_the_setting_and_summary_omits_private_details() {
+    let mut v = view();
+    v.set_health(Some(fixture(true)));
+    v.diagnostics.sections[0].expanded = true;
+    v.diagnostics.sections[0].checks[0].hint = "/private/home/example".into();
+    let Action::Copy(text) = v.health_click(Target::Summary) else {
+        panic!()
+    };
+    assert!(text.contains("Mimshel") && !text.contains("private"));
+    v.health_click(Target::Related("lock"));
+    assert_eq!(v.page_id(), "lock");
+    assert_eq!(v.focus, Some(0));
+    v.show_page("health");
+    v.set_health(None);
+    v.set_health(Some(fixture(true)));
+    assert!(v.diagnostics.sections[0].expanded);
+}
+
+#[test]
 fn the_summary_counts_every_result_once_and_issues_are_visible_first() {
     let mut v = view();
     v.set_health(Some(fixture(true)));
@@ -102,7 +121,7 @@ fn search_reveals_a_passing_check_even_in_the_issues_view() {
     for c in "system font".chars() {
         v.key(KeyPress::plain(Key::Char(c)));
     }
-    assert!(v.matches_page(&v.pages[v.page]));
+    assert!(v.matches_page(&v.pages[v.page], &v.search_term()));
     v.key(KeyPress::plain(Key::Return));
     assert_eq!(v.page_id(), "health");
     assert!(!v.diagnostics.issues_only);

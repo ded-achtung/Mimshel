@@ -27,6 +27,7 @@ struct Client {
     size: (i32, i32),
     output: Option<wl_output::WlOutput>,
     seat: Option<wl_seat::WlSeat>,
+    active_frame_available: bool,
     layer: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     foreign: Option<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1>,
     list: Option<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
@@ -63,6 +64,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
         } = event
         {
             match interface.as_str() {
+                "mimshel_active_frame_v1" => state.active_frame_available = true,
                 "wl_output" => state.output = Some(registry.bind(name, 3, qh, ())),
                 "wl_seat" => state.seat = Some(registry.bind(name, 7, qh, ())),
                 "zwlr_layer_shell_v1" => state.layer = Some(registry.bind(name, 4, qh, ())),
@@ -547,10 +549,51 @@ fn exclusive_layer_constrains_placement_and_maximize() {
     top.set_fullscreen(None);
     p.sync();
     assert_eq!(p.state.size, (1280, 800));
+    assert!(h.inspect(|s| {
+        let mut scene = Vec::new();
+        mimshel_compositor::render::scene(s, &mut scene);
+        s.pointer = (20.0, 15.0).into();
+        matches!(
+            scene.as_slice(),
+            [mimshel_compositor::render::SceneElement::Window(_)]
+        ) && s.surface_under().is_some_and(|(_, p)| p.y == 0.0)
+    }));
+    top.unset_fullscreen();
+    p.sync();
+    assert_eq!(p.state.size, (1280, 733));
+    assert!(h.inspect(|s| s.surface_under().is_some_and(|(_, p)| p.y == 5.0)));
     layer.destroy();
     surface.destroy();
     p.sync();
     assert_eq!(h.inspect(|s| s.model.area.y), 0);
+}
+
+#[test]
+fn stationary_pointer_follows_minimize_and_restore() {
+    let h = Harness::new();
+    let mut p = h.client();
+    let _a = p.window("a");
+    let (_, b) = p.window("b");
+    let first = h.inspect(|s| {
+        s.pointer = (65.0, 72.0).into();
+        s.pointer_inside = true;
+        s.dirty = true;
+        s.refresh();
+        s.pointer_handle.current_focus().unwrap().id()
+    });
+    b.set_minimized();
+    p.sync();
+    let next = h.inspect(|s| s.pointer_handle.current_focus().unwrap().id());
+    assert_ne!(first, next);
+    assert_eq!(
+        h.inspect(|s| {
+            s.model.restore_recent();
+            s.configure_windows();
+            s.refresh();
+            s.pointer_handle.current_focus().unwrap().id()
+        }),
+        first
+    );
 }
 
 #[test]
@@ -923,12 +966,14 @@ fn layer_render_and_pointer_order_follow_protocol_layers() {
 fn shell_globals_are_private_and_ordinary_serialless_tokens_cannot_activate() {
     let h = Harness::new();
     let mut ordinary = Peer::new(&h.runtime.path().join("shell"));
+    assert!(!ordinary.state.active_frame_available);
     assert!(ordinary.state.layer.is_none());
     assert!(ordinary.state.foreign.is_none());
     assert!(ordinary.state.list.is_none());
     assert!(ordinary.state.lock.is_none());
     assert!(ordinary.state.idle.is_none());
     let shell = h.client();
+    assert!(shell.state.active_frame_available);
     assert!(shell.state.layer.is_some());
     assert!(shell.state.foreign.is_some());
     assert!(shell.state.list.is_some());
@@ -1037,6 +1082,7 @@ fn shell_connection_probe() {
     let mut client = Client::default();
     queue.roundtrip(&mut client).unwrap();
     let privileged = role == "shell" || role == "restarted";
+    assert_eq!(client.active_frame_available, privileged);
     assert_eq!(client.layer.is_some(), privileged);
     assert_eq!(client.lock.is_some(), privileged);
     assert_eq!(client.idle.is_some(), privileged);
@@ -1253,6 +1299,35 @@ fn the_shells_door_lists_and_controls_other_programs_windows() {
     // The newest window has the keyboard.
     wait("the newest window is active", &|| {
         door.active_window() == Some(ids[1])
+    });
+
+    wait("the active frame is available", &|| {
+        door.window_frame(ids[1]).is_some()
+    });
+    assert_eq!(door.window_frame(ids[0]), None);
+    let frame = h.inspect(|s| {
+        let id = s.model.focus.unwrap();
+        let r = s.model.rect(id).unwrap();
+        (
+            r.x,
+            r.y,
+            r.width as u32,
+            (r.height + s.model.title_height(id)) as u32,
+        )
+    });
+    wait("the new frame belongs to the second window", &|| {
+        door.window_frame(ids[1]) == Some(frame)
+    });
+    h.inspect(|s| {
+        let id = s.model.focus.unwrap();
+        let mut r = s.model.rect(id).unwrap();
+        r.x += 17;
+        s.model.geometry(id, r);
+        s.sync_positions();
+    });
+    wait("move notification", &|| {
+        door.window_frame(ids[1])
+            .is_some_and(|r| r.0 == frame.0 + 17)
     });
 
     // What the part heard: the list changed, both windows have drawn.

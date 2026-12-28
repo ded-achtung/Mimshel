@@ -14,6 +14,17 @@ use xkeysym::key;
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cursor {
+    Default,
+    Crosshair,
+    Move,
+    Horizontal,
+    Vertical,
+    DiagonalDown,
+    DiagonalUp,
+}
+
 /// Something the shell needs from the screen that not every backend can do.
 /// A part asks the door whether the screen can do it
 /// (`Display::can`) rather than which backend runs: X11 can do all of
@@ -88,13 +99,17 @@ pub enum Property {
 /// coordinates beyond its edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
+    /// A frame in the native desktop video buffer is ready to composite.
+    MovieFrame,
     /// A new program window drew for the first time
     /// (once the backend watches new windows).
     Drawn {
         window: u32,
     },
-    Gesture(mimshel_core::trackpad::Gesture),
+    Gesture(mimshel_core::trackpad::Gesture, u32),
+    GestureTest(mimshel_core::trackpad::Sample),
     InputDeviceAdded,
+    InputDevicesChanged,
     Key(KeyPress),
     /// An unshifted symbol during an explicit, time-limited shortcut edit.
     Shortcut {

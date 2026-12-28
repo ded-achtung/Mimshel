@@ -42,20 +42,8 @@ pub struct NotifyUi {
     apps: Vec<App>,
     dnd: bool,
     top: u32,
-    tx: Sender<Msg>,
     language: mimshel_core::i18n::Language,
-    /// The moment a sleeping waker thread will send `Msg::Tick`, if one is
-    /// on its way.
-    waker: std::cell::Cell<Option<Instant>>,
-}
-
-/// Whether a new waker thread is needed to wake the service at `at`: not
-/// while one already sleeping wakes it no later. Every arrival, every pointer
-/// leave and every tick used to start its own thread, each asleep until the
-/// nearest expiry — a program updating one long-lived notification piled
-/// them up by the thousand until no thread could be made (a panic).
-fn needs_waker(sleeping: Option<Instant>, at: Instant, now: Instant) -> bool {
-    !sleeping.is_some_and(|wakes| wakes > now && wakes <= at)
+    pointer: Option<(f32, f32)>,
 }
 
 impl NotifyUi {
@@ -66,7 +54,7 @@ impl NotifyUi {
         dnd: bool,
         tx: Sender<Msg>,
     ) -> Result<NotifyUi> {
-        let events = tx.clone();
+        let events = tx;
         let server = notify::start(move |e| {
             let _ = events.send(Msg::Notify(e));
         })?;
@@ -86,9 +74,8 @@ impl NotifyUi {
             apps,
             dnd,
             top,
-            tx,
             language: mimshel_core::i18n::Language::Auto,
-            waker: std::cell::Cell::new(None),
+            pointer: None,
         })
     }
 
@@ -151,9 +138,15 @@ impl NotifyUi {
 
     pub fn notify_event(&mut self, icons: &mut Icons, e: NotifyEvent) {
         match e {
-            NotifyEvent::Show(n) => {
+            NotifyEvent::Show(mut n) => {
                 let icon = self.icon(&n, icons);
+                // Only the converted icon is used for painting and history.
+                n.image = None;
+                // Replacements supersede both the live and archived copy, even
+                // when the new version is transient or is silenced.
+                self.history.retain(|b| b.n.id != n.id);
                 if self.dnd && n.urgency < 2 {
+                    self.dirty |= self.banners.remove(n.id).is_some();
                     self.remember(Banner {
                         n,
                         icon,
@@ -166,7 +159,6 @@ impl NotifyUi {
                     self.remember(gone);
                 }
                 self.dirty = true;
-                self.wake();
             }
             NotifyEvent::Close(id) => {
                 if let Some(b) = self.banners.remove(id) {
@@ -219,16 +211,17 @@ impl NotifyUi {
             Event::Leave { window } if window == center => {}
             // Баннеры.
             Event::Motion { x, y, .. } | Event::Enter { x, y, .. } => {
-                if self.banners.motion(fonts, f32::from(x), f32::from(y)) {
+                let point = (f32::from(x), f32::from(y));
+                self.pointer = Some(point);
+                if self.banners.motion(fonts, point.0, point.1) {
                     self.dirty = true;
                 }
             }
             Event::Leave { .. } => {
+                self.pointer = None;
                 if self.banners.leave() {
                     self.dirty = true;
                 }
-                // Пока смотрели, время могло выйти.
-                self.wake();
             }
             Event::Button { x, y, button, .. } => {
                 let Some(hit) = self.banners.hit(fonts, f32::from(x), f32::from(y)) else {
@@ -265,7 +258,11 @@ impl NotifyUi {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
+        // The main loop re-evaluates this after every show, close and input.
         self.next_frame
+            .into_iter()
+            .chain(self.banners.next_expiry())
+            .min()
     }
 
     /// Animate only while the first banner enters or the last one expires.
@@ -302,9 +299,6 @@ impl NotifyUi {
     /// Время вышло — убрать баннеры.
     pub fn tick(&mut self) {
         let now = Instant::now();
-        if self.waker.get().is_some_and(|wakes| wakes <= now) {
-            self.waker.set(None);
-        }
         let gone = self.banners.expire(now);
         if gone.is_empty() {
             return;
@@ -315,25 +309,6 @@ impl NotifyUi {
         }
         self.dirty = true;
         self.refresh_center();
-        self.wake();
-    }
-
-    /// Разбудить службу, когда исчезнет ближайший баннер.
-    fn wake(&self) {
-        let Some(at) = self.banners.next_expiry() else {
-            return;
-        };
-        let now = Instant::now();
-        let wakes = at.max(now) + Duration::from_millis(20);
-        if !needs_waker(self.waker.get(), wakes, now) {
-            return;
-        }
-        self.waker.set(Some(wakes));
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(wakes.saturating_duration_since(Instant::now()));
-            let _ = tx.send(Msg::Tick);
-        });
     }
 
     fn remember(&mut self, b: Banner) {
@@ -399,7 +374,7 @@ impl NotifyUi {
     fn rebuild_center(&mut self, fonts: &mut Fonts, d: &Display) {
         let (_, _, _, area_h) = d.primary_area();
         let max_h = area_h.saturating_sub(self.top + 2 * MARGIN + DOCK_ROOM) as f32;
-        let mut center = Center::new(fonts, self.history.clone(), max_h);
+        let mut center = Center::new(fonts, self.history.iter().cloned(), max_h);
         // Both: the list inside draws the «5 min ago» labels, and it kept
         // its Russian default whatever the interface language was.
         center.language = self.language;
@@ -449,6 +424,14 @@ impl NotifyUi {
 
     /// Показать, сдвинуть или спрятать окна баннеров и центра.
     pub fn flush(&mut self, d: &Display, fonts: &mut Fonts) -> Result<()> {
+        // A busy event channel may deliver input instead of a timeout.
+        if self
+            .banners
+            .next_expiry()
+            .is_some_and(|at| at <= Instant::now())
+        {
+            self.tick();
+        }
         if self.center_stale && self.center.is_some() {
             // Карточек стало меньше или больше — собрать заново, подогнать окно.
             self.center_stale = false;
@@ -474,11 +457,16 @@ impl NotifyUi {
         if self.banners.items.is_empty() {
             self.next_frame = None;
             self.appeared = None;
+            self.pointer = None;
+            self.banners.leave();
             if self.shown {
                 self.popup.hide_passive(d)?;
                 self.shown = false;
             }
             return Ok(());
+        }
+        if reposition && let Some((x, y)) = self.pointer {
+            self.banners.motion(fonts, x, y);
         }
         let (w, h) = self.banners.size(fonts);
         let (x, y) = self.corner(d);
@@ -505,19 +493,88 @@ impl NotifyUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn show(id: u32, title: &str, ms: i32) -> NotifyEvent {
+        NotifyEvent::Show(Notification {
+            id,
+            app_name: "App".into(),
+            app_icon: String::new(),
+            summary: title.into(),
+            body: "Body".into(),
+            actions: vec![],
+            image: None,
+            desktop_entry: None,
+            urgency: 1,
+            expire_timeout: ms,
+            transient: false,
+            gauge: None,
+        })
+    }
 
     #[test]
-    fn one_waker_for_many_events() {
-        let now = Instant::now();
-        let s = Duration::from_secs;
-        // Nobody sleeping: start one.
-        assert!(needs_waker(None, now + s(5), now));
-        // One wakes at that moment or earlier (it re-arms on its tick).
-        assert!(!needs_waker(Some(now + s(5)), now + s(5), now));
-        assert!(!needs_waker(Some(now + s(2)), now + s(5), now));
-        // A banner that leaves sooner than the sleeper wakes: another one.
-        assert!(needs_waker(Some(now + s(60)), now + s(5), now));
-        // The sleeper has already fired.
-        assert!(needs_waker(Some(now - s(1)), now + s(5), now));
+    #[ignore = "requires a private Xvfb display and dbus-run-session"]
+    fn idle_banners() {
+        let home = std::env::var("MIMSHEL_TEST_HOME").unwrap();
+        assert_eq!(std::env::var("HOME").unwrap(), home);
+        assert!(
+            std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .unwrap()
+                .contains("/tmp/")
+        );
+        let d = Display::connect().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut u = NotifyUi::new(&d, vec![], 0, false, tx).unwrap();
+        let mut icons = Icons::new("hicolor");
+        let mut fonts = Fonts::new("DejaVu Sans");
+        // Exactly the notification part of the idle event loop. There are no dock or desktop frames here.
+        for replace in [false, true] {
+            u.notify_event(&mut icons, show(1, "A", 300));
+            u.notify_event(&mut icons, show(2, "B", 680));
+            if replace {
+                u.notify_event(&mut icons, show(1, "A2", 830));
+            }
+            let end = Instant::now() + Duration::from_millis(1050);
+            loop {
+                u.flush(&d, &mut fonts).unwrap();
+                let now = Instant::now();
+                if now >= end {
+                    break;
+                }
+                let until = u.deadline().unwrap_or(end).min(end);
+                match rx.recv_timeout(until.saturating_duration_since(now)) {
+                    Ok(Msg::Tick) => u.tick(),
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if until < end => u.tick(),
+                    Err(_) => break,
+                }
+            }
+            assert!(
+                u.banners.items.is_empty(),
+                "expired banners left without a wakeup"
+            );
+            assert!(u.deadline().is_none());
+        }
+        u.notify_event(&mut icons, show(7, "old", 0));
+        u.set_dnd(true);
+        u.notify_event(&mut icons, show(7, "updated", 0));
+        assert!(u.banners.items.is_empty());
+        u.notify_event(&mut icons, NotifyEvent::Close(7));
+        assert_eq!(
+            u.history
+                .iter()
+                .filter(|b| b.n.id == 7)
+                .map(|b| b.n.summary.as_str())
+                .collect::<Vec<_>>(),
+            ["updated"]
+        );
+        let NotifyEvent::Show(mut n) = show(7, "temporary", 0) else {
+            unreachable!()
+        };
+        n.transient = true;
+        u.notify_event(&mut icons, NotifyEvent::Show(n.clone()));
+        assert!(u.history.iter().all(|b| b.n.id != 7));
+        n.urgency = 2;
+        u.notify_event(&mut icons, NotifyEvent::Show(n));
+        assert_eq!(u.banners.items.len(), 1);
+        assert!(u.deadline().is_none());
     }
 }

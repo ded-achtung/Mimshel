@@ -10,6 +10,7 @@ tempfile = "3"
 mimshel-core = { path = "../core" }
 mimshel-lock = { path = "../lock" }
 mimshel-wallpaper = { path = "../wallpaper" }
+mimshel-x11 = { path = "../x11" }
 mimshel-icons = { path = "../icons" }
 mimshel-apps = { path = "../apps" }
 mimshel-text = { path = "../text" }

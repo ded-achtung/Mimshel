@@ -178,6 +178,8 @@ fn decoration_and_premap_maximize() {
     queue.roundtrip(&mut client).unwrap();
     assert_eq!(client.size, (1280, 800));
     top.unset_fullscreen();
+    queue.roundtrip(&mut client).unwrap();
+    assert_eq!(client.size, (1280, 770));
     top.set_maximized();
     decoration.set_mode(Mode::ClientSide);
     queue.roundtrip(&mut client).unwrap();

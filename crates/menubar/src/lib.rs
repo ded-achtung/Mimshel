@@ -19,9 +19,7 @@ pub use calendar::{CalendarAction, CalendarPanel, Date, Names};
 pub use control::{
     ControlAction, ControlPanel, ControlState, DRAG_SIZE, HiddenLook, Network, Tile, drag_image,
 };
-pub use network::{
-    NetState, NetworkAction, NetworkPanel, WifiNet, parse_known, parse_wifi_list, parse_wired,
-};
+pub use network::{NetState, NetworkAction, NetworkPanel, WifiNet, parse_wifi_list, parse_wired};
 pub use sound::{Row, SoundAction, SoundPanel};
 
 use mimshel_icons::Icons;

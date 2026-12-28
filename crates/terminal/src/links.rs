@@ -26,7 +26,7 @@ pub fn url_at(line: &[char], col: usize) -> Option<String> {
     }
     let word: String = line[start..end].iter().collect();
     // Where the address starts inside the word (it may follow `(` or `=`).
-    let (at, _) = SCHEMES
+    let (at, scheme) = SCHEMES
         .iter()
         .filter_map(|s| word.find(s).map(|i| (i, s)))
         .min_by_key(|(i, _)| *i)?;
@@ -48,7 +48,7 @@ pub fn url_at(line: &[char], col: usize) -> Option<String> {
         url.pop();
     }
     let url_end = at_col + url.len();
-    let scheme_only = SCHEMES.iter().any(|s| s.chars().count() == url.len());
+    let scheme_only = url.len() <= scheme.len();
     ((at_col..url_end).contains(&col) && !scheme_only).then(|| url.into_iter().collect())
 }
 
@@ -150,5 +150,7 @@ mod tests {
             Some("http://localhost:8080/a?b=1")
         );
         assert_eq!(at("https:// nothing", 3), None);
+        assert_eq!(at("http://x", 3).as_deref(), Some("http://x"));
+        assert_eq!(at("http://.", 3), None);
     }
 }

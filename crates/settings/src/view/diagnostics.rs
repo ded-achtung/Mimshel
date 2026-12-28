@@ -11,6 +11,8 @@ use crate::model::{Health, HealthCheck};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Target {
     Check,
+    Related(&'static str),
+    Summary,
     Toggle(usize),
     ExpandAll,
     Issues,
@@ -25,6 +27,7 @@ pub(super) struct State {
     checked_at: String,
     busy: bool,
     completed: bool,
+    returning: bool,
     repairing: bool,
     confirming: bool,
     fixable: bool,
@@ -69,6 +72,24 @@ impl Section {
 
 fn matches_check(c: &HealthCheck, q: &str) -> bool {
     !q.is_empty() && (c.label.to_lowercase().contains(q) || c.hint.to_lowercase().contains(q))
+}
+
+fn setting(part: &str) -> Option<(&'static str, &'static str)> {
+    Some(match part {
+        "look" => ("appearance", "look.appearance"),
+        "wallpaper" => ("wallpaper", ""),
+        "desktop" => ("parts", "parts.desktop"),
+        "dock" => ("dock", "dock.icon_size"),
+        "panel" | "menubar" => ("menubar", "menubar.height"),
+        "notify" => ("parts", "parts.notify"),
+        "folders" => ("parts", "parts.folders"),
+        "menu" => ("apps", "apps_panel.columns"),
+        "lock" => ("lock", "lock.idle_minutes"),
+        "power" => ("devices", ""),
+        "keyboard" => ("keyboard", ""),
+        "displays" => ("displays", ""),
+        _ => return None,
+    })
 }
 
 impl State {
@@ -168,7 +189,20 @@ impl SettingsView {
         }
         match health {
             Some(data) => {
-                self.diagnostics = State::report(data);
+                let mut next = State::report(data);
+                if self.diagnostics.returning {
+                    for section in &mut next.sections {
+                        if let Some(old) = self
+                            .diagnostics
+                            .sections
+                            .iter()
+                            .find(|s| s.name == section.name)
+                        {
+                            section.expanded = old.expanded;
+                        }
+                    }
+                }
+                self.diagnostics = next;
                 if self.page_id() == "health" {
                     self.diagnostics
                         .find(self.lang, &self.query.text().trim().to_lowercase());
@@ -192,6 +226,26 @@ impl SettingsView {
         state.focus = None;
         state.reveal = false;
         match target {
+            Related(part) => {
+                if let Some((id, key)) = setting(part) {
+                    state.returning = true;
+                    return self.open_setting(id, key);
+                }
+            }
+            Summary => {
+                // Check labels and hints can include private paths. Only
+                // copy localized category names, counts and build version.
+                let mut lines = vec![format!("Mimshel {}", mimshel_core::VERSION)];
+                for s in &state.sections {
+                    lines.push(format!(
+                        "{}  {}/{} ✓",
+                        t(self.lang, s.name),
+                        s.checks.len() - s.failed,
+                        s.checks.len()
+                    ));
+                }
+                return Action::Copy(lines.join("\n"));
+            }
             Check => {
                 self.set_health(None);
                 return Action::CheckHealth;

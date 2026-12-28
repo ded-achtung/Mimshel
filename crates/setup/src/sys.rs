@@ -96,6 +96,26 @@ pub fn output(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Keep slow hardware probes off the critical path. No shell is involved.
+pub(crate) fn timed_command(program: &str) -> Command {
+    let timeout = if Path::new("/usr/bin/timeout").is_file() {
+        "/usr/bin/timeout"
+    } else {
+        "timeout"
+    };
+    let mut cmd = command(timeout);
+    cmd.args(["-k", "1s", "3s", program]);
+    cmd
+}
+
+pub(crate) fn probe(args: &[&str]) -> Option<String> {
+    let (program, rest) = args.split_first()?;
+    let out = timed_command(program).args(rest).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Что команда напечатала, даже если она сообщила об ошибке.
 pub fn output_any(args: &[&str]) -> String {
     let Some((program, rest)) = args.split_first() else {
@@ -281,12 +301,17 @@ pub fn run(args: &[&str]) -> bool {
 
 /// Запустить фоновую программу, отвязанную от терминала.
 pub fn spawn(args: &[&str]) {
-    let _ = command("setsid")
+    let _ = spawn_checked(args);
+}
+
+pub(crate) fn spawn_checked(args: &[&str]) -> bool {
+    command("setsid")
         .arg("-f")
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Остановить свои процессы с этим именем и дождаться, пока они выйдут (до 3 с).

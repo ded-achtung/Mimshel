@@ -321,11 +321,23 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
         xget("xfwm4", "/general/theme").as_deref() == Some(&cfg.gtk_theme),
         Text::plain("mimshel apply look"),
     );
+    let active = mimshel_x11::compositing_active();
     add(
         "look",
         msg("doctor.compositing", &[]),
-        xget("xfwm4", "/general/use_compositing").as_deref() == Some("true"),
-        Text::none(),
+        active == Some(true),
+        match active {
+            Some(true) => Text::none(),
+            Some(false) => msg("doctor.h_compositor", &[]),
+            None => msg("doctor.h_no_x11", &[]),
+        },
+    );
+    let saved = xget("xfwm4", "/general/use_compositing");
+    add(
+        "look",
+        msg("doctor.compositing_saved", &[]),
+        saved.as_deref() == Some("true"),
+        Text::plain("mimshel apply look"),
     );
     let session = crate::sys::session_env();
     add(
@@ -878,6 +890,11 @@ pub fn checks(cfg: &Config, config: Option<&Path>) -> Vec<Check> {
 pub fn fix_parts(checks: &[Check]) -> Option<Vec<&'static str>> {
     let mut parts: Vec<&'static str> = Vec::new();
     for c in checks.iter().filter(|c| !c.ok) {
+        // Applying the theme can fix the stored preference, but cannot
+        // repair a missing X server or override a running WM's arguments.
+        if c.what_text.key() == "doctor.compositing" {
+            continue;
+        }
         match c.part {
             "env" => return None,
             // Ошибку в файле настроек исправит только человек; a build that
@@ -1057,6 +1074,16 @@ mod tests {
         );
         assert_eq!(fix_parts(&[check("config", false)]), None);
         assert_eq!(fix_parts(&[check("build", false)]), None);
+    }
+
+    #[test]
+    fn only_a_saved_preference_can_be_repaired_by_apply_look() {
+        let mut runtime = check("look", false);
+        runtime.what_text = msg("doctor.compositing", &[]);
+        assert_eq!(fix_parts(&[runtime]), None);
+        let mut saved = check("look", false);
+        saved.what_text = msg("doctor.compositing_saved", &[]);
+        assert_eq!(fix_parts(&[saved]), Some(vec!["look"]));
     }
 
     #[test]

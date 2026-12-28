@@ -31,6 +31,7 @@ pub const APPLY_PARTS: &[&str] = &[
     "desktop",
     "folders",
     "launchers",
+    "screenshot",
     "lock",
     "power",
     "icons",
@@ -48,7 +49,7 @@ pub const LOCK_AUTOSTART: &str = "mimshel-lock.desktop";
 const OLD_LOCK_AUTOSTARTS: &[&str] = &["shell-lock.desktop", "macos-look-lock.desktop"];
 /// Автозапуск службы и он же под прежним именем.
 pub const DAEMON_AUTOSTART: &str = "mimshel.desktop";
-const OLD_DAEMON_AUTOSTART: &str = "shell-daemon.desktop";
+pub(crate) const OLD_DAEMON_AUTOSTART: &str = "shell-daemon.desktop";
 const PLANK_DCONF: &str = "/net/launchpad/plank/docks/dock1/";
 /// Значок окна «Программы» в доке и его ярлык (имя ярлыка — от прежнего
 /// Launchpad: под ним значок закреплён в доке у тех, кто ставил раньше).
@@ -75,14 +76,24 @@ struct Plan<'a> {
 /// service: the xfdesktop backdrop on every monitor (the way back to
 /// `parts.desktop = "xfce"`) and the lock-screen background. The
 /// service's own desktop picks the new wallpaper up on a reload.
-pub fn apply_wallpaper(config: &Config) {
+pub fn apply_wallpaper(config: &Config) -> Result<(), String> {
+    apply_backdrop_and_lock(config, true)
+}
+
+/// The running Mimshel desktop prepares the lock image itself. Only
+/// synchronize the Xfce backdrop here, keeping errors visible to the caller.
+pub fn apply_backdrop(config: &Config) -> Result<(), String> {
+    apply_backdrop_and_lock(config, false)
+}
+
+fn apply_backdrop_and_lock(config: &Config, draw_lock: bool) -> Result<(), String> {
     let plan = Plan {
         config,
         paths: Paths::new(),
         later: Vec::new(),
         failed: Vec::new(),
     };
-    plan.wallpaper();
+    plan.wallpaper(draw_lock)
 }
 
 /// Применить части (пустой список — все). Ошибка до всяких перемен — если нужна
@@ -95,7 +106,7 @@ pub fn apply(config: &Config, parts: &[&str]) -> Result<(), String> {
         later: Vec::new(),
         failed: Vec::new(),
     };
-    if config.shell_needed() && !plan.paths.shell_bin.exists() {
+    if (config.shell_needed() || parts.contains(&"screenshot")) && !plan.paths.shell_bin.exists() {
         return Err(format!(
             "нет {}: соберите и поставьте программу (cargo build --release; \
              install -m 755 target/release/mimshel ~/.local/bin/)",
@@ -106,11 +117,7 @@ pub fn apply(config: &Config, parts: &[&str]) -> Result<(), String> {
     // «original»: after a hand build or a release archive the first apply
     // rewrote the Xfce panel, Plank, the lock command and the power
     // settings with nothing for `mimshel restore` to return to.
-    if crate::backup::list().is_empty() {
-        println!("▶ Первая копия настроек «original» — к ней вернёт mimshel restore");
-        crate::backup::make("original")
-            .map_err(|e| format!("не сделать копию настроек перед первым применением: {e}"))?;
-    }
+    crate::backup::ensure_original().map_err(|e| e.to_string())?;
     let want = |p: &str| parts.is_empty() || parts.contains(&p);
     if want("menubar") {
         plan.menubar();
@@ -134,17 +141,24 @@ pub fn apply(config: &Config, parts: &[&str]) -> Result<(), String> {
     if want("look") {
         plan.look();
     }
-    if want("wallpaper") {
-        plan.wallpaper();
+    if want("wallpaper")
+        && let Err(e) = plan.wallpaper(true)
+    {
+        plan.failed.push(e);
     }
-    // Служба читает настройки при запуске — перезапускаем всегда.
-    plan.service();
+    // The standalone screenshot launcher needs no service restart.
+    if parts != ["screenshot"] {
+        plan.service();
+    }
     for args in std::mem::take(&mut plan.later) {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         spawn(&args);
     }
     if want("launchers") {
         plan.launchers();
+    }
+    if want("screenshot") && plan.paths.shell_bin.is_file() {
+        plan.screenshot(parts.contains(&"screenshot") && parts.len() == 1);
     }
     if want("lock") {
         plan.lock();
@@ -383,28 +397,17 @@ impl Plan<'_> {
     }
 
     fn notify(&mut self) {
-        let autostart = self.paths.autostart.join("xfce4-notifyd.desktop");
+        if let Err(e) = crate::backup::notify::apply(&self.paths, self.config.notify) {
+            self.failed.push(format!("xfce4-notifyd.desktop — {e}"));
+            return;
+        }
         if self.config.notify {
             println!("▶ Уведомления (свои, Mimshel)");
-            // xfce4-notifyd запускается при входе (автозапуск → systemd) и по
-            // требованию через D-Bus — закрываем оба пути, иначе он успеет
-            // занять имя раньше службы.
-            write(
-                &mut self.failed,
-                &autostart,
-                &format!(
-                    "[Desktop Entry]\nType=Application\nName=xfce4-notifyd\nHidden=true\n\
-                     {MANAGED_MARK}\n"
-                ),
-            );
             run(&["systemctl", "--user", "mask", NOTIFYD_UNIT]);
             run(&["systemctl", "--user", "stop", NOTIFYD_UNIT]);
             return;
         }
         println!("▶ Уведомления — xfce4-notifyd");
-        if is_managed(&read(&autostart)) {
-            remove(&autostart);
-        }
         run(&["systemctl", "--user", "unmask", NOTIFYD_UNIT]);
         // Запустить, когда служба Mimshel отпустит имя.
         self.later(&["systemctl", "--user", "start", NOTIFYD_UNIT]);
@@ -455,7 +458,7 @@ impl Plan<'_> {
         }
         if self.config.folders {
             println!("▶ Окна папок — свой Проводник");
-            write(
+            if !write(
                 &mut self.failed,
                 &file,
                 &desktop_entry(
@@ -468,13 +471,19 @@ impl Plan<'_> {
                          {MANAGED_MARK}\n"
                     ),
                 ),
-            );
-            run(&[
+            ) {
+                return;
+            }
+            if !run(&[
                 "xdg-mime",
                 "default",
                 &format!("{FOLDER_DESKTOP}.desktop"),
                 "inode/directory",
-            ]);
+            ]) {
+                self.failed
+                    .push("xdg-mime не назначил Mimshel для открытия папок".into());
+                return;
+            }
             // The Thunar daemon kept ~130 MB from login for nothing: like the
             // panel, its session line becomes an empty command. D-Bus still
             // starts Thunar when something asks for it (empty trash).
@@ -490,8 +499,12 @@ impl Plan<'_> {
             // windows a person opened. From the next login it is not started.
         } else {
             println!("▶ Окна папок — Thunar");
+            if !run(&["xdg-mime", "default", "thunar.desktop", "inode/directory"]) {
+                self.failed
+                    .push("xdg-mime не назначил Thunar для открытия папок".into());
+                return;
+            }
             remove(&file);
-            run(&["xdg-mime", "default", "thunar.desktop", "inode/directory"]);
             if let Some(i) = session_slot(THUNAR_OFF) {
                 xreset("xfce4-session", &format!("{SESSION}/Client{i}_Command"));
             }
@@ -571,14 +584,20 @@ impl Plan<'_> {
         // The lock command is read by a shell, the autostart entry as a
         // desktop file's `Exec`: one word each, also with a space in the path.
         let bin = shell_word(&self.paths.shell_bin);
-        xset(
+        let mut errors = Vec::new();
+        let mut set = |channel: &str, prop: &str, kind: &str, value: &str| {
+            if !xset(channel, prop, kind, value) {
+                errors.push(format!("Xfce не принял {channel} {prop}"));
+            }
+        };
+        set(
             "xfce4-session",
             "/general/LockCommand",
             "string",
             &format!("{bin} lock"),
         );
         // Respect the user's lock key and keep Xfce's other bindings intact.
-        xset(
+        set(
             "xfce4-keyboard-shortcuts",
             &format!(
                 "/commands/custom/{}",
@@ -593,7 +612,7 @@ impl Plan<'_> {
         let off = self.config.lock_screen_off.to_string();
         let pm = "/xfce4-power-manager";
         for k in ["blank-on-ac", "blank-on-battery"] {
-            xset("xfce4-power-manager", &format!("{pm}/{k}"), "int", &idle);
+            set("xfce4-power-manager", &format!("{pm}/{k}"), "int", &idle);
         }
         for k in [
             "dpms-on-ac-off",
@@ -601,14 +620,41 @@ impl Plan<'_> {
             "dpms-on-ac-sleep",
             "dpms-on-battery-sleep",
         ] {
-            xset("xfce4-power-manager", &format!("{pm}/{k}"), "uint", &off);
+            set("xfce4-power-manager", &format!("{pm}/{k}"), "uint", &off);
         }
-        xset(
+        set(
             "xfce4-power-manager",
             &format!("{pm}/dpms-enabled"),
             "bool",
             "true",
         );
+        if !errors.is_empty() {
+            self.failed.extend(errors);
+            return;
+        }
+
+        // Do not restart a working watcher (the login session matters).
+        // setsid -f can succeed even if its child fails to start.
+        if !running("xss-lock") {
+            let launched = crate::sys::spawn_checked(&[
+                "xss-lock",
+                "--transfer-sleep-lock",
+                "--",
+                &self.paths.shell_bin.to_string_lossy(),
+                "lock",
+                "--nofork",
+            ]);
+            let ready = launched
+                && (0..20).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    running("xss-lock")
+                });
+            if !ready {
+                self.failed
+                    .push("xss-lock не запущен, заставка Xfce оставлена включённой".into());
+                return;
+            }
+        }
         let xss = format!(
             "xss-lock --transfer-sleep-lock -- {} lock --nofork",
             exec_word(&self.paths.shell_bin)
@@ -631,34 +677,103 @@ impl Plan<'_> {
                 remove(&old);
             }
         }
-        // Штатная заставка Xfce не нужна: она рисовала старое окно пароля.
-        write(
-            &mut self.failed,
-            &self.paths.autostart.join("xfce4-screensaver.desktop"),
-            &screensaver_off_text(),
-        );
-        // …и по требованию через D-Bus (как xfce4-notifyd) — тоже закрыть.
-        write(
-            &mut self.failed,
-            &crate::lock::screensaver_service(),
-            &crate::lock::screensaver_service_text(),
-        );
-        // dbus-broker (шина в Arch) сам папки служб не перечитывает.
-        run(&[
-            "dbus-send",
-            "--session",
-            "--type=method_call",
-            "--dest=org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus.ReloadConfig",
-        ]);
+        if let Err(e) = self.switch_screensaver() {
+            self.failed
+                .push(format!("Не переключить заставку Xfce — {e}"));
+            return;
+        }
         kill("xfce4-screensaver");
-        // Работающий xss-lock не перезапускаем: запущенный не из сеанса (по
-        // SSH), он не получит «заблокировать сеанс» рабочего стола (урок 3).
-        // Новая команда заработает со следующего входа.
-        if !running("xss-lock") {
-            let args: Vec<&str> = xss.split(' ').collect();
-            spawn(&args);
+    }
+
+    // Keep both ways of starting the stock saver usable if the watcher
+    // dies during handover, a write fails or the bus rejects the reload.
+    fn switch_screensaver(&self) -> std::io::Result<()> {
+        use std::{fs, io};
+        let overrides = [
+            (
+                crate::lock::screensaver_service(),
+                crate::lock::screensaver_service_text(),
+            ),
+            (
+                self.paths.autostart.join("xfce4-screensaver.desktop"),
+                screensaver_off_text(),
+            ),
+        ];
+        let reload = || {
+            run(&[
+                "dbus-send",
+                "--session",
+                "--type=method_call",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.ReloadConfig",
+            ])
+        };
+        let previous = tempfile::tempdir()?;
+        let mut changed = Vec::new();
+        let result = (|| {
+            for (path, text) in &overrides {
+                let saved = previous.path().join(path.file_name().unwrap());
+                if path.is_symlink() || path.try_exists()? {
+                    crate::backup::copy_entry(path, &saved)?;
+                }
+                if write_if_changed(path, text)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{} — {e}", path.display())))?
+                {
+                    changed.push((path, saved));
+                }
+            }
+            if !reload() {
+                return Err(io::Error::other("D-Bus не перечитал службу блокировки"));
+            }
+            if !running("xss-lock") {
+                return Err(io::Error::other(
+                    "xss-lock завершился до переключения заставки",
+                ));
+            }
+            Ok(())
+        })();
+        if result.is_err() && !changed.is_empty() {
+            for (path, saved) in changed.iter().rev() {
+                let rollback = if saved.is_symlink() || saved.exists() {
+                    crate::backup::replace_entry(saved, path)
+                } else {
+                    fs::remove_file(path)
+                };
+                if let Err(e) = rollback {
+                    return Err(io::Error::other(format!(
+                        "{} — {e}. Прежние файлы в {}",
+                        path.display(),
+                        previous.keep().display()
+                    )));
+                }
+            }
+            reload();
+        }
+        result
+    }
+
+    fn screenshot(&mut self, standalone: bool) {
+        // Reuse Xfce's desktop id. Existing pins keep working and restore
+        // removes the managed override to reveal the system launcher.
+        let file = self.paths.applications.join("xfce4-screenshooter.desktop");
+        if file.symlink_metadata().is_ok() && !is_managed(&read(&file)) {
+            println!("Сохранён пользовательский ярлык {}", file.display());
+        } else {
+            let entry = desktop_entry(
+                "Screenshot",
+                &format!("{} screenshot", exec_word(&self.paths.shell_bin)),
+                "camera-photo",
+                &format!(
+                    "Name[ru]=Снимок экрана\nName[zh_CN]=截屏\nName[zh_TW]=螢幕截圖\nCategories=Utility;Graphics;\nKeywords=Screenshot;Capture;Скриншот;Снимок;Mimshel;\n{MANAGED_MARK}\n"
+                ),
+            );
+            if !write(&mut self.failed, &file, &entry) {
+                return;
+            }
+        }
+        if let Err(e) = crate::shortcuts::install_capture(&self.paths, standalone) {
+            self.failed.push(e);
         }
     }
 
@@ -965,6 +1080,13 @@ pub fn wallpaper_path(style: mimshel_wallpaper::Style, w: u32, h: u32) -> std::p
 /// один раз и хранятся в `~/.local/share/mimshel/wallpapers`; иначе — путь к
 /// картинке как есть. Нарисовать не вышло или файла нет — `None`.
 pub fn wallpaper_file(value: &str, w: i64, h: i64) -> Option<std::path::PathBuf> {
+    if mimshel_core::wallpaper::video(value)
+        || Path::new(value)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
+    {
+        return crate::movie::poster(Path::new(value));
+    }
     let Some(style) = mimshel_wallpaper::Style::parse(value) else {
         let path = std::path::PathBuf::from(value);
         return path.is_file().then_some(path);
@@ -976,9 +1098,9 @@ pub fn wallpaper_file(value: &str, w: i64, h: i64) -> Option<std::path::PathBuf>
     }
     let png = mimshel_wallpaper::draw(style, w, h)?.encode_png().ok()?;
     std::fs::create_dir_all(out.parent()?).ok()?;
-    let tmp = out.with_extension("png.tmp");
-    std::fs::write(&tmp, png).ok()?;
-    std::fs::rename(&tmp, &out).ok()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(out.parent()?).ok()?;
+    std::io::Write::write_all(&mut tmp, &png).ok()?;
+    tmp.persist(&out).ok()?;
     // Without the note the picture is taken for revision 1 and drawn again
     // at the next start: slower, never wrong.
     let _ = std::fs::write(revision_note(&out), mimshel_wallpaper::REVISION.to_string());
@@ -1084,32 +1206,40 @@ impl Plan<'_> {
     }
 
     /// Обои на все мониторы (и фон блокировки — из них же).
-    fn wallpaper(&self) {
+    fn wallpaper(&self, draw_lock: bool) -> Result<(), String> {
         let (w, h) = crate::lock::screen_size();
         println!("▶ Обои: {} ({w}x{h})", self.config.wallpaper);
         let Some(file) = wallpaper_file(&self.config.wallpaper, w, h) else {
-            println!(
-                "✘ Обои «{}» не нарисованы и не найдены",
+            return Err(format!(
+                "Обои «{}» не нарисованы и не найдены",
                 self.config.wallpaper
-            );
-            return;
+            ));
         };
         let file = file.display().to_string();
+        let mut failed = Vec::new();
         for m in crate::sys::monitors() {
             let base = format!("/backdrop/screen0/{m}/workspace0");
-            xset(
-                "xfce4-desktop",
-                &format!("{base}/last-image"),
-                "string",
-                &file,
-            );
-            // 5 — растянуть с сохранением пропорций на весь экран.
-            xset("xfce4-desktop", &format!("{base}/image-style"), "int", "5");
-            xset("xfce4-desktop", &format!("{base}/color-style"), "int", "0");
+            for (name, kind, value) in [
+                ("last-image", "string", file.as_str()),
+                ("image-style", "int", "5"),
+                ("color-style", "int", "0"),
+            ] {
+                let key = format!("{base}/{name}");
+                if !xset("xfce4-desktop", &key, kind, value) {
+                    failed.push(key);
+                }
+            }
         }
-        match crate::lock::background(&self.config.wallpaper, w, h) {
-            Some(bg) => println!("  фон блокировки: {}", bg.display()),
-            None => println!("  ⚠ фон блокировки не нарисован"),
+        if draw_lock {
+            match crate::lock::background(&self.config.wallpaper, w, h) {
+                Some(bg) => println!("  фон блокировки: {}", bg.display()),
+                None => println!("  ⚠ фон блокировки не нарисован"),
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Не применить обои Xfce: {}", failed.join(", ")))
         }
     }
 
@@ -1127,6 +1257,8 @@ impl Plan<'_> {
             }
             let base = self.paths.icons.join(OVERLAY_BASE);
             if !base.join("index.theme").exists() {
+                self.failed
+                    .push(format!("нет набора значков {OVERLAY_BASE}"));
                 println!(
                     "✘ Нет набора {OVERLAY_BASE} в {} — поставьте Colloid: \
                      https://github.com/vinceliuice/Colloid-icon-theme",

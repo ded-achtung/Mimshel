@@ -23,8 +23,8 @@ pub struct WifiNet {
     pub secure: bool,
     /// Подключены к ней сейчас.
     pub active: bool,
-    /// Есть сохранённое подключение — пароль уже известен.
-    pub known: bool,
+    /// UUID подходящего сохранённого подключения.
+    pub profile: Option<String>,
 }
 
 /// Сеть целиком.
@@ -67,9 +67,11 @@ pub fn split_terse(line: &str) -> Vec<String> {
 
 /// Сети из `nmcli -t -f IN-USE,SIGNAL,SECURITY,SSID device wifi list`:
 /// точки одной сети (разные диапазоны, ретрансляторы) — одной строкой,
-/// скрытые сети без имени не показываем. `known` — имена сохранённых
-/// подключений Wi-Fi.
-pub fn parse_wifi_list(text: &str, known: &[String]) -> Vec<WifiNet> {
+/// скрытые сети без имени не показываем.
+pub fn parse_wifi_list(
+    text: &str,
+    profiles: &std::collections::HashMap<(String, bool), String>,
+) -> Vec<WifiNet> {
     let mut out: Vec<WifiNet> = Vec::new();
     for line in text.lines() {
         let f = split_terse(line);
@@ -82,7 +84,10 @@ pub fn parse_wifi_list(text: &str, known: &[String]) -> Vec<WifiNet> {
         let signal = signal.parse::<u8>().unwrap_or(0).min(100);
         let active = in_use == "*";
         let secure = !security.is_empty() && security != "--";
-        match out.iter_mut().find(|n| n.ssid == *ssid) {
+        match out
+            .iter_mut()
+            .find(|n| n.ssid == *ssid && n.secure == secure)
+        {
             Some(n) => {
                 n.signal = n.signal.max(signal);
                 n.active |= active;
@@ -92,7 +97,7 @@ pub fn parse_wifi_list(text: &str, known: &[String]) -> Vec<WifiNet> {
                 signal,
                 secure,
                 active,
-                known: known.contains(ssid),
+                profile: profiles.get(&(ssid.clone(), secure)).cloned(),
             }),
         }
     }
@@ -105,20 +110,10 @@ fn sort_networks(list: &mut [WifiNet]) {
     list.sort_by(|a, b| {
         b.active
             .cmp(&a.active)
-            .then(b.known.cmp(&a.known))
+            .then(b.profile.is_some().cmp(&a.profile.is_some()))
             .then(b.signal.cmp(&a.signal))
             .then_with(|| a.ssid.to_lowercase().cmp(&b.ssid.to_lowercase()))
     });
-}
-
-/// Имена сохранённых подключений Wi-Fi из `nmcli -t -f NAME,TYPE connection show`.
-pub fn parse_known(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| {
-            let f = split_terse(l);
-            (f.get(1).map(String::as_str) == Some("802-11-wireless")).then(|| f[0].clone())
-        })
-        .collect()
 }
 
 /// Проводное подключение из `nmcli -t -f TYPE,STATE,CONNECTION device`: есть ли
@@ -155,8 +150,8 @@ pub enum NetworkAction {
     Redraw,
     Close,
     Wifi(bool),
-    /// Подключиться к сети (имя, есть ли сохранённое подключение).
-    Connect(String, bool),
+    /// Подключиться к сети (имя и UUID сохранённого подключения).
+    Connect(String, Option<String>),
     Settings,
 }
 
@@ -351,7 +346,7 @@ impl NetworkPanel {
                 }
                 self.state.busy = Some(n.ssid.clone());
                 self.state.error = None;
-                NetworkAction::Connect(n.ssid.clone(), n.known)
+                NetworkAction::Connect(n.ssid.clone(), n.profile.clone())
             }
             Some(NetRow::Settings) => NetworkAction::Settings,
             None => NetworkAction::Nothing,
@@ -658,14 +653,24 @@ mod tests {
         // Как отдаёт ноутбук: одна сеть с двух точек, скрытые без имени.
         let text = " :100:WPA2:\n :100:WPA2:TP-Link_A704\n :100:WPA2 WPA3:NetCam\n\
                     *:85:WPA2:TP-Link_A704\n :40:--:Кафе\n :60:WPA2:Сосед\n";
-        let known = parse_known("TP-Link_A704:802-11-wireless\nlo:loopback\n");
-        assert_eq!(known, ["TP-Link_A704"]);
+        let known =
+            std::collections::HashMap::from([(("TP-Link_A704".into(), true), "saved".into())]);
         let list = parse_wifi_list(text, &known);
         let names: Vec<&str> = list.iter().map(|n| n.ssid.as_str()).collect();
         assert_eq!(names, ["TP-Link_A704", "NetCam", "Сосед", "Кафе"]);
-        assert!(list[0].active && list[0].known);
+        assert!(list[0].active && list[0].profile.as_deref() == Some("saved"));
         assert_eq!(list[0].signal, 100, "лучшая из точек сети");
         assert!(!list[3].secure, "открытая сеть без замка");
+    }
+
+    #[test]
+    fn renamed_profile_matches_only_the_right_security() {
+        let profiles =
+            std::collections::HashMap::from([(("Cafe:5G".into(), true), "saved".into())]);
+        let networks = parse_wifi_list(":77:--:Cafe\\:5G\n:60:WPA2:Cafe\\:5G\n", &profiles);
+        assert_eq!(networks.len(), 2);
+        assert_eq!(networks[0].profile.as_deref(), Some("saved"));
+        assert!(networks[1].profile.is_none());
     }
 
     #[test]
@@ -682,7 +687,7 @@ mod tests {
     }
 
     fn panel() -> NetworkPanel {
-        let known = vec!["Дом".to_string()];
+        let known = std::collections::HashMap::from([(("Дом".into(), true), "home".into())]);
         NetworkPanel::new(NetState {
             wifi: Some(true),
             wired: Some((false, String::new())),
@@ -705,7 +710,7 @@ mod tests {
         );
         assert_eq!(
             p.press(100.0, y(1)),
-            NetworkAction::Connect("Сосед".into(), false)
+            NetworkAction::Connect("Сосед".into(), None)
         );
         assert_eq!(
             p.press(100.0, y(2)),

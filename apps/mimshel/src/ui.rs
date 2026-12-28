@@ -75,6 +75,7 @@ impl Panel {
 }
 
 pub(crate) enum Msg {
+    WallpaperDecoder(UnixStream),
     X(Event),
     /// Открыть или закрыть окно.
     Toggle(Panel),
@@ -118,6 +119,7 @@ pub(crate) enum Msg {
     /// daemon UI in the new language / wallpaper, without exiting.
     /// Sent by the `reload` socket command and by the config watcher.
     Reload,
+    ConfigLoaded(u64, Box<Config>),
     /// Показать «Об этом компьютере» (команда `about` через сокет).
     ShowAbout,
     /// Сведения для «Об этом компьютере» собраны.
@@ -156,7 +158,8 @@ impl Msg {
             Msg::Desktop(_) => "стол".into(),
             Msg::Folder(_) => "окно папки".into(),
             Msg::OpenFolder(_) => "открыть папку".into(),
-            Msg::Reload => "перезагрузка настроек".into(),
+            Msg::WallpaperDecoder(_) => "декодер обоев".into(),
+            Msg::Reload | Msg::ConfigLoaded(..) => "перезагрузка настроек".into(),
             Msg::ShowAbout | Msg::About(_) => "об этом компьютере".into(),
             Msg::Progress(..) | Msg::TransferStarted(_) | Msg::TransferTick => {
                 "transfer progress".into()
@@ -221,18 +224,7 @@ pub fn launch_app(app: &App, terminal: &[String]) -> std::io::Result<u32> {
     app.launch(terminal, dgpu)
 }
 
-pub fn config_store(path: PathBuf) -> crate::config_store::Store {
-    let good = if mimshel_core::names::flag("CONFIG") {
-        None
-    } else {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-            .map(|p| mimshel_core::names::dir_in(&p).join("config.good.toml"))
-    };
-    crate::config_store::Store { path, good }
-}
+pub use mimshel_setup::config_store::config_store;
 
 /// Файл настроек: из `MIMSHEL_CONFIG` или `~/.config/mimshel/config.toml`.
 pub fn config_path() -> Option<PathBuf> {
@@ -246,9 +238,12 @@ fn visible(apps: &[App]) -> Vec<App> {
 
 /// Просит службу открыть папку в окне. `false` — службы нет.
 pub fn ask_daemon_folder(path: &std::path::Path) -> bool {
+    let Some(command) = crate::ipc::folder_command(path) else {
+        return false;
+    };
     crate::ipc::socket_path()
         .and_then(UnixStream::connect)
-        .and_then(|mut s| s.write_all(format!("folder {}\n", path.display()).as_bytes()))
+        .and_then(|mut s| s.write_all(command.as_bytes()))
         .is_ok()
 }
 
@@ -446,12 +441,14 @@ pub fn run(once: Option<Panel>) -> Result<()> {
     }
     // Своя строка меню — только у службы и только если выбрана вместо панели
     // Xfce (`MIMSHEL_MENUBAR=1` — включить для проверки, не трогая настройки).
+    let config_io = crate::config_io::Queue::new(config_path().map(config_store), tx.clone());
     let menubar = if daemon && (config.menubar || mimshel_core::names::flag("MENUBAR")) {
         Some(MenubarUi::new(
             &platform,
             &config,
             all_apps.clone(),
             tx.clone(),
+            config_io.clone(),
         )?)
     } else {
         None
@@ -494,7 +491,7 @@ pub fn run(once: Option<Panel>) -> Result<()> {
         mimshel_dbus::progress::watch(move |id, value| {
             progress.send(Msg::Progress(id, value)).is_ok()
         });
-        let dock = DockUi::new(&platform, &config, all_apps, tx.clone())?;
+        let dock = DockUi::new(&platform, &config, all_apps, tx.clone(), config_io.clone())?;
         dock.preload(&mut icons);
         Some(dock)
     } else {
@@ -518,6 +515,7 @@ pub fn run(once: Option<Panel>) -> Result<()> {
         language: config.language,
         video: daemon.then(crate::video_pause::Controller::default),
         pause_video: config.pause_video,
+        covered: false,
         platform: &platform,
         fonts,
         icons,
@@ -540,8 +538,9 @@ pub fn run(once: Option<Panel>) -> Result<()> {
         tx: tx.clone(),
         app_settings: settings,
         config_seen,
+        config_io,
     };
-    ui.update_video();
+    ui.update_video(true);
     ui.search.set_language(config.language);
     ui.apps_panel.set_language(config.language);
     ui.flush()?;
@@ -596,6 +595,7 @@ pub fn run(once: Option<Panel>) -> Result<()> {
             .and_then(LevelOsd::deadline)
             .into_iter()
             .chain(ui.dock.as_ref().and_then(DockUi::deadline))
+            .chain(ui.desktop.as_ref().and_then(DesktopUi::deadline))
             .chain(ui.notify.as_ref().and_then(|notify| notify.deadline()))
             .min();
         let msg = if let Some(deadline) = deadline {
@@ -615,7 +615,7 @@ pub fn run(once: Option<Panel>) -> Result<()> {
         // Всё, что накопилось, пока шёл прошлый кадр, — разом, а док
         // рисуем один раз по итогу. Иначе при быстром движении мыши кадры
         // отстают от событий и док ещё секунды «доигрывает» старые движения.
-        while let Ok(msg) = rx.try_recv() {
+        for msg in rx.try_iter().take(256) {
             let t = Instant::now();
             let what = if timing { msg.name() } else { String::new() };
             ui.message(msg)?;
@@ -638,6 +638,7 @@ struct Ui<'a> {
     language: mimshel_core::i18n::Language,
     video: Option<crate::video_pause::Controller>,
     pause_video: bool,
+    covered: bool,
     platform: &'a Display,
     fonts: Fonts,
     icons: Icons,
@@ -666,11 +667,20 @@ struct Ui<'a> {
     app_settings: Arc<Mutex<Settings>>,
     /// The config file's time when it was last read.
     config_seen: Arc<Mutex<Option<std::time::SystemTime>>>,
+    config_io: crate::config_io::Queue,
 }
 
 impl Ui<'_> {
-    fn gesture(&mut self, g: Gesture) -> Result<()> {
-        let action = self.trackpad.binding(g);
+    fn gesture(&mut self, g: Gesture, window: u32) -> Result<()> {
+        if !self.platform.gesture_current(window) {
+            return Ok(());
+        }
+        let app = if g.fingers() > 2 && window != 0 && !self.trackpad.rules.is_empty() {
+            self.platform.swipe_app(window)
+        } else {
+            None
+        };
+        let action = self.trackpad.action_for(g, app.as_deref());
         if !self.trackpad.enabled
             || action == PadAction::Off
             || mimshel_setup::lock::screen_locked()
@@ -908,8 +918,22 @@ impl Ui<'_> {
             dock.flush(self.platform, &mut self.fonts, &mut self.icons)?;
         }
         let dock_time = t.elapsed();
+        if let Some(video) = &mut self.video {
+            video.update(
+                self.covered
+                    || self
+                        .desktop
+                        .as_ref()
+                        .is_some_and(DesktopUi::suppress_external),
+            );
+        }
         if let Some(desktop) = &mut self.desktop {
-            desktop.flush(self.platform, &mut self.fonts, &mut self.icons)?;
+            desktop.flush(
+                self.platform,
+                &mut self.fonts,
+                &mut self.icons,
+                matches!(self.shown, Some(Panel::Apps | Panel::Overview)),
+            )?;
         }
         if timing && t.elapsed() > std::time::Duration::from_millis(30) {
             eprintln!(
@@ -930,9 +954,7 @@ impl Ui<'_> {
     /// new language without the daemon exiting (PID unchanged).
     /// Already-open terminal windows and already-open popups keep
     /// their old wording until reopened (see docs/i18n.md).
-    fn reload(&mut self) -> Result<()> {
-        *self.config_seen.lock().unwrap_or_else(|p| p.into_inner()) = config_mtime();
-        let config = load_config();
+    fn reload(&mut self, config: Config) -> Result<()> {
         mimshel_core::theme::apply(&config);
         self.language = config.language;
         if self.trackpad != config.trackpad {
@@ -942,7 +964,7 @@ impl Ui<'_> {
             self.trackpad = config.trackpad.clone();
         }
         self.pause_video = config.pause_video;
-        self.update_video();
+        self.update_video(true);
         let lang = config.language;
         eprintln!("Reloaded language: {}", lang.name());
         if let Some(osd) = &mut self.level_osd {
@@ -952,6 +974,7 @@ impl Ui<'_> {
         self.apps_panel.set_language(lang);
         if let Some(dock) = &mut self.dock {
             dock.set_language(lang);
+            dock.sync_config(self.platform, &config)?;
         }
         if let Some(menubar) = &mut self.menubar {
             menubar.set_language(lang);
@@ -961,7 +984,7 @@ impl Ui<'_> {
             notify.set_language(lang);
         }
         if let Some(desktop) = &mut self.desktop {
-            desktop.set_language(self.platform, lang, &config.wallpaper);
+            desktop.set_config(self.platform, &config);
         }
         if let Some(folders) = &mut self.folders {
             folders.reload(self.platform, &config)?;
@@ -1006,7 +1029,7 @@ impl Ui<'_> {
             notify.set_apps(all.clone());
         }
         if let Some(dock) = &mut self.dock {
-            dock.set_apps(self.platform, all);
+            dock.set_apps(self.platform, all)?;
         }
         if self.shown.is_some() {
             self.redraw()?;
@@ -1016,7 +1039,25 @@ impl Ui<'_> {
 
     fn message(&mut self, msg: Msg) -> Result<()> {
         match msg {
-            Msg::Reload => self.reload(),
+            Msg::WallpaperDecoder(mut stream) => {
+                if let Some(name) = self.desktop.as_ref().and_then(|d| d.active_decoder()) {
+                    // The client socket is nonblocking and the reply is at most 5 bytes.
+                    let _ = stream.write_all(name.as_bytes());
+                }
+                Ok(())
+            }
+            Msg::Reload => {
+                *self.config_seen.lock().unwrap_or_else(|p| p.into_inner()) = config_mtime();
+                self.config_io.submit(crate::config_io::Change::Reload);
+                Ok(())
+            }
+            Msg::ConfigLoaded(id, config) => {
+                if self.config_io.current(id) {
+                    self.reload(*config)
+                } else {
+                    Ok(())
+                }
+            }
             Msg::Toggle(panel) => self.toggle(panel),
             Msg::Apps(apps) => self.set_apps(apps),
             Msg::Fonts(fonts) => {
@@ -1187,9 +1228,13 @@ impl Ui<'_> {
         }
     }
 
-    fn update_video(&mut self) {
-        if let Some(video) = &mut self.video {
-            video.update(self.pause_video && self.platform.active_fullscreen())
+    fn update_video(&mut self, subscribe: bool) {
+        self.covered = self.pause_video
+            && self
+                .platform
+                .wallpaper_covered(subscribe && self.dock.is_none());
+        if let Some(desktop) = &mut self.desktop {
+            desktop.set_covered(self.covered);
         }
     }
 
@@ -1199,8 +1244,8 @@ impl Ui<'_> {
             std::thread::spawn(mimshel_setup::trackpad::restore_scroll);
             return Ok(());
         }
-        if let Event::Gesture(g) = ev {
-            if let Err(e) = self.gesture(g) {
+        if let Event::Gesture(g, window) = ev {
+            if let Err(e) = self.gesture(g, window) {
                 eprintln!("Gesture: {e}");
             }
             return Ok(());
@@ -1239,7 +1284,13 @@ impl Ui<'_> {
                 ..
             }
         ) {
-            self.update_video();
+            self.update_video(matches!(
+                ev,
+                Event::Property {
+                    what: Property::ActiveWindow,
+                    ..
+                }
+            ));
         }
         if let Event::Expose { window } = ev
             && let Some(osd) = &self.level_osd
@@ -1251,6 +1302,15 @@ impl Ui<'_> {
         // захватило). Иначе нажатия забирали стол или окно папки, если они
         // были активны, и в поиске ничего не набиралось.
         let to_panel = matches!(ev, Event::Key(_)) && self.shown.is_some();
+        // A key grabbed by a dock menu or drag must not reach a focused
+        // folder (e.g. Enter or Escape while renaming a file).
+        if matches!(ev, Event::Key(_))
+            && !to_panel
+            && let Some(dock) = &mut self.dock
+            && dock.wants(self.platform, &ev)
+        {
+            return dock.event(self.platform, &mut self.fonts, ev);
+        }
         // Щелчок по своему же окну (стол, док, окно папки, уведомление)
         // приходит прямо ему, мимо захвата мыши всплывающим окном. Открытое
         // окошко строки меню и центр уведомлений закрываются, как при щелчке
@@ -1396,7 +1456,7 @@ fn listen(tx: Sender<Msg>) -> Result<()> {
 }
 
 /// When the config file was last changed.
-fn config_mtime() -> Option<std::time::SystemTime> {
+pub(crate) fn config_mtime() -> Option<std::time::SystemTime> {
     config_path()
         .and_then(|p| std::fs::metadata(p).ok())
         .and_then(|m| m.modified().ok())

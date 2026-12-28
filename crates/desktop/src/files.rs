@@ -21,9 +21,41 @@ pub enum Kind {
     Launcher,
 }
 
+/// Snapshot of the directory entry itself, including a symlink rather than its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId {
+    dev: u64,
+    ino: u64,
+    changed: (i64, i64),
+    pub modified: (i64, i64),
+}
+
+impl From<&std::fs::Metadata> for FileId {
+    fn from(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            changed: (m.ctime(), m.ctime_nsec()),
+            modified: (m.mtime(), m.mtime_nsec()),
+        }
+    }
+}
+
+impl FileId {
+    pub fn read(path: &Path) -> Option<Self> {
+        path.symlink_metadata().ok().as_ref().map(Self::from)
+    }
+
+    pub fn same_object(self, other: Self) -> bool {
+        (self.dev, self.ino) == (other.dev, other.ino)
+    }
+}
+
 /// Значок на столе.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
+    pub id: Option<FileId>,
     pub path: PathBuf,
     /// Подпись: имя файла или название программы у ярлыка.
     pub name: String,
@@ -142,6 +174,11 @@ pub fn scan_with(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: boo
     listing(dir, mime, locale, hidden).items
 }
 
+fn sort_items(items: &mut [Item]) {
+    // Unicode case conversion is substantially more expensive than comparing keys.
+    items.sort_by_cached_key(|i| (i.kind != Kind::Folder, i.name.to_lowercase()));
+}
+
 pub fn listing(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool) -> Listing {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -161,8 +198,16 @@ pub fn listing(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool)
                 return None;
             }
             let path = e.path();
-            if path.is_dir() {
+            let entry = path.symlink_metadata().ok();
+            let id = entry.as_ref().map(FileId::from);
+            // Ordinary entries need only one stat. Follow links for display only.
+            let info = match entry {
+                Some(m) if m.is_symlink() => path.metadata().ok(),
+                other => other,
+            };
+            if info.as_ref().is_some_and(|m| m.is_dir()) {
                 return Some(Item {
+                    id,
                     path,
                     name: file_name,
                     kind: Kind::Folder,
@@ -170,11 +215,12 @@ pub fn listing(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool)
                     size: 0,
                 });
             }
-            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let size = info.map_or(0, |m| m.len());
             // Чужой ярлык (из архива, из загрузок) — под своим именем файла и
             // значком ярлыка: подпись и значок из файла выдали бы его за документ.
             if file_name.ends_with(".desktop") && !trusted_launcher(&path) {
                 return Some(Item {
+                    id,
                     path,
                     name: file_name,
                     kind: Kind::Launcher,
@@ -195,6 +241,7 @@ pub fn listing(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool)
                 let mut icons: Vec<String> = entry.string("Icon").into_iter().collect();
                 icons.push("application-x-executable".into());
                 return Some(Item {
+                    id,
                     path,
                     name,
                     kind: Kind::Launcher,
@@ -204,6 +251,7 @@ pub fn listing(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool)
             }
             let icons = mime.icons(mime.mime(&file_name));
             Some(Item {
+                id,
                 path,
                 name: file_name,
                 kind: Kind::File,
@@ -212,11 +260,7 @@ pub fn listing(dir: &Path, mime: &MimeDb, locale: Option<&Locale>, hidden: bool)
             })
         })
         .collect();
-    items.sort_by(|a, b| {
-        (a.kind != Kind::Folder)
-            .cmp(&(b.kind != Kind::Folder))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    sort_items(&mut items);
     Listing { items, error }
 }
 
@@ -357,6 +401,30 @@ pub fn free_name(dir: &Path, name: impl AsRef<std::ffi::OsStr>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_first_and_equal_unicode_keys_keep_their_order() {
+        let mut items: Vec<_> = ["Я", "Б", "б", "Ю", "а"]
+            .into_iter()
+            .map(|name| Item {
+                id: None,
+                name: name.into(),
+                path: name.into(),
+                kind: if name == "Ю" {
+                    Kind::Folder
+                } else {
+                    Kind::File
+                },
+                icons: vec![],
+                size: 0,
+            })
+            .collect();
+        sort_items(&mut items);
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["Ю", "а", "Б", "б", "Я"]
+        );
+    }
 
     #[test]
     fn listing_distinguishes_unavailable_from_empty() {

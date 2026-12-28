@@ -249,6 +249,14 @@ impl Display {
         out.last
     }
 
+    /// Abort a live gesture without delivering XdndDrop, even after XdndStatus.
+    pub fn drag_cancel(&self) {
+        let out = std::mem::take(&mut self.drop.lock().unwrap_or_else(|p| p.into_inner()).out);
+        if out.target != 0 {
+            self.send_client(out.target, self.atoms.XdndLeave, [out.source, 0, 0, 0, 0]);
+        }
+    }
+
     /// Отпустили кнопку. Над согласной программой — бросаем ей файлы
     /// (дальше она сама: переместит или скопирует); иначе — отменяем.
     pub fn drag_end(&self) -> DragTarget {

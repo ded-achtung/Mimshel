@@ -14,7 +14,53 @@ pub struct Store {
     pub good: Option<PathBuf>,
 }
 
+pub fn config_store(path: PathBuf) -> Store {
+    let good = if mimshel_core::names::flag("CONFIG") {
+        None
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .map(|p| mimshel_core::names::dir_in(&p).join("config.good.toml"))
+    };
+    Store { path, good }
+}
+
 impl Store {
+    // Keep window preferences separate so old versions still accept config.toml.
+    fn favorites_path(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".favorites");
+        PathBuf::from(path)
+    }
+
+    pub fn favorites(&self) -> Vec<String> {
+        fs::read_to_string(self.favorites_path())
+            .unwrap_or_default()
+            .lines()
+            .filter(|s| config::SETTINGS.iter().any(|(key, _)| key == s))
+            .take(6)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn save_favorites(&self, keys: &str) -> io::Result<()> {
+        let path = self.favorites_path();
+        let _lock = lock(&path)?;
+        write_target(&path, keys)
+    }
+
+    /// Preview without creating, migrating or remembering any settings.
+    pub fn preview(&self) -> Config {
+        fs::read_to_string(&self.path)
+            .ok()
+            .map(|t| config::migrate_names(&t).unwrap_or(t))
+            .filter(|t| validate(t).is_ok())
+            .map(|t| Config::from_toml(&t))
+            .unwrap_or_else(|| self.fallback())
+    }
+
     pub fn load(&self) -> Config {
         match self.load_locked() {
             Ok(config) => config,
@@ -97,16 +143,34 @@ impl Store {
         Ok(())
     }
 
-    fn remember(&self, text: &str) {
-        let Some(path) = &self.good else { return };
-        let save = || -> io::Result<()> {
-            let _lock = lock(path)?;
-            if fs::read_to_string(path).ok().as_deref() != Some(text) {
-                atomic_write(path, text)?;
-            }
-            Ok(())
+    // Unlike an edit, an explicit restore may replace a damaged current file.
+    pub(crate) fn restore(
+        &self,
+        text: &str,
+        check_target: impl FnOnce(&Path) -> io::Result<PathBuf>,
+    ) -> io::Result<()> {
+        let _lock = lock(&self.path)?;
+        validate(text)?;
+        let target = check_target(&self.path)?;
+        write_target(&target, text)?;
+        self.save_good(text)
+    }
+
+    fn save_good(&self, text: &str) -> io::Result<()> {
+        let Some(path) = &self.good else {
+            return Ok(());
         };
-        if let Err(e) = save() {
+        let _lock = lock(path)?;
+        if fs::read_to_string(path).ok().as_deref() != Some(text) {
+            atomic_write(path, text)?;
+        }
+        Ok(())
+    }
+
+    fn remember(&self, text: &str) {
+        if let Err(e) = self.save_good(text)
+            && let Some(path) = &self.good
+        {
             eprintln!(
                 "Не удалось сохранить копию настроек {}: {e}",
                 path.display()
@@ -115,7 +179,7 @@ impl Store {
     }
 }
 
-fn validate(text: &str) -> io::Result<()> {
+pub(crate) fn validate(text: &str) -> io::Result<()> {
     match config::toml_error(text) {
         Some(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         None => Ok(()),
@@ -146,16 +210,28 @@ fn lock(path: &Path) -> io::Result<File> {
 }
 
 fn atomic_write(path: &Path, text: &str) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    write_target(&write_path(path)?, text)
+}
+
+pub(crate) fn write_path(path: &Path) -> io::Result<PathBuf> {
     // A settings file kept as a link (a dotfiles folder) is written where
     // the link points: renaming over the link itself replaced it with a
     // plain file and the dotfiles copy silently went stale.
-    let target = if path.is_symlink() {
-        fs::canonicalize(path).ok()
-    } else {
-        None
-    };
-    let path = target.as_deref().unwrap_or(path);
+    let mut target = path.to_owned();
+    for _ in 0..40 {
+        if !target.is_symlink() {
+            break;
+        }
+        target = parent(&target).join(fs::read_link(&target)?);
+    }
+    if target.is_symlink() {
+        return Err(io::Error::other("слишком много ссылок на файл настроек"));
+    }
+    Ok(target)
+}
+
+fn write_target(path: &Path, text: &str) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let (tmp, mut file) = loop {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(

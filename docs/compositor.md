@@ -81,18 +81,21 @@ the title font 2 MB (only the configured family is loaded now). Compare
 
 ## Step 2.3 — shell protocols
 
-The nested compositor publishes these globals; the shell's Wayland clients are
-still separate work. The only change in `apps/mimshel` is delegation of its
-existing config-path function to core; no client protocol behavior changes.
+The nested compositor publishes the following interfaces. The dock uses
+the foreign toplevel manager for window state and a private interface for
+the position of the active window.
 
 - `zwlr_layer_shell_v1`: Smithay's layer surfaces and output layer map arrange
   anchors, margins and exclusive zones. Rendering and pointer hit-testing use
   overlay, top, windows, bottom, background order. A committed positive exclusive
   zone reduces the model's work area, including new window placement and existing
-  maximized windows. Fullscreen uses the complete output. NULL-buffer unmapping
-  releases the reservation. Top/overlay exclusive keyboard focus overrides window
-  focus; on-demand focus follows a click and survives repaints; noninteractive
-  layers receive no keyboard focus. Layer popups are tracked with PopupManager.
+  maximized windows. A focused fullscreen window covers the top layer.
+  Covered panels keep their exclusive zones for restoration and receive
+  neither input nor frame callbacks. Overlays stay above fullscreen windows.
+  NULL-buffer unmapping releases the reservation. A visible top or overlay
+  layer with exclusive keyboard focus overrides window focus. On-demand focus
+  follows a click and survives repaints. Noninteractive layers receive no
+  keyboard focus. Layer popups are tracked with PopupManager.
 - `ext_foreign_toplevel_list_v1`: Smithay handles publish mapped windows with
   title, app id and stable identifiers, update metadata, and close on unmap.
   Minimized windows remain listed. `zwlr_foreign_toplevel_manager_v1` has a small
@@ -101,6 +104,11 @@ existing config-path function to core; no client protocol behavior changes.
   minimize/restore, maximize/unmaximize and fullscreen requests. Restoration
   preserves a minimized window's previous presentation mode. Unchanged windows
   send no repeated events, and ordinary repaint commits do not rebuild the list.
+- Only the compositor-launched shell can bind `mimshel_active_frame_v1`.
+  It receives logical bounds including server decorations on bind and when
+  those bounds change. A zero-sized frame clears the value on lock or loss
+  of the active window. Smart dock hiding uses the bounds for overlap tests.
+  Hiding on maximize uses the presentation state independently.
 - `xdg_activation_v1`: Smithay issues tokens; activation consumes the token,
   rejects tokens older than ten seconds, and restores/raises/focuses a mapped
   target. Tokens are bearer capabilities; this nested development compositor

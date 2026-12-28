@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,7 @@ enum DragFrom {
 const DRAG_START: i32 = 6;
 
 pub struct MenubarUi {
+    config_io: crate::config_io::Queue,
     window: Panel,
     bar: Bar,
     /// Все ярлыки — узнавать программу по окну.
@@ -107,7 +108,7 @@ pub struct MenubarUi {
     brightness: Brightness,
     dnd: bool,
     audio: Sender<Audio>,
-    control: SyncSender<ControlRequest>,
+    control: status::ControlQueue,
     network: mimshel_menubar::Network,
     bluetooth: Option<bool>,
     /// Когда громкость меняли отсюда.
@@ -200,9 +201,16 @@ impl MenubarUi {
         }
     }
 
-    pub fn new(d: &Display, config: &Config, apps: Vec<App>, tx: Sender<Msg>) -> Result<MenubarUi> {
+    pub fn new(
+        d: &Display,
+        config: &Config,
+        apps: Vec<App>,
+        tx: Sender<Msg>,
+        config_io: crate::config_io::Queue,
+    ) -> Result<MenubarUi> {
         let (_, _, area_w, _) = d.primary_area();
         let mut ui = MenubarUi {
+            config_io,
             window: d.create_panel("menubar")?,
             bar: Bar::new(area_w, config.menubar_height, &config.menu_icon),
             apps,
@@ -1017,14 +1025,8 @@ impl MenubarUi {
             self.hidden_ids.push(id.to_string());
         }
         self.refresh_hidden();
-        if let Some(path) = crate::ui::config_path()
-            && let Err(e) = save_hidden(&path, &self.hidden_ids)
-        {
-            eprintln!(
-                "Не удалось сохранить скрытые значки в {}: {e}",
-                path.display()
-            );
-        }
+        self.config_io
+            .submit(crate::config_io::Change::Hidden(id.into(), hide));
     }
 
     fn change_volume(&mut self, _d: &Display, v: u32) -> Result<()> {
@@ -1260,7 +1262,7 @@ impl MenubarUi {
     }
 
     fn open_control(&mut self, d: &Display, x: f32) -> Result<()> {
-        let _ = self.control.try_send(ControlRequest::Refresh);
+        self.control.request(ControlRequest::Refresh);
         let _ = self.audio.send(Audio::Refresh);
         self.backlight = status::read_backlight();
         let mut panel = ControlPanel::new(ControlState {
@@ -1285,14 +1287,14 @@ impl MenubarUi {
             ControlAction::Redraw => self.popup_dirty = true,
             ControlAction::Close => self.close_popup(d)?,
             ControlAction::SetWifi(on) => {
-                let _ = self.control.try_send(ControlRequest::Wifi(on));
+                self.control.request(ControlRequest::Wifi(on));
                 self.popup_dirty = true;
             }
             ControlAction::SetBluetooth(on) => {
                 match &self.bt {
                     Some(bt) => bt.send(BtCmd::Power(on)),
                     None => {
-                        let _ = self.control.try_send(ControlRequest::Bluetooth(on));
+                        self.control.request(ControlRequest::Bluetooth(on));
                     }
                 }
                 self.popup_dirty = true;
@@ -1353,8 +1355,8 @@ impl MenubarUi {
                 let _ = self.net.send(NetCmd::Wifi(on));
                 self.popup_dirty = true;
             }
-            NetworkAction::Connect(ssid, known) => {
-                let _ = self.net.send(NetCmd::Connect(ssid, known));
+            NetworkAction::Connect(ssid, profile) => {
+                let _ = self.net.send(NetCmd::Connect(ssid, profile));
                 self.popup_dirty = true;
             }
             NetworkAction::Settings => {
@@ -1857,18 +1859,6 @@ fn entry(label: &str, command: Cmd, checked: bool, separator_before: bool) -> Me
         enabled: true,
         indent: false,
     }
-}
-
-/// Write `[menubar] hidden`; the rest of the file stays as it is.
-fn save_hidden(path: &std::path::Path, ids: &[String]) -> std::io::Result<()> {
-    crate::ui::config_store(path.to_path_buf()).edit(|text| {
-        mimshel_core::config::set_menubar_hidden(text, ids).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "в файле ошибка, исправьте её — тогда значки сохранятся",
-            )
-        })
-    })
 }
 
 /// Файл главного меню (его пишет `mimshel apply launchers`).

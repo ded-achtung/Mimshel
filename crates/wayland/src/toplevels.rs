@@ -19,6 +19,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_m
 };
 
 use crate::State;
+use mimshel_shell_protocol::client::mimshel_active_frame_v1::{self, MimshelActiveFrameV1};
 
 /// The window id that stands for the whole screen in events about the
 /// desktop's state (the window list, the active window), as the root window
@@ -277,6 +278,34 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
                 state.events.extend(events);
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<MimshelActiveFrameV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &MimshelActiveFrameV1,
+        event: mimshel_active_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mimshel_active_frame_v1::Event::Geometry {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        else {
+            return;
+        };
+        let frame = (width > 0 && height > 0).then_some((x, y, width, height));
+        if state.active_frame != frame {
+            state.active_frame = frame;
+            if let Some(window) = state.toplevels.active() {
+                state.events.push_back(Event::Configure { window });
+            }
         }
     }
 }

@@ -20,8 +20,11 @@ echo "▶ Проект (последний коммит)"
 mkdir -p "$WORK/Mimshel"
 git archive HEAD | tar x -C "$WORK/Mimshel"
 
+# Resolve every input against the archived commit, including the theme
+# revisions, Cargo manifests and lockfile, even in a dirty checkout.
+cd "$WORK/Mimshel"
 echo "▶ Значки и тема Colloid"
-. "$ROOT/packaging/third-party.sh"
+. ./packaging/third-party.sh
 mkdir -p "$WORK/Mimshel/offline"
 pack() { # pack NAME URL REV — exactly the pinned commit, never a local copy
     local tmp="$WORK/Mimshel/offline-$1.tmp"

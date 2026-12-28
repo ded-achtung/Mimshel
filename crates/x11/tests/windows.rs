@@ -21,6 +21,53 @@ impl Drop for Server {
     }
 }
 
+fn check_preview_sources(d: &Display) -> Result<()> {
+    use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+    let (conn, screen) = RustConnection::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let create = |parent, x, width| -> Result<_> {
+        let w = conn.generate_id()?;
+        conn.create_window(
+            0,
+            w,
+            parent,
+            x,
+            0,
+            width,
+            80,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0),
+        )?
+        .check()?;
+        conn.map_window(w)?.check()?;
+        Ok(w)
+    };
+    let frame = create(root, 10, 124)?;
+    let win = create(frame, 2, 120)?;
+    let adjacent = create(root, 132, 100)?;
+    assert_eq!(mimshel_x11::compositing_active(), Some(false));
+    assert_eq!(d.preview_sources(&[win, adjacent]), [win, adjacent]);
+    let above = create(root, 100, 100)?;
+    let all = [win, adjacent, above];
+    assert_eq!(d.preview_sources(&all), [above]);
+    let cm = conn
+        .intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes())?
+        .reply()?
+        .atom;
+    conn.set_selection_owner(above, cm, x11rb::CURRENT_TIME)?
+        .check()?;
+    assert_eq!(mimshel_x11::compositing_active(), Some(true));
+    assert_eq!(d.preview_sources(&all), all);
+    conn.destroy_window(above)?.check()?;
+    assert_eq!(mimshel_x11::compositing_active(), Some(false));
+    assert_eq!(d.preview_sources(&[win]), [win]);
+    conn.destroy_window(frame)?.check()?;
+    conn.destroy_window(adjacent)?.check()?;
+    Ok(())
+}
+
 fn check_fullscreen_launcher(d: &Display) -> Result<()> {
     use x11rb::protocol::xproto::{EventMask, GrabMode, GrabStatus};
     use x11rb::{CURRENT_TIME, NONE};
@@ -184,6 +231,7 @@ fn isolated_x11_popup_and_dock() -> Result<()> {
     second.watch_trackpad(&pad)?;
     drop(second);
     d.watch_trackpad(&mimshel_core::trackpad::Trackpad::default())?;
+    check_preview_sources(&d)?;
     check_fullscreen_launcher(&d)?;
     check_desktop_requests(&d)?;
     let (observer, _) = RustConnection::connect(None)?;
@@ -1065,5 +1113,325 @@ fn isolated_x11_big_clipboard_arrives_whole() -> Result<()> {
     assert_eq!(pasted.len(), text.len());
     assert!(pasted == text, "the pasted text differs");
     owner.join().map_err(|_| "the owner thread panicked")??;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Xvfb, run with the other isolated X11 tests"]
+fn isolated_x11_png_clipboard() -> Result<()> {
+    use x11rb::protocol::Event as X;
+    use x11rb::protocol::xproto::{CreateWindowAux, EventMask, Property, WindowClass};
+    use x11rb::{CURRENT_TIME, NONE};
+    if outer_run("isolated_x11_png_clipboard", "800x600x24")? {
+        return Ok(());
+    }
+    let (conn, screen) = RustConnection::connect(None)?;
+    let w = conn.generate_id()?;
+    conn.create_window(
+        0,
+        w,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?;
+    let atom = |name: &[u8]| -> Result<u32> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+    let clip = atom(b"CLIPBOARD")?;
+    let png = atom(b"image/png")?;
+    let incr = atom(b"INCR")?;
+    let into = atom(b"TEST_PNG")?;
+    let targets = atom(b"TARGETS")?;
+    let list = atom(b"text/uri-list")?;
+    for len in [337, 900_001] {
+        let original: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let bytes = original.clone();
+        let (tx, rx) = mpsc::channel();
+        let file = std::path::PathBuf::from("/tmp/Снимок #1 со знаком %.png");
+        let path = file.clone();
+        let owner = std::thread::spawn(move || {
+            mimshel_x11::serve_png(bytes, |_| Some(path.clone()), || Ok(tx.send(())?))
+        });
+        rx.recv_timeout(Duration::from_secs(3))?;
+        // Browsers query the advertised types before asking for a value.
+        for target in [targets, list] {
+            conn.convert_selection(w, clip, target, into, CURRENT_TIME)?;
+            conn.flush()?;
+            loop {
+                if let X::SelectionNotify(e) = conn.wait_for_event()? {
+                    assert_eq!((e.property, e.target), (into, target));
+                    break;
+                }
+            }
+            let reply = conn
+                .get_property(true, w, into, AtomEnum::ANY, 0, u32::MAX)?
+                .reply()?;
+            if target == targets {
+                let offered: Vec<_> = reply
+                    .value32()
+                    .ok_or("missing clipboard formats")?
+                    .collect();
+                for format in [
+                    png,
+                    list,
+                    atom(b"x-special/gnome-copied-files")?,
+                    atom(b"UTF8_STRING")?,
+                    atom(b"text/plain")?,
+                ] {
+                    assert!(offered.contains(&format));
+                }
+            } else {
+                assert_eq!(reply.type_, list);
+                assert_eq!(
+                    reply.value,
+                    mimshel_core::uri::uri_list(std::slice::from_ref(&file)).as_bytes()
+                );
+            }
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                mimshel_x11::clipboard_files(),
+                Some((false, vec![file.clone()]))
+            );
+            assert_eq!(
+                mimshel_x11::clipboard_text(false),
+                Some(mimshel_core::uri::file_uri(&file))
+            );
+            conn.convert_selection(w, clip, png, into, CURRENT_TIME)?;
+            conn.flush()?;
+            loop {
+                if let X::SelectionNotify(e) = conn.wait_for_event()? {
+                    assert_eq!(e.property, into);
+                    break;
+                }
+            }
+            let mut out = Vec::new();
+            let mut parts = false;
+            loop {
+                let part = conn
+                    .get_property(true, w, into, AtomEnum::ANY, 0, u32::MAX)?
+                    .reply()?;
+                if part.type_ == incr {
+                    parts = true
+                } else {
+                    assert_eq!(part.type_, png);
+                    out.extend_from_slice(&part.value);
+                    if !parts || part.value.is_empty() {
+                        break;
+                    }
+                }
+                loop {
+                    if let X::PropertyNotify(e) = conn.wait_for_event()?
+                        && e.atom == into
+                        && e.state == Property::NEW_VALUE
+                    {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(parts, len > 262144);
+            assert!(out == original);
+        }
+        conn.set_selection_owner(NONE, clip, CURRENT_TIME)?
+            .check()?;
+        owner.join().map_err(|_| "clipboard owner panicked")??;
+    }
+    Ok(())
+}
+
+/// A video must never replace a file icon or leave a stale composited frame.
+#[test]
+#[ignore = "requires Xvfb, run with the other isolated X11 tests"]
+fn isolated_x11_video_behind_icons() -> Result<()> {
+    if outer_run("isolated_x11_video_behind_icons", "800x600x24")? {
+        return Ok(());
+    }
+    let display = Display::connect()?;
+    let desktop = display.create_desktop()?;
+    desktop.show(&display)?;
+    let mut layer = tiny_skia::Pixmap::new(800, 600).unwrap();
+    let mut icon = tiny_skia::Pixmap::new(20, 20).unwrap();
+    icon.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+    let monitors = [(0, 0, 400, 600), (400, 0, 400, 600)];
+    let read = |x: i16, y: i16| -> Result<u32> {
+        display.sync()?;
+        let (observer, _) = RustConnection::connect(None)?;
+        let bytes = observer
+            .get_image(ImageFormat::Z_PIXMAP, desktop.id(), x, y, 1, 1, u32::MAX)?
+            .reply()?
+            .data;
+        Ok(u32::from_ne_bytes(bytes.try_into().unwrap()) & 0x00ff_ffff)
+    };
+    desktop.set_layer(&display, &layer, true)?;
+    desktop.update(&display, &icon, 50, 50)?;
+    for (bgra, color) in [([0, 0, 255, 255], 0xff0000), ([255, 0, 0, 255], 0x0000ff)] {
+        desktop.present_movie(&display, &bgra.repeat(8), (4, 2), &monitors)?;
+        assert_eq!(read(130, 100)?, color);
+        assert_eq!(read(740, 550)?, color);
+        assert_eq!(read(58, 54)?, 0x00ff00);
+    }
+    desktop.update(&display, &tiny_skia::Pixmap::new(20, 20).unwrap(), 50, 50)?;
+    desktop.present_movie(&display, &[255, 0, 0, 255].repeat(8), (4, 2), &monitors)?;
+    assert_eq!(read(58, 54)?, 0x0000ff);
+    layer.fill(tiny_skia::Color::from_rgba8(41, 57, 79, 255));
+    desktop.set_wallpaper(&display, &layer)?;
+    assert_eq!(read(58, 54)?, 0x29394f);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Xvfb"]
+fn isolated_x11_lock_video_stays_opaque() -> Result<()> {
+    if outer_run("isolated_x11_lock_video_stays_opaque", "800x600x24")? {
+        return Ok(());
+    }
+    let d = Display::connect()?;
+    let lock = d.create_popup("lock-screen")?;
+    assert!(lock.show_lock(&d, 800, 600)?);
+    let target = lock.lock_background();
+    let (other, screen) = RustConnection::connect(None)?;
+    let root = other.setup().roots[screen].root;
+    let read = |x, y| -> Result<u32> {
+        d.sync()?;
+        let bytes = other
+            .get_image(ImageFormat::Z_PIXMAP, lock.id(), x, y, 1, 1, u32::MAX)?
+            .reply()?
+            .data;
+        Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
+    };
+    let cover = read(50, 50)?;
+    assert_eq!(cover >> 24, 255);
+    let stack = other.query_tree(root)?.reply()?.children;
+    let mut overlay = tiny_skia::Pixmap::new(800, 600).unwrap();
+    assert!(target.set_wallpaper(&d, &overlay).is_err());
+    target.set_layer(&d, &overlay, true)?;
+    let monitors = [(0, 0, 800, 600)];
+    for (bgra, expected) in [([0, 0, 255, 255], 0xffff0000), ([0, 0, 0, 0], 0xff000000)] {
+        target.present_movie(&d, &bgra.repeat(4), (2, 2), &monitors)?;
+        assert_eq!(read(50, 50)?, expected);
+    }
+    overlay.pixels_mut()[50 * 800 + 50] =
+        tiny_skia::PremultipliedColorU8::from_rgba(0, 255, 0, 255).unwrap();
+    target.set_layer(&d, &overlay, true)?;
+    let native = target.movie_layer((400, 300))?;
+    assert_eq!(other.query_tree(native.id())?.reply()?.parent, lock.id());
+    target.present_layer(&d, &native, &monitors)?;
+    assert_eq!(read(50, 50)?, 0xff00ff00);
+    assert_eq!(read(799, 599)? >> 24, 255);
+    drop(native);
+    other.clear_area(false, lock.id(), 0, 0, 0, 0)?.check()?;
+    assert_eq!(read(50, 50)?, cover);
+    assert_eq!(other.query_tree(root)?.reply()?.children, stack);
+    assert!(lock.regrab(&d)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Xvfb"]
+fn isolated_x11_direct_video_layer() -> Result<()> {
+    use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+
+    if outer_run("isolated_x11_direct_video_layer", "800x600x24")? {
+        return Ok(());
+    }
+    let display = Display::connect()?;
+    let desktop = display.create_desktop()?;
+    desktop.show(&display)?;
+    display.sync()?;
+    let (other, screen) = RustConnection::connect(None)?;
+    let root = other.setup().roots[screen].root;
+    let app = other.generate_id()?;
+    other.create_window(
+        0,
+        app,
+        root,
+        320,
+        100,
+        400,
+        300,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().background_pixel(0xdeb834),
+    )?;
+    other.map_window(app)?.check()?;
+    let stack = other.query_tree(root)?.reply()?.children;
+    let layer = desktop.movie_layer((400, 300))?;
+    let window = layer.id();
+    let geom = other.get_geometry(window)?.reply()?;
+    assert_eq!(other.query_tree(window)?.reply()?.parent, desktop.id());
+    assert_eq!(
+        (geom.x, geom.y, geom.width, geom.height),
+        (-400, -300, 400, 300)
+    );
+    // Like a GL sink, paint in a child of the embedded target.
+    let sink = other.generate_id()?;
+    other.create_window(
+        0,
+        sink,
+        window,
+        0,
+        0,
+        400,
+        300,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )?;
+    other.map_window(sink)?.check()?;
+    let image = tiny_skia::Pixmap::new(800, 600).unwrap();
+    let mut icon = tiny_skia::Pixmap::new(20, 20).unwrap();
+    icon.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+    let monitors = [(0, 0, 800, 600)];
+    let read = |drawable, x, y| -> Result<u32> {
+        display.sync()?;
+        let data = other
+            .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, 1, 1, u32::MAX)?
+            .reply()?
+            .data;
+        Ok(u32::from_ne_bytes(data.try_into().unwrap()) & 0x00ff_ffff)
+    };
+    desktop.set_layer(&display, &image, true)?;
+    desktop.update(&display, &icon, 50, 50)?;
+    for color in [0x992255, 0x223377, 0x775533] {
+        other.change_window_attributes(
+            sink,
+            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().background_pixel(color),
+        )?;
+        other.clear_area(false, sink, 0, 0, 0, 0)?.check()?;
+        if color != 0x992255 {
+            while display.next_event()? != mimshel_x11::Event::MovieFrame {}
+        }
+        desktop.present_layer(&display, &layer, &monitors)?;
+        assert_eq!(read(desktop.id(), 130, 100)?, color);
+        assert_eq!(read(desktop.id(), 740, 550)?, color);
+        assert_eq!(read(desktop.id(), 58, 54)?, 0x00ff00);
+        assert_eq!(read(root, 450, 200)?, 0xdeb834);
+        assert_eq!(other.query_tree(root)?.reply()?.children, stack);
+    }
+    desktop.update(&display, &tiny_skia::Pixmap::new(20, 20).unwrap(), 50, 50)?;
+    desktop.present_layer(&display, &layer, &monitors)?;
+    assert_eq!(read(desktop.id(), 58, 54)?, 0x775533);
+    drop(layer);
+    desktop.present_movie(
+        &display,
+        &[255, 0, 0, 255].repeat(400 * 300),
+        (400, 300),
+        &monitors,
+    )?;
+    assert_eq!(read(desktop.id(), 58, 54)?, 0x0000ff);
+    assert_eq!(read(root, 450, 200)?, 0xdeb834);
+    assert!(
+        !other
+            .query_tree(desktop.id())?
+            .reply()?
+            .children
+            .contains(&window)
+    );
     Ok(())
 }

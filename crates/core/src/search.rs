@@ -217,7 +217,7 @@ fn initials(s: &str) -> String {
 }
 
 /// Латиница ↔ кириллица по расположению клавиш (раскладки us и ru).
-fn swap_layout(s: &str) -> String {
+pub fn swap_layout(s: &str) -> String {
     const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
     const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
     s.chars()

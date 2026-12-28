@@ -463,7 +463,9 @@ impl XwmHandler for State {
         self.x11_mode(&window, Mode::Fullscreen);
     }
     fn unfullscreen_request(&mut self, _: XwmId, window: X11Surface) {
-        self.x11_mode(&window, Mode::Normal);
+        if let Some(id) = self.x11_id(&window) {
+            self.leave_fullscreen(id);
+        }
     }
     fn minimize_request(&mut self, _: XwmId, window: X11Surface) {
         self.x11_mode(&window, Mode::Minimized);

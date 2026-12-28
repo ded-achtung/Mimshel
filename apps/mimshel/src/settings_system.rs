@@ -104,6 +104,12 @@ fn side_of(o: &Output, other: &Output) -> &'static str {
 
 /// The current state as the pages' values.
 pub fn values(outputs: &[Output], keyboard: &Keyboard) -> HashMap<String, String> {
+    let mut v = display_values(outputs);
+    v.extend(keyboard_values(keyboard));
+    v
+}
+
+pub fn display_values(outputs: &[Output]) -> HashMap<String, String> {
     let mut v = HashMap::new();
     for (i, o) in outputs.iter().enumerate() {
         let key = |what: &str| format!("display.{}.{what}", o.name);
@@ -119,6 +125,11 @@ pub fn values(outputs: &[Output], keyboard: &Keyboard) -> HashMap<String, String
             v.insert(key("side"), format!("{}:{}", side_of(o, first), first.name));
         }
     }
+    v
+}
+
+pub fn keyboard_values(keyboard: &Keyboard) -> HashMap<String, String> {
+    let mut v = HashMap::new();
     let layouts: Vec<&str> = keyboard.layouts.iter().map(|(l, _)| l.as_str()).collect();
     v.insert("keyboard.layouts".into(), layouts.join(","));
     v.insert(
@@ -222,7 +233,13 @@ pub fn change_keyboard(key: &str, value: &str) -> Result<(), String> {
     if key == "keyboard.snap" {
         return mimshel_setup::window_keys::set(value == "true");
     }
-    let mut k = keyboards::current();
+    let mut k = keyboards::query().ok_or_else(|| {
+        mimshel_core::i18n::t(
+            mimshel_core::i18n::language_from_config(),
+            "settings.read_failed",
+        )
+        .to_owned()
+    })?;
     match key {
         "keyboard.add" => {
             if !k.layouts.iter().any(|(l, _)| l == value) {
@@ -282,7 +299,6 @@ fn audio_options(out: &str) -> Vec<(String, String)> {
 pub fn devices() -> mimshel_settings::Devices {
     use std::fs::read_to_string;
     let mut info = mimshel_settings::Devices::default();
-    info.values.extend(mimshel_setup::trackpad::values());
     if let Ok(data) = read_to_string("/proc/cpuinfo")
         && let Some(cpu) = data
             .lines()
@@ -349,9 +365,6 @@ pub fn devices() -> mimshel_settings::Devices {
 
 pub fn set_device(key: &str, value: &str) -> Result<(), String> {
     let result = match key {
-        _ if key.starts_with("device.pad.") => {
-            mimshel_setup::trackpad::set(&key["device.pad.".len()..], value).map(|_| String::new())
-        }
         "device.output" if !value.starts_with('-') => output("pactl", &["set-default-sink", value]),
         "device.input" if !value.starts_with('-') => {
             output("pactl", &["set-default-source", value])
@@ -361,13 +374,15 @@ pub fn set_device(key: &str, value: &str) -> Result<(), String> {
         }
         _ => None,
     };
-    result.map(|_| ()).ok_or_else(|| {
-        t(
-            mimshel_core::i18n::language_from_config(),
-            "settings.device_failed",
-        )
-        .into()
-    })
+    result.map(|_| ()).ok_or_else(device_error)
+}
+
+pub fn device_error() -> String {
+    t(
+        mimshel_core::i18n::language_from_config(),
+        "settings.device_failed",
+    )
+    .into()
 }
 
 #[cfg(test)]

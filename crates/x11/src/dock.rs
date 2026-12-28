@@ -99,6 +99,30 @@ impl Display {
 }
 
 impl DockWindow {
+    /// The dock never takes focus. Keep Escape with the drag only until
+    /// release or cancellation. A failed grab must not ungrab another owner.
+    pub fn drag_keyboard(&self, d: &Display, enabled: bool) -> Result<bool> {
+        use x11rb::CURRENT_TIME;
+        use x11rb::protocol::xproto::{GrabMode, GrabStatus};
+        if enabled {
+            let reply = d
+                .conn
+                .grab_keyboard(
+                    false,
+                    self.window,
+                    CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .reply()?;
+            Ok(reply.status == GrabStatus::SUCCESS)
+        } else {
+            d.conn.ungrab_keyboard(CURRENT_TIME)?;
+            d.conn.flush()?;
+            Ok(true)
+        }
+    }
+
     pub fn id(&self) -> u32 {
         self.window
     }

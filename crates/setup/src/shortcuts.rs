@@ -7,6 +7,55 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub(crate) const CHANNEL: &str = "xfce4-keyboard-shortcuts";
+/// Default key, command suffix and the stock Xfce binding we can replace.
+pub(crate) const CAPTURE_KEYS: &[(&str, &str, &str)] = &[
+    ("Print", "", "xfce4-screenshooter"),
+    ("<Shift>Print", " --area", "xfce4-screenshooter -r"),
+    ("<Alt>Print", " --active", "xfce4-screenshooter -w"),
+    ("<Primary>Print", " --full", "xfce4-screenshooter -f"),
+];
+
+fn capture_command(paths: &Paths, suffix: &str) -> String {
+    format!(
+        "{} screenshot{suffix}",
+        crate::paths::shell_word(&paths.shell_bin)
+    )
+}
+
+fn available(bindings: &[Binding], keys: &str, stock: &str, command: &str) -> bool {
+    let chord = Chord::parse(keys);
+    bindings
+        .iter()
+        .filter(|b| b.chord() == chord)
+        .all(|b| !b.window && b.keys == keys && (b.action == stock || b.action == command))
+}
+
+pub(crate) fn install_capture(paths: &Paths, standalone: bool) -> Result<(), String> {
+    // A restore can run before Xfce brings its shortcuts channel back.
+    let Ok(bindings) = list() else {
+        let error = "Не прочитать сочетания клавиш Xfce";
+        if standalone {
+            return Err(error.into());
+        }
+        crate::cli_println!("⚠ {error}. Сочетания для снимков пропущены");
+        return Ok(());
+    };
+    for &(base, suffix, stock) in CAPTURE_KEYS {
+        let keys = preferred(base);
+        let command = capture_command(paths, suffix);
+        if !available(&bindings, &keys, stock, &command) {
+            crate::cli_println!("Сохранена пользовательская команда {keys}");
+            continue;
+        }
+        let prop = property(false, &keys);
+        if !matches(&prop, &command)
+            && (!xset(CHANNEL, &prop, "string", &command) || !matches(&prop, &command))
+        {
+            return Err(format!("Не удалось назначить {keys}"));
+        }
+    }
+    Ok(())
+}
 const STALE: &str = "keys.stale";
 const FAILED: &str = "keys.failed";
 pub(crate) fn path() -> PathBuf {
@@ -35,6 +84,11 @@ fn owned(old: &Binding) -> Option<String> {
         return crate::window_keys::original(&old.keys, &old.action);
     }
     let paths = Paths::new();
+    for &(base, suffix, _) in CAPTURE_KEYS {
+        if old.keys == preferred(base) && old.action == capture_command(&paths, suffix) {
+            return Some(base.into());
+        }
+    }
     for s in SHORTCUTS {
         if old.keys == preferred(s.keys)
             && [true, false]
@@ -194,6 +248,19 @@ pub fn rebind(old: &Binding, next: &Chord) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_preserves_custom_commands_and_window_shortcuts() {
+        let bindings = parse(
+            "/commands/custom/Print xfce4-screenshooter\n/commands/custom/<Shift>Print custom --region\n/xfwm4/custom/<Control>Print close_window_key\n",
+        );
+        let ok = |i: usize| {
+            let (key, _, stock) = CAPTURE_KEYS[i];
+            available(&bindings, key, stock, "mimshel screenshot")
+        };
+        assert!(ok(0) && ok(2));
+        assert!(!ok(1) && !ok(3));
+    }
+
     #[test]
     fn keeps_notification_flag_and_rejects_conflicts_across_providers() {
         let text = "/commands/default/<Super>r  different\n/commands/custom/override true\n/commands/custom/<Super>space/startup-notify false\n/commands/custom/<Super>space   /path/mimshel search\n/xfwm4/custom/<Primary><Shift>t   close_window_key\n";

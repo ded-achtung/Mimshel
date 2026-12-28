@@ -2,7 +2,7 @@
 //! идентификатору и отбор тех, что нужно показывать.
 
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::entry::{DesktopEntry, Locale};
@@ -113,7 +113,7 @@ pub fn load_all(settings: &Settings) -> Vec<App> {
 
     for dir in &settings.dirs {
         let mut files = Vec::new();
-        collect_files(dir, dir, &mut files);
+        collect_files(dir, &mut files);
         files.sort();
         for (id, path) in files {
             // Ярлык с тем же идентификатором из более важной папки уже решил судьбу
@@ -159,36 +159,41 @@ fn id_matches(id: &str, name: &str) -> bool {
     id == name || id.strip_suffix(".desktop").is_some_and(|stem| stem == name)
 }
 
-/// Все `*.desktop` в папке и вложенных папках вместе с идентификаторами.
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
-    // Links to folders are followed on purpose, so the depth is bounded: a
-    // link to `/` or to a parent folder inside `applications` sent the
-    // walk over the whole disk.
-    const DEPTH_MAX: usize = 6;
-    if dir
-        .strip_prefix(root)
-        .is_ok_and(|rel| rel.components().count() > DEPTH_MAX)
-    {
-        return;
-    }
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for item in read.flatten() {
-        let path = item.path();
-        // metadata (а не file_type) — чтобы проходить и по символическим ссылкам.
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            collect_files(root, &path, out);
-        } else if path.extension().is_some_and(|e| e == "desktop")
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            let id = rel.to_string_lossy().replace('/', "-");
-            out.push((id, path));
+/// The index and its watcher must agree on depth and on directory links.
+/// Track only the active branch so independent aliases keep their XDG IDs.
+pub(crate) fn walk(root: &Path, mut visit: impl FnMut(&Path, bool)) {
+    fn descend(dir: &Path, parents: &mut Vec<(u64, u64)>, visit: &mut impl FnMut(&Path, bool)) {
+        const DEPTH_MAX: usize = 6;
+        if parents.len() > DEPTH_MAX {
+            return;
         }
+        let Ok(meta) = dir.metadata() else { return };
+        let key = (meta.dev(), meta.ino());
+        if !meta.is_dir() || parents.contains(&key) {
+            return;
+        }
+        visit(dir, true);
+        let Ok(read) = dir.read_dir() else { return };
+        parents.push(key);
+        for item in read.flatten() {
+            let path = item.path();
+            if path.is_dir() {
+                descend(&path, parents, visit);
+            } else if path.extension().is_some_and(|e| e == "desktop") {
+                visit(&path, false);
+            }
+        }
+        parents.pop();
     }
+    descend(root, &mut Vec::new(), &mut visit);
+}
+
+fn collect_files(root: &Path, out: &mut Vec<(String, PathBuf)>) {
+    walk(root, |path, dir| {
+        if !dir && let Ok(rel) = path.strip_prefix(root) {
+            out.push((rel.to_string_lossy().replace('/', "-"), path.to_owned()));
+        }
+    });
 }
 
 fn make_app(id: String, path: PathBuf, e: &DesktopEntry, s: &Settings) -> Option<App> {
@@ -282,6 +287,23 @@ mod tests {
 
     fn names(apps: &[App]) -> Vec<&str> {
         apps.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn cyclic_links_are_skipped_but_external_directories_work() {
+        let user = TempDir::new("cyclic-apps");
+        let other = TempDir::new("linked-apps");
+        user.write("app.desktop", &app("First", ""));
+        other.write("extra.desktop", &app("Other", ""));
+        std::os::unix::fs::symlink(".", user.0.join("same")).unwrap();
+        std::os::unix::fs::symlink(&other.0, user.0.join("more")).unwrap();
+        std::os::unix::fs::symlink(&user.0, other.0.join("back")).unwrap();
+        let apps = load(&settings(&[&user]));
+        assert_eq!(names(&apps), ["First", "Other"]);
+        assert_eq!(apps[1].id, "more-extra.desktop");
+        let mut dirs = 0;
+        walk(&user.0, |_, dir| dirs += usize::from(dir));
+        assert_eq!(dirs, 2);
     }
 
     #[test]

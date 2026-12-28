@@ -4,10 +4,12 @@
 //! всего».
 //!
 //! В копии: настройки Xfce (xfconf), настройки и значки Plank, свой файл
-//! настроек Mimshel и отметки, были ли автозапуск Plank и тема GTK4. Откат
+//! настроек Mimshel, автозапуски Plank и xfce4-notifyd, отметка о теме GTK4. Откат
 //! возвращает их, убирает только свои ссылки GTK4, ярлыки и автозапуски со своей пометкой и
 //! перезапускает части Xfce. A copy made with Mimshel's parts on is finished
 //! by applying its own settings again (`parts::apply`).
+
+pub(crate) mod notify;
 
 use crate::cli_println as println;
 use std::path::{Path, PathBuf};
@@ -26,6 +28,9 @@ pub fn backup_dir() -> PathBuf {
     let dir = Paths::new().data.join("backups");
     let old = home().join(".local/share/macos-look/backups");
     if !dir.exists() && old.is_dir() {
+        if mimshel_core::names::previewing() {
+            return old;
+        }
         let _ = std::fs::create_dir_all(Paths::new().data);
         if let Err(e) = std::fs::rename(&old, &dir) {
             eprintln!("Не перенести копии из {}: {e}", old.display());
@@ -45,19 +50,57 @@ pub fn list() -> Vec<PathBuf> {
 }
 
 fn list_in(root: &Path) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = std::fs::read_dir(root)
+    candidates(root)
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            !p.file_name()
-                .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
-        })
         .filter(|p| validate(p).is_ok())
-        .collect();
+        .collect()
+}
+
+// Keep incomplete copies in chronological order. Filtering before choosing
+// the first one silently changes the rollback target.
+fn candidates(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut all = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().as_encoded_bytes().starts_with(b".") && entry.file_type()?.is_dir() {
+            all.push(entry.path());
+        }
+    }
     all.sort();
-    all
+    Ok(all)
+}
+
+pub fn inventory() -> io::Result<Vec<(PathBuf, io::Result<()>)>> {
+    Ok(candidates(&backup_dir())?
+        .into_iter()
+        .map(|p| {
+            let result = validate(&p);
+            (p, result)
+        })
+        .collect())
+}
+
+/// Capture the old settings before the first CLI or graphical change.
+pub fn ensure_original() -> io::Result<()> {
+    if !candidates(&backup_dir())?
+        .iter()
+        .any(|p| validate(p).is_ok())
+    {
+        println!("▶ Первая копия настроек «original» — к ней вернёт mimshel restore");
+        make("original")
+            .and_then(|path| validate(&path))
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "не сделать копию настроек перед первым применением: {e}"
+                ))
+            })?;
+    }
+    Ok(())
 }
 
 /// Сохранить копию; `label` — пометка в имени папки.
@@ -87,9 +130,11 @@ fn publish(
         .tempdir_in(root)?;
     let src = temp.path();
     save(src)?;
-    fs::write(src.join("version"), "1")?;
+    fs::write(src.join("version"), "3")?;
     fs::write(src.join("sha256"), digest(src)?)?;
-    validate(src)?;
+    // A manual or before-restore snapshot can be the last copy of a
+    // broken config. Preserve its bytes, but never offer it as restorable.
+    validate_layout(src)?;
     for index in 1..=10000 {
         let suffix = if index == 1 {
             String::new()
@@ -169,7 +214,24 @@ fn invalid() -> io::Error {
     )
 }
 
+fn saved_config(src: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(src.join("shell-config.toml")) {
+        Ok(text) => {
+            let text = mimshel_core::config::migrate_names(&text).unwrap_or(text);
+            crate::config_store::validate(&text)?;
+            Ok(Some(text))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn validate(src: &Path) -> io::Result<()> {
+    validate_layout(src)?;
+    saved_config(src).map(drop)
+}
+
+fn validate_layout(src: &Path) -> io::Result<()> {
     if !src.symlink_metadata()?.is_dir() || !src.join("plank.dconf").is_file() {
         return Err(invalid());
     }
@@ -186,21 +248,53 @@ fn validate(src: &Path) -> io::Result<()> {
     mark("gtk-4.0")?;
     let version = src.join("version");
     let checksum = src.join("sha256");
-    let modern = version.try_exists()? || checksum.try_exists()?;
-    if modern
-        && (fs::read_to_string(version)? != "1" || fs::read_to_string(checksum)? != digest(src)?)
-    {
-        return Err(invalid());
+    let format = if version.try_exists()? || checksum.try_exists()? {
+        let version = fs::read_to_string(version)?;
+        if !matches!(version.as_str(), "1" | "2" | "3")
+            || fs::read_to_string(checksum)? != digest(src)?
+        {
+            return Err(invalid());
+        }
+        version
+    } else {
+        String::new()
+    };
+    if format == "3" {
+        notify::validate(src)?;
+        for file in ["config-target", "config-link"] {
+            if !src.join(file).symlink_metadata()?.is_file() {
+                return Err(invalid());
+            }
+        }
+        for name in entries()
+            .map(|e| e.name)
+            .chain(["autostart", "shell-config"])
+        {
+            let meta = src.join("parents").join(name).symlink_metadata()?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(invalid());
+            }
+        }
     }
-    if modern || src.join("files").try_exists()? || src.join("had/mimeapps.list").try_exists()? {
-        for (name, _) in kept_files() {
+    if matches!(format.as_str(), "2" | "3") {
+        for entry in entries() {
+            entry.validate(src)?;
+        }
+        if !src.join("shell-config.toml").symlink_metadata()?.is_file() {
+            return Err(invalid());
+        }
+    } else if format == "1"
+        || src.join("files").try_exists()?
+        || src.join("had/mimeapps.list").try_exists()?
+    {
+        for Entry { name, .. } in kept_files() {
             // Backups predating configurable shortcuts have no marker.
             if matches!(name, "shortcut-keys" | "window-keys")
                 && !src.join("had").join(name).try_exists()?
             {
                 continue;
             }
-            if mark(name)? && !src.join("files").join(name).is_file() {
+            if mark(name)? && !src.join("files").join(name).symlink_metadata()?.is_file() {
                 return Err(invalid());
             }
         }
@@ -209,42 +303,254 @@ fn validate(src: &Path) -> io::Result<()> {
 }
 
 fn save(dest: &Path) -> io::Result<()> {
-    copy_tree(&xfconf_dir(), &dest.join("xfconf"))?;
+    for folder in ["had", "files", "links", "resolved", "parents"] {
+        fs::create_dir(dest.join(folder))?;
+    }
+    for entry in entries() {
+        entry.save(dest)?;
+    }
     let plank = output(&["dconf", "dump", "/net/launchpad/plank/"])
         .ok_or_else(|| io::Error::other("не удалось сохранить настройки Plank через dconf"))?;
     std::fs::write(dest.join("plank.dconf"), plank)?;
-    copy_tree(&home().join(".config/plank"), &dest.join("plank-config"))?;
-    let shell_config = mimshel_core::config::path().unwrap_or_else(|| {
-        mimshel_core::names::dir_in(&home().join(".config")).join("config.toml")
-    });
+    let shell_config = config_path();
+    save_config_path(dest, &shell_config)?;
     if shell_config.try_exists()? {
         std::fs::copy(&shell_config, dest.join("shell-config.toml"))?;
+    } else {
+        // An install-time snapshot can predate the first config file.
+        // Preserve the effective defaults (or the known-good settings) so
+        // the next apply after rollback cannot revive the later choices.
+        let config = crate::config_store::config_store(shell_config).preview();
+        fs::write(dest.join("shell-config.toml"), config.to_toml())?;
     }
-    std::fs::create_dir_all(dest.join("had"))?;
-    // Single files `apply` rewrites: the default programs (it makes our
-    // file manager the one for folders) and the default cursor theme.
-    std::fs::create_dir_all(dest.join("files"))?;
-    for (name, path) in kept_files() {
-        let had = path.try_exists()? && path.is_file();
-        if had {
-            std::fs::copy(&path, dest.join("files").join(name))?;
+    let paths = Paths::new();
+    save_parent(dest, "autostart", &paths.autostart)?;
+    notify::save(dest, &paths)?;
+    let autostart = paths.autostart;
+    let active = shell_enabled(&autostart)?;
+    fs::write(
+        dest.join("had/mimshel.desktop"),
+        if active { "yes" } else { "no" },
+    )?;
+    let plank = autostart.join("plank.desktop");
+    let saved = dest.join("files/plank.desktop");
+    let had = match fs::symlink_metadata(&plank) {
+        Ok(_) => {
+            copy_entry(&plank, &saved)?;
+            true
         }
-        std::fs::write(dest.join("had").join(name), if had { "yes" } else { "no" })?;
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    fs::write(
+        dest.join("had/plank.desktop"),
+        if had { "yes" } else { "no" },
+    )?;
+    let gtk = home().join(".config/gtk-4.0");
+    let had = gtk.try_exists()? || gtk.is_symlink();
+    fs::write(dest.join("had/gtk-4.0"), if had { "yes" } else { "no" })?;
+    Ok(())
+}
+
+fn shell_enabled(autostart: &Path) -> io::Result<bool> {
+    use crate::parts::{DAEMON_AUTOSTART, OLD_DAEMON_AUTOSTART};
+    for name in [DAEMON_AUTOSTART, OLD_DAEMON_AUTOSTART] {
+        let text = match fs::read_to_string(autostart.join(name)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if is_managed(&text) && autostart_enabled(&text) {
+            return Ok(true);
+        }
     }
-    for f in [
-        Paths::new().autostart.join("plank.desktop"),
-        home().join(".config/gtk-4.0"),
-    ] {
-        let had = f.try_exists()? || f.is_symlink();
-        let name = f.file_name().unwrap_or_default();
-        std::fs::write(dest.join("had").join(name), if had { "yes" } else { "no" })?;
+    Ok(false)
+}
+
+fn autostart_enabled(text: &str) -> bool {
+    let entry = mimshel_apps::entry::DesktopEntry::parse(text);
+    !entry.boolean("Hidden")
+        && entry.string("X-GNOME-Autostart-enabled").as_deref() != Some("false")
+}
+
+pub(crate) fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+    let kind = from.symlink_metadata()?.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
+    } else if kind.is_file() {
+        fs::copy(from, to)?;
+    } else {
+        return Err(invalid());
     }
     Ok(())
 }
 
-/// Single files kept in a copy besides the settings trees: (name in the
-/// copy, where the file lives).
-fn kept_files() -> [(&'static str, PathBuf); 4] {
+fn restore_plank_entry(
+    src: &Path,
+    autostart: &Path,
+    dry: bool,
+    step: &impl Fn(&str),
+) -> io::Result<()> {
+    let target = autostart.join("plank.desktop");
+    let saved = src.join("files/plank.desktop");
+    if read(&src.join("had/plank.desktop")).trim() == "no" {
+        step("убрать автозапуск Plank (его не было)");
+        if !dry {
+            remove_file(&target)?;
+        }
+    } else if saved.is_symlink() || saved.try_exists()? {
+        step("вернуть сохранённый автозапуск Plank");
+        if !dry {
+            replace_entry(&saved, &target)?;
+        }
+    } else {
+        step("⚠ Старая копия не содержит файл автозапуска Plank. Проверьте plank.desktop");
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_entry(saved: &Path, path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(invalid)?;
+    fs::create_dir_all(parent)?;
+    let temp = tempfile::tempdir_in(parent)?;
+    let staged = temp.path().join("entry");
+    copy_entry(saved, &staged)?;
+    fs::rename(staged, path)
+}
+
+// Resolve existing ancestors even when the file or an entire settings
+// directory has not been created yet. A dangling ancestor is ambiguous.
+fn resolved_dir(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    for dir in path.ancestors() {
+        match dir.canonicalize() {
+            Ok(mut real) if real.is_dir() => {
+                real.extend(path.strip_prefix(dir).map_err(|_| invalid())?.components());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.is_symlink() => continue,
+            Err(e) => return Err(e),
+            _ => return Err(invalid()),
+        }
+    }
+    Err(invalid())
+}
+
+fn save_parent(root: &Path, name: &str, dir: &Path) -> io::Result<()> {
+    fs::write(
+        root.join("parents").join(name),
+        resolved_dir(dir)?.as_os_str().as_encoded_bytes(),
+    )
+}
+
+fn check_parent(root: &Path, name: &str, dir: &Path) -> io::Result<()> {
+    if read(&root.join("version")) == "3" {
+        let saved = fs::read(root.join("parents").join(name))?;
+        let current = resolved_dir(dir)?;
+        if current.as_os_str().as_encoded_bytes() != saved {
+            return Err(io::Error::other(format!(
+                "Изменился каталог {}. В копии {}, сейчас {}. Откат остановлен",
+                dir.display(),
+                String::from_utf8_lossy(&saved),
+                current.display()
+            )));
+        }
+    } else if dir.ancestors().any(Path::is_symlink) {
+        return Err(io::Error::other(format!(
+            "Старая копия не хранит назначение каталога {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn config_path() -> PathBuf {
+    mimshel_core::config::path()
+        .unwrap_or_else(|| mimshel_core::names::dir_in(&home().join(".config")).join("config.toml"))
+}
+
+fn config_destination(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let link = if path.is_symlink() {
+        fs::read_link(path)?
+    } else {
+        PathBuf::new()
+    };
+    let target = crate::config_store::write_path(&std::path::absolute(path)?)?;
+    let dir = resolved_dir(target.parent().ok_or_else(invalid)?)?;
+    Ok((link, dir.join(target.file_name().ok_or_else(invalid)?)))
+}
+
+fn save_config_path(root: &Path, path: &Path) -> io::Result<()> {
+    save_parent(
+        root,
+        "shell-config",
+        std::path::absolute(path)?.parent().ok_or_else(invalid)?,
+    )?;
+    let (link, target) = config_destination(path)?;
+    fs::write(
+        root.join("config-link"),
+        link.as_os_str().as_encoded_bytes(),
+    )?;
+    fs::write(
+        root.join("config-target"),
+        target.as_os_str().as_encoded_bytes(),
+    )
+}
+
+// Only the live, checked path can become a write destination. The snapshot
+// records the link spelling and final destination solely for comparison.
+fn checked_config_target(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    check_parent(
+        root,
+        "shell-config",
+        std::path::absolute(path)?.parent().ok_or_else(invalid)?,
+    )?;
+    let (link, target) = config_destination(path)?;
+    if read(&root.join("version")) == "3" {
+        let saved = fs::read(root.join("config-target"))?;
+        if link.as_os_str().as_encoded_bytes() != fs::read(root.join("config-link"))?
+            || target.as_os_str().as_encoded_bytes() != saved
+        {
+            return Err(io::Error::other(format!(
+                "Изменилось назначение {}. В копии {}, сейчас {}. Откат остановлен",
+                path.display(),
+                String::from_utf8_lossy(&saved),
+                target.display()
+            )));
+        }
+    } else if !link.as_os_str().is_empty() {
+        return Err(io::Error::other(format!(
+            "Старая копия не хранит назначение ссылки {}",
+            path.display()
+        )));
+    }
+    Ok(target)
+}
+
+// A root link is part of the settings. Keep its exact spelling (including
+// relative and dangling links), independently of any recoverable data.
+struct Entry {
+    name: &'static str,
+    path: PathBuf,
+    tree: bool,
+}
+
+fn trees() -> [Entry; 2] {
+    [
+        Entry {
+            name: "xfconf",
+            path: xfconf_dir(),
+            tree: true,
+        },
+        Entry {
+            name: "plank-config",
+            path: home().join(".config/plank"),
+            tree: true,
+        },
+    ]
+}
+
+fn kept_files() -> [Entry; 4] {
     [
         ("shortcut-keys", crate::shortcuts::path()),
         ("window-keys", crate::window_keys::marker()),
@@ -254,24 +560,272 @@ fn kept_files() -> [(&'static str, PathBuf); 4] {
             home().join(".local/share/icons/default/index.theme"),
         ),
     ]
+    .map(|(name, path)| Entry {
+        name,
+        path,
+        tree: false,
+    })
+}
+
+fn entries() -> impl Iterator<Item = Entry> {
+    trees().into_iter().chain(kept_files())
+}
+
+impl Entry {
+    fn data(&self, root: &Path) -> PathBuf {
+        if self.tree {
+            root.join(self.name)
+        } else {
+            root.join("files").join(self.name)
+        }
+    }
+
+    fn save(&self, root: &Path) -> io::Result<()> {
+        save_parent(root, self.name, self.path.parent().ok_or_else(invalid)?)?;
+        let marker = root.join("had").join(self.name);
+        let kind = match self.path.symlink_metadata() {
+            Ok(m) => m.file_type(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return fs::write(marker, "no"),
+            Err(e) => return Err(e),
+        };
+        let source = if kind.is_symlink() {
+            copy_entry(&self.path, &root.join("links").join(self.name))?;
+            let resolved = match self.path.canonicalize() {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return fs::write(marker, "dangling");
+                }
+                Err(e) => return Err(e),
+            };
+            fs::write(
+                root.join("resolved").join(self.name),
+                resolved.as_os_str().as_encoded_bytes(),
+            )?;
+            resolved
+        } else {
+            self.path.clone()
+        };
+        let meta = source.symlink_metadata()?;
+        if self.tree && meta.is_dir() {
+            // Do not recurse into the backup currently being built.
+            let canonical = source.canonicalize()?;
+            if root.canonicalize()?.starts_with(&canonical)
+                || self
+                    .path
+                    .parent()
+                    .ok_or_else(invalid)?
+                    .canonicalize()?
+                    .starts_with(&canonical)
+            {
+                return Err(invalid());
+            }
+            copy_tree(&source, &self.data(root))?;
+        } else if !self.tree && meta.is_file() {
+            copy_entry(&source, &self.data(root))?;
+        } else {
+            return Err(io::Error::other(format!(
+                "Неожиданный тип настроек {}",
+                self.path.display()
+            )));
+        }
+        fs::write(marker, if kind.is_symlink() { "link" } else { "yes" })
+    }
+
+    fn validate(&self, src: &Path) -> io::Result<()> {
+        let mark = fs::read_to_string(src.join("had").join(self.name))?;
+        match mark.as_str() {
+            "no" => return Ok(()),
+            "link" | "dangling" => {
+                fs::read_link(src.join("links").join(self.name))?;
+                if mark == "dangling" {
+                    return Ok(());
+                }
+                if !src
+                    .join("resolved")
+                    .join(self.name)
+                    .symlink_metadata()?
+                    .is_file()
+                {
+                    return Err(invalid());
+                }
+            }
+            "yes" => {}
+            _ => return Err(invalid()),
+        }
+        let m = self.data(src).symlink_metadata()?;
+        if (self.tree && m.is_dir()) || (!self.tree && m.is_file()) {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+
+    fn preflight(&self, src: &Path) -> io::Result<()> {
+        check_parent(src, self.name, self.path.parent().ok_or_else(invalid)?)?;
+        if !matches!(read(&src.join("version")).as_str(), "2" | "3")
+            && self.path.is_symlink()
+            && (self.tree || src.join("had").join(self.name).try_exists()?)
+        {
+            return Err(io::Error::other(format!(
+                "Старая копия не хранит назначение ссылки {}. Проверьте её перед откатом",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn restore(&self, src: &Path, dry: bool, step: &impl Fn(&str)) -> io::Result<()> {
+        self.preflight(src)?;
+        let data = self.data(src);
+        let path = &self.path;
+        if self.tree {
+            // Previous releases used fixed scratch names. A sibling may be
+            // the user's only remaining copy. List it, never remove it.
+            let name = path.file_name().ok_or_else(invalid)?.to_string_lossy();
+            for tag in ["new", "old"] {
+                let sibling = path.with_file_name(format!(".{name}.mimshel-{tag}"));
+                if sibling.is_symlink() || sibling.try_exists()? {
+                    step(&format!(
+                        "⚠ Сохранён соседний путь {}. Проверьте его вручную",
+                        sibling.display()
+                    ));
+                }
+            }
+        }
+        let marker = src.join("had").join(self.name);
+        let mark = match fs::read_to_string(marker) {
+            Ok(mark) => mark,
+            // Older backups kept the trees without availability markers.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.tree => {
+                if data.is_dir() {
+                    "yes".into()
+                } else {
+                    "no".into()
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let restore_data = |dst: &Path| {
+            if !self.tree {
+                replace_entry(&data, dst)
+            } else {
+                replace_tree(&data, dst)
+            }
+        };
+        match mark.trim() {
+            "yes" => {
+                step(&format!("вернуть {}", path.display()));
+                if !dry {
+                    restore_data(path)?;
+                }
+            }
+            "link" | "dangling" => {
+                let link = src.join("links").join(self.name);
+                let target = fs::read_link(&link)?;
+                step(&format!(
+                    "вернуть ссылку {} → {}",
+                    path.display(),
+                    target.display()
+                ));
+                // Never use a saved absolute path as a write destination.
+                // Restore contents only through a still matching live link.
+                if mark == "link"
+                    && fs::read_link(path).ok().as_ref() == Some(&target)
+                    && let Ok(current) = path.canonicalize()
+                    && current.as_os_str().as_encoded_bytes()
+                        == fs::read(src.join("resolved").join(self.name))?
+                {
+                    if !dry {
+                        restore_data(&current)?;
+                    }
+                } else if !dry {
+                    if self.tree && path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                        replace_tree(&link, path)?;
+                    } else {
+                        replace_entry(&link, path)?;
+                    }
+                }
+            }
+            "no" if self.name == "xfconf" => {
+                // A new profile can contain files created by other applications.
+                if path.is_dir() {
+                    step("В копии нет каталога Xfce. Позже созданные файлы останутся на месте");
+                }
+            }
+            "no" if path.is_symlink() || path.try_exists()? => {
+                step(&format!("убрать {} (его не было)", path.display()));
+                if !dry {
+                    if self.tree {
+                        remove_tree(path)?;
+                    } else {
+                        remove_file(path)?;
+                    }
+                }
+            }
+            "no" => {}
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    }
 }
 
 /// Копия по началу имени (`None` — самая первая).
 pub fn find(prefix: Option<&str>) -> Option<PathBuf> {
-    let all = list();
-    match prefix {
-        None => all.into_iter().next(),
-        Some(p) => all.into_iter().find(|b| {
-            b.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with(p))
-        }),
-    }
+    select(prefix).ok()
+}
+
+pub fn select(prefix: Option<&str>) -> io::Result<PathBuf> {
+    let path = candidates(&backup_dir())?
+        .into_iter()
+        .find(|b| {
+            prefix.is_none_or(|p| {
+                b.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(p))
+            })
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Нет такой копии. Список: mimshel backups",
+            )
+        })?;
+    validate(&path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "Копия {} недоступна ({e}). Выберите исправную копию по имени из mimshel backups",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(path)
 }
 
 /// Вернуть настройки из копии `src`. `dry` — только рассказать, что будет
 /// сделано. Перед откатом сохраняется копия «before-restore».
 pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
-    validate(src)?;
+    if dry {
+        return mimshel_core::names::preview(|| restore_inner(src, true));
+    }
+    restore_inner(src, false)
+}
+
+fn restore_inner(src: &Path, dry: bool) -> io::Result<()> {
+    validate_layout(src)?;
+    let saved_config = saved_config(src)?;
+    let paths = Paths::new();
+    check_parent(src, "autostart", &paths.autostart)?;
+    if saved_config.is_some() {
+        checked_config_target(src, &config_path())?;
+    }
+    let [xfconf, plank_dir] = trees();
+    let files = kept_files();
+    // Old snapshots followed root symlinks. Check for ambiguity before
+    // saving a new backup, changing shortcuts or stopping the desktop.
+    for entry in [&xfconf, &plank_dir].into_iter().chain(&files) {
+        entry.preflight(src)?;
+    }
     let step = |what: &str| println!("{}{what}", if dry { "  будет: " } else { "▶ " });
     let name = src.file_name().unwrap_or_default().to_string_lossy();
     step(&format!(
@@ -280,18 +834,21 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
     if !dry {
         make("before-restore")?;
     }
+    // Both the ownership marker and the preferred shortcuts must still
+    // describe the *current* profile while clearing its window bindings.
+    if crate::window_keys::active() {
+        step("убрать текущие сочетания Mimshel для размещения окон");
+        if !dry {
+            crate::window_keys::set(false).map_err(io::Error::other)?;
+        }
+    }
     step("остановить панель Xfce, Plank и xfconfd");
     if !dry {
         run(&["xfce4-panel", "--quit"]);
         kill("plank");
         kill("xfconfd");
     }
-    if src.join("xfconf").is_dir() {
-        step("вернуть настройки Xfce (xfconf)");
-        if !dry {
-            replace_tree(&src.join("xfconf"), &xfconf_dir())?;
-        }
-    }
+    xfconf.restore(src, dry, &step)?;
     step("вернуть настройки Plank (dconf и значки)");
     if !dry {
         let dump = fs::read_to_string(src.join("plank.dconf"))?;
@@ -301,43 +858,12 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
         if !dump.trim().is_empty() {
             load_dconf(&dump)?;
         }
-        let plank = home().join(".config/plank");
-        if src.join("plank-config").is_dir() {
-            replace_tree(&src.join("plank-config"), &plank)?;
-        } else {
-            remove_tree(&plank)?;
-        }
     }
-    // Copies made before these files were kept have no mark for them: then
-    // they are left as they are.
-    for (name, path) in kept_files() {
-        match read(&src.join("had").join(name)).trim() {
-            "yes" => {
-                step(&format!("вернуть {}", path.display()));
-                if !dry {
-                    if let Some(dir) = path.parent() {
-                        std::fs::create_dir_all(dir)?;
-                    }
-                    std::fs::copy(src.join("files").join(name), &path)?;
-                }
-            }
-            "no" if path.is_file() => {
-                step(&format!("убрать {} (его не было)", path.display()));
-                if !dry {
-                    remove_file(&path)?;
-                }
-            }
-            _ => {}
-        }
+    plank_dir.restore(src, dry, &step)?;
+    for entry in files {
+        entry.restore(src, dry, &step)?;
     }
-    let had = |name: &str| read(&src.join("had").join(name)).trim() != "no";
-    let paths = Paths::new();
-    if !had("plank.desktop") {
-        step("убрать автозапуск Plank (его не было)");
-        if !dry {
-            remove_file(&paths.autostart.join("plank.desktop"))?;
-        }
-    }
+    check_parent(src, "autostart", &paths.autostart)?;
     // Не удаляем ~/.config/gtk-4.0: пользователь мог создать в ней файлы
     // после резервной копии. Убираем только подтверждённые ссылки Shell.
     for link in crate::gtk_links::owned_links() {
@@ -353,19 +879,20 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
         }
     }
     for f in managed(&[&paths.applications, &paths.autostart]) {
+        if f == paths.autostart.join(notify::NAME) {
+            continue;
+        }
         step(&format!("удалить созданный ярлык {}", f.display()));
         if !dry {
             remove_file(&f)?;
         }
     }
-    if let Ok(text) = std::fs::read_to_string(src.join("shell-config.toml")) {
+    if let Some(text) = &saved_config {
         step("вернуть файл настроек Mimshel");
         if !dry {
             // The file every command reads (MIMSHEL_CONFIG, XDG_CONFIG_HOME).
-            let path = mimshel_core::config::path().unwrap_or_else(|| {
-                mimshel_core::names::dir_in(&home().join(".config")).join("config.toml")
-            });
-            crate::sys::write_if_changed(&path, &text)?;
+            crate::config_store::config_store(config_path())
+                .restore(text, |path| checked_config_target(src, path))?;
         }
     }
     step("остановить xss-lock и службу Mimshel, вернуть xfce4-notifyd и заставку Xfce");
@@ -387,12 +914,6 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
         }
         spawn(&["xfce4-screensaver"]);
     }
-    if crate::window_keys::active() {
-        step("убрать добавленные Mimshel сочетания для размещения окон");
-        if !dry {
-            crate::window_keys::set(false).map_err(std::io::Error::other)?;
-        }
-    }
     // Свои сочетания: Mimshel, прежний macos-look или rofi, поставленный нами.
     let ours = [
         paths.shell_bin.display().to_string(),
@@ -403,6 +924,11 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
     for key in SHORTCUTS
         .iter()
         .map(|s| crate::shortcuts::preferred(s.keys))
+        .chain(
+            crate::shortcuts::CAPTURE_KEYS
+                .iter()
+                .map(|(key, _, _)| crate::shortcuts::preferred(key)),
+        )
     {
         let prop = format!("/commands/custom/{key}");
         if xget("xfce4-keyboard-shortcuts", &prop)
@@ -448,7 +974,9 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
     // Everything of ours was just removed, so such a copy is finished by
     // applying its own settings again: the autostart, the launchers and the
     // lock come back. Left as it was, the next login showed bare windows.
-    let with_shell = restored_config(src).filter(Config::shell_needed);
+    // Older backups only carried the configuration. New ones distinguish
+    // a pending --no-apply choice from an actually installed autostart.
+    let with_shell = restored_config(src, saved_config.as_deref());
     match &with_shell {
         Some(_) => step(
             "перезапустить настройки и окна Xfce; копия снята с включённым Mimshel — \
@@ -456,33 +984,52 @@ pub fn restore(src: &Path, dry: bool) -> std::io::Result<()> {
         ),
         None => step("перезапустить настройки, окна, рабочий стол и панель Xfce"),
     }
+    check_parent(src, "autostart", &paths.autostart)?;
+    restore_plank_entry(src, &paths.autostart, dry, &step)?;
+    let apply_notify = notify::restore(src, &paths, dry, &step)?;
+    let mut reapplied = Ok(());
     if !dry {
         spawn(&["xfsettingsd", "--replace"]);
         spawn(&["xfwm4", "--replace"]);
         match &with_shell {
             Some(config) => {
-                crate::parts::apply(config, &[]).map_err(|e| {
+                // Plank's settings, launchers and autostart are already
+                // restored. Rebuilding the dock would replace all three.
+                let parts: Vec<_> = crate::parts::APPLY_PARTS
+                    .iter()
+                    .copied()
+                    .filter(|&part| part != "dock" && (apply_notify || part != "notify"))
+                    .collect();
+                reapplied = crate::parts::apply(config, &parts).map_err(|e| {
                     io::Error::other(format!(
                         "Настройки из копии применены не полностью. Повторите mimshel apply. {e}"
                     ))
-                })?;
+                });
             }
             None => {
                 spawn(&["xfdesktop", "--reload"]);
                 spawn(&["xfce4-panel"]);
-                if paths.autostart.join("plank.desktop").exists() && !running("plank") {
-                    spawn(&["plank"]);
-                }
             }
         }
+        let plank = paths.autostart.join("plank.desktop");
+        if with_shell.as_ref().is_none_or(|config| !config.dock)
+            && plank.try_exists()?
+            && autostart_enabled(&fs::read_to_string(plank)?)
+            && !running("plank")
+        {
+            if crate::sys::which("plank").is_none() {
+                return reapplied.and(Err(io::Error::other("Plank не установлен")));
+            }
+            spawn(&["plank"]);
+        }
     }
-    Ok(())
+    reapplied
 }
 
-/// The Mimshel settings saved in the copy `src`, if it has any.
-fn restored_config(src: &Path) -> Option<Config> {
-    let text = std::fs::read_to_string(src.join("shell-config.toml")).ok()?;
-    Some(Config::from_toml(&text))
+fn restored_config(src: &Path, text: Option<&str>) -> Option<Config> {
+    text.map(Config::from_toml).filter(|config| {
+        config.shell_needed() && read(&src.join("had/mimshel.desktop")).trim() != "no"
+    })
 }
 
 /// Свои ярлыки (с пометкой Mimshel или прежней macos-look) в этих папках.
@@ -543,36 +1090,36 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// All or nothing: the copy is built next to `dst` first, then swapped in by
 /// renames on the same file system. If copying fails, `dst` is untouched; if
 /// the swap fails, the old `dst` is put back.
-fn replace_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if !src.is_dir() {
-        return remove_tree(dst);
+fn replace_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let parent = dst.parent().ok_or_else(invalid)?;
+    fs::create_dir_all(parent)?;
+    let temp = tempfile::tempdir_in(parent)?;
+    let new = temp.path().join("new");
+    let old = temp.path().join("old");
+    match src.symlink_metadata() {
+        Ok(m) if m.is_symlink() => copy_entry(src, &new)?,
+        Ok(m) if m.is_dir() => copy_tree(src, &new)?,
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return remove_tree(dst),
+        Err(e) => return Err(e),
     }
-    let sibling = |tag: &str| {
-        let name = dst.file_name().unwrap_or_default().to_string_lossy();
-        dst.with_file_name(format!(".{name}.mimshel-{tag}"))
+    let moved = match fs::rename(dst, &old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
     };
-    let (new, old) = (sibling("new"), sibling("old"));
-    // Leftovers of an interrupted earlier run.
-    remove_tree(&new)?;
-    remove_tree(&old)?;
-    if let Err(e) = copy_tree(src, &new) {
-        let _ = remove_tree(&new);
-        return Err(e);
-    }
-    let had_dst = dst.symlink_metadata().is_ok();
-    if had_dst && let Err(e) = std::fs::rename(dst, &old) {
-        let _ = remove_tree(&new);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&new, dst) {
-        if had_dst {
-            let _ = std::fs::rename(&old, dst);
+    if let Err(e) = fs::rename(&new, dst) {
+        if moved && let Err(rollback) = fs::rename(&old, dst) {
+            // Even a failed rollback must not discard the only live copy.
+            let _ = temp.keep();
+            return Err(io::Error::other(format!(
+                "Не удалось восстановить {} ({e}, {rollback}). Прежние данные в {}",
+                dst.display(),
+                old.display()
+            )));
         }
-        let _ = remove_tree(&new);
         return Err(e);
     }
-    // The new settings are in place; a leftover old copy is harmless.
-    let _ = remove_tree(&old);
     Ok(())
 }
 
@@ -611,12 +1158,28 @@ mod tests {
         let sample = |d: &Path| -> io::Result<()> {
             fs::create_dir_all(d.join("had"))?;
             fs::create_dir_all(d.join("files"))?;
+            fs::create_dir(d.join("notify"))?;
+            fs::write(d.join("notify/absent"), "")?;
+            fs::create_dir(d.join("parents"))?;
+            for name in entries()
+                .map(|e| e.name)
+                .chain(["autostart", "shell-config"])
+            {
+                save_parent(d, name, root)?;
+            }
+            fs::write(d.join("config-target"), "/config.toml")?;
+            fs::write(d.join("config-link"), "")?;
             fs::write(d.join("plank.dconf"), "")?;
+            fs::write(d.join("shell-config.toml"), "")?;
             for key in [
                 "gtk-4.0",
                 "plank.desktop",
                 "mimeapps.list",
                 "cursor-index.theme",
+                "shortcut-keys",
+                "window-keys",
+                "xfconf",
+                "plank-config",
             ] {
                 fs::write(d.join("had").join(key), "no")?;
             }
@@ -639,8 +1202,15 @@ mod tests {
         assert_eq!(list_in(root), [b]);
         let old = root.join("1-old");
         sample(&old).unwrap();
+        for key in ["shortcut-keys", "window-keys", "xfconf", "plank-config"] {
+            fs::remove_file(old.join("had").join(key)).unwrap();
+        }
+        assert!(validate(&old).is_ok());
+        fs::write(old.join("version"), "1").unwrap();
+        fs::write(old.join("sha256"), digest(&old).unwrap()).unwrap();
         assert!(validate(&old).is_ok());
         fs::write(old.join("had/mimeapps.list"), "yes").unwrap();
+        fs::write(old.join("sha256"), digest(&old).unwrap()).unwrap();
         assert!(validate(&old).is_err());
     }
 
@@ -649,15 +1219,13 @@ mod tests {
         let t = Temp(std::env::temp_dir().join(format!("shell-backup-cfg-{}", std::process::id())));
         std::fs::create_dir_all(&t.0).unwrap();
         // No settings in the copy (the first one, plain Xfce).
-        assert!(restored_config(&t.0).is_none());
-        std::fs::write(t.0.join("shell-config.toml"), "[parts]\ndock = \"plank\"\n").unwrap();
-        assert!(!restored_config(&t.0).unwrap().shell_needed());
-        std::fs::write(
-            t.0.join("shell-config.toml"),
-            "[parts]\ndock = \"mimshel\"\n",
-        )
-        .unwrap();
-        assert!(restored_config(&t.0).unwrap().shell_needed());
+        assert!(restored_config(&t.0, None).is_none());
+        assert!(restored_config(&t.0, Some("[parts]\ndock = \"plank\"\n")).is_none());
+        let on = Some("[parts]\ndock = \"mimshel\"\n");
+        assert!(restored_config(&t.0, on).is_some());
+        fs::create_dir_all(t.0.join("had")).unwrap();
+        fs::write(t.0.join("had/mimshel.desktop"), "no").unwrap();
+        assert!(restored_config(&t.0, on).is_none());
     }
 
     #[test]
@@ -733,8 +1301,8 @@ mod tests {
         std::fs::create_dir_all(t.0.join(".dst.mimshel-new/junk")).unwrap();
         std::fs::create_dir_all(t.0.join(".dst.mimshel-old")).unwrap();
         replace_tree(&src, &dst).unwrap();
-        assert!(!t.0.join(".dst.mimshel-new").exists());
-        assert!(!t.0.join(".dst.mimshel-old").exists());
+        assert!(t.0.join(".dst.mimshel-new/junk").exists());
+        assert!(t.0.join(".dst.mimshel-old").exists());
         // No src — dst is removed, as before.
         replace_tree(&t.0.join("нет"), &dst).unwrap();
         assert!(!dst.exists());

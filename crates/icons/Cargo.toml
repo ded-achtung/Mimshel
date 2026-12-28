@@ -8,6 +8,7 @@ license.workspace = true
 resvg = "0.48.1"
 mimshel-render = { path = "../render" }
 zune-jpeg = "0.5"
+image-webp = "0.2"
 tiny-skia = "0.12.0"
 
 [lints]

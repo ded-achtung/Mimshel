@@ -1,370 +1,384 @@
-//! Окно «Обои» (правый щелчок по столу → «Изменить обои…»): обои плитками с
-//! миниатюрами, как в настройках Mac. Щелчок по плитке сразу ставит обои,
-//! выбранные обведены; последняя плитка — «Выбрать картинку…» (свой файл).
-//! Esc или щелчок мимо окна — закрыть.
-
-use mimshel_core::input::Key;
+//! Monitor-local wallpaper popover. Geometry is shared by drawing, hit
+//! testing and keyboard traversal, including both optional local files.
+use mimshel_core::{
+    i18n::{Language, t},
+    input::Key,
+    theme::current as theme,
+    wallpaper,
+};
 use mimshel_render::Canvas;
 use mimshel_text::{Fonts, Style};
-use mimshel_widgets::shape::{paint, rounded};
-use tiny_skia::{FillRule, FilterQuality, Paint, Pattern, Pixmap, SpreadMode, Stroke, Transform};
-
-/// Миниатюра (в точках).
-pub const THUMB_W: f32 = 200.0;
-pub const THUMB_H: f32 = 125.0;
-/// Плиток в ряду.
-const COLUMNS: usize = 3;
-const PAD: f32 = 20.0;
-const GAP: f32 = 18.0;
-/// Высота заголовка «Обои».
-const TITLE_H: f32 = 44.0;
-/// Подпись под миниатюрой.
-const CAPTION_H: f32 = 30.0;
-const RADIUS: f32 = 14.0;
-const THUMB_RADIUS: f32 = 8.0;
-
-const BACKGROUND: [u8; 4] = [0x1e, 0x1e, 0x1e, 0xf0];
-const BORDER: [u8; 4] = [0xff, 0xff, 0xff, 0x1f];
-const SELECTED: [u8; 4] = [0x0a, 0x84, 0xff, 0xff];
-const HOVER: [u8; 4] = [0xff, 0xff, 0xff, 0x60];
-/// Пустая плитка (ещё нет миниатюры) и плитка «Выбрать картинку…».
-const EMPTY: [u8; 4] = [0xff, 0xff, 0xff, 0x14];
-const PLUS: [u8; 4] = [0xd0, 0xd0, 0xd0, 0xff];
-
-const TITLE: Style = Style {
-    size: 17.0,
-    color: [0xf2, 0xf2, 0xf2, 0xff],
-    weight: 600,
+use mimshel_widgets::{
+    shape::{paint, rounded},
+    wallpapers::{Card, Rect},
 };
-const CAPTION: Style = Style {
-    size: 14.0,
-    color: [0xd8, 0xd8, 0xd8, 0xff],
-    weight: 400,
-};
+use std::collections::HashMap;
+use tiny_skia::{FillRule, Pixmap, Stroke, Transform};
 
-/// Плитка окна.
-#[derive(Debug, Clone, PartialEq)]
+pub const THUMB_W: f32 = 200.;
+pub const THUMB_H: f32 = 125.;
+const PAD: f32 = 20.;
+const GAP: f32 = 15.;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tile {
-    /// Обои: значение настройки `look.wallpaper` (имя своих или путь к
-    /// картинке) и подпись.
-    Wallpaper { value: String, label: String },
-    /// «Выбрать картинку…».
-    Pick,
+    Wallpaper(usize),
+    Photo,
+    Movie,
+    Catalog,
+    Toggle,
+    Settings,
+    Close,
 }
 
-/// Что сделать после события.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PickerResult {
     Nothing,
     Redraw,
-    /// Поставить обои с этим значением настройки.
     Apply(String),
-    /// Выбрать свою картинку (окно выбора файла).
-    PickFile,
+    PickFile(bool),
+    Catalog,
+    Toggle,
+    Settings,
     Close,
 }
 
 pub struct WallpaperPicker {
-    pub language: mimshel_core::i18n::Language,
-    tiles: Vec<Tile>,
-    /// Миниатюры (в пикселях экрана) по значению настройки.
-    thumbs: Vec<(String, Pixmap)>,
-    /// Нынешние обои (значение настройки).
+    lang: Language,
+    values: Vec<String>,
     current: String,
-    hover: Option<usize>,
+    play: bool,
+    external: bool,
+    thumbs: HashMap<String, Pixmap>,
+    hover: Option<Tile>,
+    focus: Option<Tile>,
+    width: f32,
+    height: f32,
 }
 
 impl WallpaperPicker {
-    /// `builtin` — свои обои: (имя, подпись); `current` — нынешние. Если они —
-    /// своя картинка, у неё отдельная плитка.
-    pub fn new(builtin: &[(&str, &str)], current: &str) -> WallpaperPicker {
-        let mut tiles: Vec<Tile> = builtin
-            .iter()
-            .map(|(value, label)| Tile::Wallpaper {
-                value: (*value).to_string(),
-                label: (*label).to_string(),
-            })
-            .collect();
-        if !current.is_empty() && !builtin.iter().any(|(v, _)| *v == current) {
-            tiles.push(Tile::Wallpaper {
-                value: current.to_string(),
-                label: "Своя картинка".into(),
-            });
-        }
-        tiles.push(Tile::Pick);
-        WallpaperPicker {
-            language: mimshel_core::i18n::Language::Ru,
-            tiles,
-            thumbs: Vec::new(),
-            current: current.to_string(),
+    pub fn new(
+        lang: Language,
+        values: Vec<String>,
+        current: &str,
+        play: bool,
+        external: bool,
+        available: (u32, u32),
+    ) -> Self {
+        let width = (available.0.saturating_sub(24) as f32).clamp(340., 666.);
+        let height = ((width - 2. * PAD - 2. * GAP) / 3. * 1.2 + 236.)
+            .min(available.1.saturating_sub(22) as f32)
+            .max(344.);
+        Self {
+            lang,
+            values: if values.is_empty() {
+                wallpaper::gallery(current, "", "")
+            } else {
+                values
+            },
+            current: current.into(),
+            play,
+            external,
+            thumbs: HashMap::new(),
             hover: None,
+            focus: None,
+            width: width.floor(),
+            height: height.floor(),
         }
     }
 
-    pub fn set_language(&mut self, lang: mimshel_core::i18n::Language) {
-        self.language = lang;
+    pub fn set_current(&mut self, value: &str, play: bool, external: bool) {
+        self.current = value.to_owned();
+        self.play = play;
+        self.external = external;
+        if self.focus == Some(Tile::Toggle) && !self.toggle_visible() {
+            self.focus = None;
+        }
     }
-
-    pub fn tiles(&self) -> &[Tile] {
-        &self.tiles
-    }
-
-    /// Значения обоев, которым нужны миниатюры.
     pub fn values(&self) -> Vec<String> {
-        self.tiles
-            .iter()
-            .filter_map(|t| match t {
-                Tile::Wallpaper { value, .. } => Some(value.clone()),
-                Tile::Pick => None,
-            })
-            .collect()
+        self.values.clone()
     }
-
-    /// Миниатюра готова.
     pub fn set_thumb(&mut self, value: String, image: Pixmap) {
-        self.thumbs.retain(|(v, _)| *v != value);
-        self.thumbs.push((value, image));
+        if self.values.contains(&value) {
+            self.thumbs.insert(value, image);
+        }
     }
-
-    /// Обои поставлены (выделение — на них).
-    pub fn set_current(&mut self, value: &str) {
-        self.current = value.to_string();
-    }
-
-    /// Размер окна в точках.
     pub fn size(&self) -> (u32, u32) {
-        let rows = self.tiles.len().div_ceil(COLUMNS);
-        let cols = self.tiles.len().min(COLUMNS) as f32;
-        let w = 2.0 * PAD + cols * THUMB_W + (cols - 1.0) * GAP;
-        let h = TITLE_H + rows as f32 * (THUMB_H + CAPTION_H) + (rows as f32 - 1.0) * GAP + PAD;
-        (w.ceil() as u32, h.ceil() as u32)
+        (self.width as u32, self.height as u32)
     }
-
-    /// Левый верхний угол миниатюры плитки `i`.
-    fn tile_pos(i: usize) -> (f32, f32) {
-        let (col, row) = ((i % COLUMNS) as f32, (i / COLUMNS) as f32);
-        (
-            PAD + col * (THUMB_W + GAP),
-            TITLE_H + row * (THUMB_H + CAPTION_H + GAP),
-        )
+    fn toggle_visible(&self) -> bool {
+        !self.external && wallpaper::live(&self.current)
     }
-
-    /// Плитка под точкой (миниатюра или подпись под ней).
-    fn tile_at(&self, x: f32, y: f32) -> Option<usize> {
-        (0..self.tiles.len()).find(|&i| {
-            let (tx, ty) = Self::tile_pos(i);
-            x >= tx && x < tx + THUMB_W && y >= ty && y < ty + THUMB_H + CAPTION_H
-        })
+    fn split(&self) -> usize {
+        self.values
+            .iter()
+            .take_while(|v| wallpaper::live(v))
+            .count()
     }
-
+    fn row_height(&self) -> f32 {
+        (self.height - 106.) * 0.5
+    }
+    fn layout(&self) -> Vec<(Tile, Rect)> {
+        let mut tiles = Vec::new();
+        let split = self.split();
+        let (w, h) = (self.width, self.height);
+        for (row, start, end, add) in [
+            (0, 0, split, Tile::Movie),
+            (1, split, self.values.len(), Tile::Photo),
+        ] {
+            let y = 53. + row as f32 * self.row_height();
+            let tw = (w - PAD * 2. + GAP) / (end - start).max(1) as f32 - GAP;
+            let th = (self.row_height() - 65.).min(tw * 0.65);
+            for i in start..end {
+                let x = PAD + (i - start) as f32 * (tw + GAP);
+                tiles.push((Tile::Wallpaper(i), (x, y + 34., tw, th + 25.)));
+            }
+            if row == 0 {
+                tiles.push((Tile::Catalog, (w - PAD - 186., y, 90., 24.)));
+            }
+            tiles.push((add, (w - PAD - 88., y, 88., 24.)));
+        }
+        tiles.push((
+            Tile::Settings,
+            (PAD, h - 43., (w - 2. * PAD - 118.).min(196.), 29.),
+        ));
+        if self.toggle_visible() {
+            tiles.push((Tile::Toggle, (w - PAD - 112., h - 43., 112., 29.)));
+        }
+        tiles.push((Tile::Close, (w - PAD - 27., 12., 27., 27.)));
+        tiles
+    }
+    fn hit(&self, x: f32, y: f32) -> Option<Tile> {
+        self.layout()
+            .into_iter()
+            .find(|(_, (a, b, w, h))| x >= *a && y >= *b && x < a + w && y < b + h)
+            .map(|p| p.0)
+    }
     pub fn motion(&mut self, x: f32, y: f32) -> bool {
-        let hover = self.tile_at(x, y);
-        let changed = hover != self.hover;
-        self.hover = hover;
+        let next = self.hit(x, y);
+        let changed = next != self.hover || self.focus.is_some();
+        self.hover = next;
+        self.focus = None;
         changed
     }
-
-    pub fn click(&self, x: f32, y: f32) -> PickerResult {
-        let (w, h) = self.size();
-        if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
-            return PickerResult::Close;
-        }
-        match self.tile_at(x, y).map(|i| &self.tiles[i]) {
-            Some(Tile::Wallpaper { value, .. }) if *value != self.current => {
-                PickerResult::Apply(value.clone())
-            }
-            Some(Tile::Pick) => PickerResult::PickFile,
-            _ => PickerResult::Nothing,
+    fn action(&self, tile: Option<Tile>) -> PickerResult {
+        match tile {
+            Some(Tile::Wallpaper(i)) => PickerResult::Apply(self.values[i].clone()),
+            Some(Tile::Movie) => PickerResult::PickFile(true),
+            Some(Tile::Photo) => PickerResult::PickFile(false),
+            Some(Tile::Catalog) => PickerResult::Catalog,
+            Some(Tile::Toggle) => PickerResult::Toggle,
+            Some(Tile::Settings) => PickerResult::Settings,
+            Some(Tile::Close) => PickerResult::Close,
+            None => PickerResult::Nothing,
         }
     }
-
-    pub fn key(&self, key: Key) -> PickerResult {
-        match key {
-            Key::Escape => PickerResult::Close,
-            _ => PickerResult::Nothing,
+    pub fn click(&self, x: f32, y: f32) -> PickerResult {
+        if x < 0. || y < 0. || x >= self.width || y >= self.height {
+            return PickerResult::Close;
         }
+        self.action(self.hit(x, y))
+    }
+    pub fn key(&mut self, key: Key) -> PickerResult {
+        let tiles = self.layout();
+        let current = self
+            .values
+            .iter()
+            .position(|v| v == &self.current)
+            .unwrap_or_default();
+        let selected = self
+            .focus
+            .or(self.hover)
+            .unwrap_or(Tile::Wallpaper(current));
+        let index = tiles
+            .iter()
+            .position(|p| p.0 == selected)
+            .unwrap_or_default();
+        let split = self.split();
+        let n = self.values.len();
+        let next = match key {
+            Key::Escape => return PickerResult::Close,
+            Key::Return | Key::Char(' ') => return self.action(Some(selected)),
+            Key::Tab => tiles[(index + 1) % tiles.len()].0,
+            Key::Home => Tile::Wallpaper(0),
+            Key::End => Tile::Wallpaper(n - 1),
+            Key::Right | Key::Left | Key::Up | Key::Down => {
+                let i = if let Tile::Wallpaper(i) = selected {
+                    i
+                } else {
+                    current
+                };
+                Tile::Wallpaper(match key {
+                    Key::Left => (i + n - 1) % n,
+                    Key::Right => (i + 1) % n,
+                    _ if split == 0 || split == n => i,
+                    _ if i < split => (i + split).min(n - 1),
+                    _ => (i - split).min(split - 1),
+                })
+            }
+            _ => return PickerResult::Nothing,
+        };
+        self.focus = Some(next);
+        self.hover = None;
+        PickerResult::Redraw
     }
 
     pub fn render(&self, fonts: &mut Fonts) -> Canvas {
         let (w, h) = self.size();
-        let mut pm = Canvas::new(w, h).expect("размер не нулевой");
-        let (wf, hf) = (w as f32, h as f32);
+        let mut pm = Canvas::new(w, h).expect("positive popover size");
+        let (w, h) = (self.width, self.height);
+        let th = theme();
         let id = Transform::identity();
-        if let Some(r) = rounded(0.0, 0.0, wf, hf, RADIUS) {
-            pm.fill_path(&r, &paint(BACKGROUND), FillRule::Winding, id, None);
-        }
-        if let Some(r) = rounded(0.5, 0.5, wf - 1.0, hf - 1.0, RADIUS - 0.5) {
-            let stroke = Stroke {
-                width: 1.0,
-                ..Stroke::default()
-            };
-            pm.stroke_path(&r, &paint(BORDER), &stroke, id, None);
-        }
-        let ty = ((TITLE_H - TITLE.line_height()) / 2.0).round();
-        fonts.draw(
-            &mut pm,
-            mimshel_core::i18n::t(self.language, "wallpaper.title"),
-            &TITLE,
-            PAD,
-            ty,
-            None,
-        );
-
-        for (i, tile) in self.tiles.iter().enumerate() {
-            let (x, y) = Self::tile_pos(i);
-            let selected = matches!(tile, Tile::Wallpaper { value, .. } if *value == self.current);
-            // Обводка: выбранные — синяя, под указателем — светлая.
-            let ring = if selected {
-                Some(SELECTED)
-            } else if self.hover == Some(i) {
-                Some(HOVER)
-            } else {
-                None
-            };
-            if let Some(c) = ring
-                && let Some(r) = rounded(x - 3.0, y - 3.0, THUMB_W + 6.0, THUMB_H + 6.0, 10.0)
-            {
-                let stroke = Stroke {
-                    width: 3.0,
-                    ..Stroke::default()
-                };
-                pm.stroke_path(&r, &paint(c), &stroke, id, None);
-            }
-            let Some(frame) = rounded(x, y, THUMB_W, THUMB_H, THUMB_RADIUS) else {
-                continue;
-            };
-            let (label, thumb) = match tile {
-                Tile::Wallpaper { value, .. } => (
-                    match value.as_str() {
-                        "space" => mimshel_core::i18n::t(self.language, "wallpaper.space"),
-                        "waves" => mimshel_core::i18n::t(self.language, "wallpaper.waves"),
-                        "aurora" => mimshel_core::i18n::t(self.language, "wallpaper.aurora"),
-                        _ => mimshel_core::i18n::t(self.language, "wallpaper.custom"),
-                    },
-                    self.thumbs.iter().find(|(v, _)| v == value).map(|(_, p)| p),
-                ),
-                Tile::Pick => (mimshel_core::i18n::t(self.language, "wallpaper.pick"), None),
-            };
-            match thumb {
-                // Картинка — заливкой со скруглёнными углами: растянута на
-                // миниатюру (она уже нужного размера, в пикселях экрана).
-                Some(img) => {
-                    let k = THUMB_W / img.width() as f32;
-                    let shader = Pattern::new(
-                        img.as_ref(),
-                        SpreadMode::Pad,
-                        FilterQuality::Bicubic,
-                        1.0,
-                        Transform::from_scale(k, k).post_translate(x, y),
-                    );
-                    let mut p = Paint {
-                        shader,
-                        ..Paint::default()
-                    };
-                    p.anti_alias = true;
-                    pm.fill_path(&frame, &p, FillRule::Winding, id, None);
-                }
-                None => {
-                    pm.fill_path(&frame, &paint(EMPTY), FillRule::Winding, id, None);
-                    if *tile == Tile::Pick {
-                        plus(&mut pm, x + THUMB_W / 2.0, y + THUMB_H / 2.0);
-                    }
-                }
-            }
-            let tw = fonts.measure(label, &CAPTION).min(THUMB_W);
-            let cy = y + THUMB_H + ((CAPTION_H - CAPTION.line_height()) / 2.0).round();
-            fonts.draw(
-                &mut pm,
-                label,
-                &CAPTION,
-                (x + (THUMB_W - tw) / 2.0).round(),
-                cy,
-                Some(THUMB_W),
+        let style = |size, weight, color| Style {
+            size,
+            weight,
+            color,
+        };
+        if let Some(frame) = rounded(0.6, 0.6, w - 1.2, h - 1.2, 17.) {
+            pm.fill_path(&frame, &paint(th.popup()), FillRule::Winding, id, None);
+            pm.stroke_path(
+                &frame,
+                &paint(th.line()),
+                &Stroke {
+                    width: 1.2,
+                    ..Default::default()
+                },
+                id,
+                None,
             );
         }
+        fonts.draw(
+            &mut pm,
+            t(self.lang, "wallpaper.title"),
+            &style(19., 700, th.text()),
+            PAD,
+            13.,
+            Some(w - 68.),
+        );
+        for (i, key) in ["wallpaper.live", "wallpaper.stills"].iter().enumerate() {
+            fonts.draw(
+                &mut pm,
+                t(self.lang, key),
+                &style(14., 600, th.text()),
+                PAD,
+                56. + i as f32 * self.row_height(),
+                Some(w - if i == 0 { 232. } else { 145. }),
+            );
+        }
+        for (tile, (x, y, tw, thum)) in self.layout() {
+            let hot = self.hover == Some(tile) || self.focus == Some(tile);
+            let text = match tile {
+                Tile::Wallpaper(i) => {
+                    let value = &self.values[i];
+                    Card {
+                        label: &wallpaper::label(self.lang, value),
+                        thumbnail: self.thumbs.get(value),
+                        live: wallpaper::live(value),
+                        selected: !self.external && self.current == *value,
+                        hover: hot,
+                    }
+                    .draw(&mut pm, fonts, (x, y, tw, thum - 25.));
+                    continue;
+                }
+                Tile::Photo => t(self.lang, "wallpaper.picture"),
+                Tile::Movie => t(self.lang, "wallpaper.movie"),
+                Tile::Catalog => t(self.lang, "wallpaper.catalog"),
+                Tile::Settings => t(self.lang, "wallpaper.settings"),
+                Tile::Toggle => t(
+                    self.lang,
+                    if self.play {
+                        "wallpaper.pause"
+                    } else {
+                        "wallpaper.play"
+                    },
+                ),
+                Tile::Close => "×",
+            };
+            let close = tile == Tile::Close;
+            if let Some(path) = rounded(x, y, tw, thum, if close { 14. } else { 7. }) {
+                pm.fill_path(
+                    &path,
+                    &paint(if hot { th.selected() } else { th.hover() }),
+                    FillRule::Winding,
+                    id,
+                    None,
+                );
+                if self.focus == Some(tile) {
+                    pm.stroke_path(
+                        &path,
+                        &paint(th.accent),
+                        &Stroke {
+                            width: 1.6,
+                            ..Default::default()
+                        },
+                        id,
+                        None,
+                    );
+                }
+            }
+            let s = style(
+                if close { 21. } else { 13. },
+                if close { 400 } else { 500 },
+                th.text(),
+            );
+            let avail = tw - 8.;
+            let len = fonts.measure(text, &s).min(avail);
+            fonts.draw(
+                &mut pm,
+                text,
+                &s,
+                x + (tw - len) * 0.5,
+                y + (thum - s.line_height()) * 0.5,
+                Some(avail),
+            );
+        }
+        if self.external {
+            let s = style(12., 500, th.muted());
+            let text = t(self.lang, "wallpaper.external_active");
+            let len = fonts.measure(text, &s).min(w - 249.);
+            fonts.draw(&mut pm, text, &s, w - PAD - len, h - 36., Some(len + 1.));
+        }
         pm
-    }
-}
-
-/// Крупный «+» на плитке «Выбрать картинку…».
-fn plus(pm: &mut Canvas, cx: f32, cy: f32) {
-    let mut pb = tiny_skia::PathBuilder::new();
-    pb.move_to(cx - 16.0, cy);
-    pb.line_to(cx + 16.0, cy);
-    pb.move_to(cx, cy - 16.0);
-    pb.line_to(cx, cy + 16.0);
-    if let Some(path) = pb.finish() {
-        let stroke = Stroke {
-            width: 3.0,
-            line_cap: tiny_skia::LineCap::Round,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&path, &paint(PLUS), &stroke, Transform::identity(), None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const BUILTIN: &[(&str, &str)] = &[
-        ("space", "Космос"),
-        ("waves", "Волны"),
-        ("aurora", "Сияние"),
-    ];
-
-    fn center(i: usize) -> (f32, f32) {
-        let (x, y) = WallpaperPicker::tile_pos(i);
-        (x + THUMB_W / 2.0, y + THUMB_H / 2.0)
+    fn picker() -> WallpaperPicker {
+        WallpaperPicker::new(
+            Language::Ru,
+            wallpaper::gallery("space", "/tmp/x.jpg", "/tmp/a.mp4"),
+            "space",
+            true,
+            false,
+            (640, 440),
+        )
     }
-
     #[test]
-    fn tiles_and_own_picture() {
-        let p = WallpaperPicker::new(BUILTIN, "space");
-        assert_eq!(p.tiles().len(), 4, "три своих и «Выбрать картинку…»");
-        assert_eq!(p.values(), ["space", "waves", "aurora"]);
-        let p = WallpaperPicker::new(BUILTIN, "/home/ded/Картинки/горы.jpg");
-        assert_eq!(p.tiles().len(), 5);
-        assert_eq!(p.values().last().unwrap(), "/home/ded/Картинки/горы.jpg");
-        assert_eq!(
-            p.size(),
-            (
-                2 * 20 + 3 * 200 + 2 * 18,
-                (44.0 + 2.0 * 155.0 + 18.0 + 20.0) as u32
-            )
-        );
-    }
-
-    #[test]
-    fn clicks() {
-        let p = WallpaperPicker::new(BUILTIN, "space");
-        let (x, y) = center(1);
-        assert_eq!(p.click(x, y), PickerResult::Apply("waves".into()));
-        let (x, y) = center(0);
-        assert_eq!(p.click(x, y), PickerResult::Nothing, "уже стоят");
-        let (x, y) = center(3);
-        assert_eq!(p.click(x, y), PickerResult::PickFile);
-        assert_eq!(p.click(-5.0, 10.0), PickerResult::Close, "мимо окна");
-        assert_eq!(p.click(5.0, 5.0), PickerResult::Nothing, "по заголовку");
+    fn all_controls_fit_and_have_matching_targets() {
+        let mut p = picker();
+        p.set_current("live:meteor", true, false);
+        for (tile, (x, y, w, h)) in p.layout() {
+            assert!(x >= 0. && y >= 0. && x + w <= p.width && y + h <= p.height);
+            assert_eq!(p.click(x + w / 2., y + h / 2.), p.action(Some(tile)));
+        }
+        assert_eq!(p.click(-1., 0.), PickerResult::Close);
         assert_eq!(p.key(Key::Escape), PickerResult::Close);
-    }
-
-    #[test]
-    fn renders_thumb_and_selection() {
-        let mut fonts = Fonts::new("Inter");
-        let mut p = WallpaperPicker::new(BUILTIN, "waves");
-        let mut red = Pixmap::new(THUMB_W as u32, THUMB_H as u32).unwrap();
-        red.fill(tiny_skia::Color::from_rgba8(220, 20, 20, 255));
-        p.set_thumb("space".into(), red);
-        let pm = p.render(&mut fonts);
-        let (x, y) = center(0);
-        let px = pm.pixel(x as u32, y as u32).unwrap();
-        assert!(px.red() > 200 && px.green() < 40, "миниатюра: {px:?}");
-        // Обводка выбранных «Волн» — синяя.
-        let (x1, y1) = WallpaperPicker::tile_pos(1);
-        let ring = pm
-            .pixel((x1 + THUMB_W / 2.0) as u32, (y1 - 3.0) as u32)
-            .unwrap();
-        assert!(ring.blue() > 200 && ring.red() < 40, "обводка: {ring:?}");
+        assert_eq!(p.key(Key::Right), PickerResult::Redraw);
+        assert_eq!(
+            p.key(Key::Return),
+            PickerResult::Apply("live:lagoon".into())
+        );
+        p.key(Key::Down);
+        assert_eq!(p.key(Key::Return), PickerResult::Apply("waves".into()));
+        p.key(Key::End);
+        p.key(Key::Tab);
+        assert_eq!(p.key(Key::Return), PickerResult::PickFile(false));
+        p.key(Key::Home);
+        for _ in 0..p.split() {
+            p.key(Key::Tab);
+        }
+        assert_eq!(p.key(Key::Return), PickerResult::Catalog);
     }
 }

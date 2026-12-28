@@ -76,6 +76,9 @@ pub fn scene(state: &State, elements: &mut Vec<SceneElement>) {
             } else {
                 [Layer::Bottom, Layer::Background]
             } {
+                if !state.layer_visible(kind) {
+                    continue;
+                }
                 for layer in map.layers_on(kind).rev() {
                     if !crate::protocols::buffered(layer.wl_surface()) {
                         continue;
@@ -384,6 +387,9 @@ pub fn callbacks(state: &State, output: &Output, elapsed: std::time::Duration) {
     }
     let map = smithay::desktop::layer_map_for_output(output);
     for layer in map.layers() {
+        if !state.layer_visible(layer.layer()) {
+            continue;
+        }
         layer.send_frame(output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
             Some(output.clone())
         });

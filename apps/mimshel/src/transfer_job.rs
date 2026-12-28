@@ -79,6 +79,21 @@ pub struct Job {
     cleaned: Mutex<BTreeSet<PathBuf>>,
 }
 
+#[derive(Debug)]
+pub(crate) enum CopyError {
+    Io(io::Error),
+    Published {
+        reason: io::Error,
+        remaining: Vec<PathBuf>,
+    },
+}
+
+impl From<io::Error> for CopyError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 impl Job {
     #[cfg(test)]
     pub fn preview(row: Row) -> Self {
@@ -226,7 +241,7 @@ impl Job {
         dest: &Path,
         index: usize,
         moving: bool,
-    ) -> io::Result<bool> {
+    ) -> Result<bool, CopyError> {
         self.copy_item_mode(
             cmd,
             src,
@@ -245,7 +260,7 @@ impl Job {
         index: usize,
         moving: bool,
         direct: bool,
-    ) -> io::Result<bool> {
+    ) -> Result<bool, CopyError> {
         if self.stopped() {
             return Ok(false);
         }
@@ -287,10 +302,10 @@ impl Job {
             return Ok(false);
         }
         let expected = self.manifests.get(index).and_then(Option::as_ref);
-        if moving {
+        if moving || direct {
             let expected =
                 expected.ok_or_else(|| io::Error::other("source inventory unavailable"))?;
-            verify(src, &partial, expected, &|| self.stopped())?;
+            verify(src, &partial, expected, direct, &|| self.stopped())?;
         }
         if !self.handle.commit(moving) {
             return Ok(false);
@@ -505,6 +520,90 @@ fn canonical_number(number: &str) -> Option<u64> {
     (value > 0 && value.to_string() == number).then_some(value)
 }
 
+const MARKER: &str = ".mimshel-operation";
+
+// A look-alike name, owner and dead PID do not prove ownership. An operation
+// has a random local journal entry and the matching ID inside its wrapper.
+fn journal_dir(_path: &Path) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    let dir = _path.parent().unwrap().join(".test-journal");
+    #[cfg(not(test))]
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .ok_or_else(|| io::Error::other("no transfer state directory"))?
+        .join(mimshel_core::names::APP)
+        .join("transfers");
+    Ok(dir)
+}
+
+fn private_journal(dir: &Path, uid: u32) -> bool {
+    dir.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+}
+
+fn record(path: &Path, meta: &fs::Metadata) -> io::Result<String> {
+    let parent = fs::metadata(
+        path.parent()
+            .ok_or_else(|| io::Error::other("missing parent"))?,
+    )?;
+    Ok(format!(
+        "{} {} {} {} {}",
+        parent.dev(),
+        parent.ino(),
+        meta.dev(),
+        meta.ino(),
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+fn register(path: &Path, meta: &fs::Metadata) -> io::Result<PathBuf> {
+    use std::io::Write;
+    let dir = journal_dir(path)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    if !private_journal(&dir, meta.uid()) {
+        return Err(io::Error::other("transfer journal is not private"));
+    }
+    let mut entry = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(24)
+        .tempfile_in(dir)?;
+    entry.write_all(record(path, meta)?.as_bytes())?;
+    let id = entry.path().file_name().unwrap().as_encoded_bytes();
+    fs::File::create_new(path.join(MARKER))?.write_all(id)?;
+    Ok(entry.keep()?.1)
+}
+
+fn registered(path: &Path, meta: &fs::Metadata) -> Option<PathBuf> {
+    let dir = journal_dir(path).ok()?;
+    if !private_journal(&dir, meta.uid()) {
+        return None;
+    }
+    let read = |file: &Path| {
+        let m = file.symlink_metadata().ok()?;
+        if !m.is_file() || m.uid() != meta.uid() || m.nlink() != 1 || m.len() > 256 {
+            return None;
+        }
+        fs::read_to_string(file).ok()
+    };
+    let id = read(&path.join(MARKER))?;
+    if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let entry = dir.join(id);
+    (read(&entry)? == record(path, meta).ok()?).then_some(entry)
+}
+
+fn known_contents(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut entries| {
+        entries.all(|entry| entry.is_ok_and(|e| e.file_name() == MARKER || e.file_name() == "item"))
+    })
+}
+
 fn cleanup_stale(parent: &Path) {
     // Read the effective user's proc directory ownership without unsafe or a
     // fallback to uid 0. If identity cannot be established, leave leftovers alone.
@@ -539,10 +638,22 @@ fn cleanup_stale_owned(parent: &Path, uid: u32) {
         let Ok(lock) = fs::File::open(&path) else {
             continue;
         };
-        if lock.try_lock().is_err() {
+        if lock.try_lock().is_err()
+            || !lock
+                .metadata()
+                .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+        {
             continue;
         }
+        let Some(journal) = registered(&path, &meta) else {
+            eprintln!(
+                "Оставлена неподтверждённая папка переноса {}",
+                path.display()
+            );
+            continue;
+        };
         let stale = Staging {
+            journal: Some(journal),
             path,
             identity: (meta.dev(), meta.ino()),
             lock,
@@ -557,6 +668,7 @@ fn cleanup_stale_owned(parent: &Path, uid: u32) {
 /// for as long as that command runs — also after this process has died,
 /// when the process number in the folder's name says nothing any more.
 struct Staging {
+    journal: Option<PathBuf>,
     path: PathBuf,
     identity: (u64, u64),
     lock: fs::File,
@@ -576,7 +688,15 @@ impl Staging {
                     let lock = fs::File::open(&path)?;
                     lock.try_lock()
                         .map_err(|_| io::Error::other("the new staging folder is locked"))?;
+                    // On a read-only state directory live copies still work.
+                    // Recovery will leave an unregistered wrapper alone.
+                    let journal = register(&path, &meta)
+                        .inspect_err(|e| {
+                            eprintln!("Не записать журнал переноса {}: {e}", path.display());
+                        })
+                        .ok();
                     return Ok(Self {
+                        journal,
                         path,
                         identity: (meta.dev(), meta.ino()),
                         lock,
@@ -593,10 +713,34 @@ impl Drop for Staging {
     fn drop(&mut self) {
         // Never clean a replacement at the staging path. The parent is private,
         // created atomically with mode 0700, and contains only this item's copy.
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| (m.dev(), m.ino()) == self.identity && m.is_dir())
-            && let Err(e) = cleanup_private(&self.path)
+        let Ok(meta) = self.path.symlink_metadata() else {
+            return;
+        };
+        if (meta.dev(), meta.ino()) != self.identity
+            || !meta.is_dir()
+            || !known_contents(&self.path)
+            || (self.journal.is_some() && registered(&self.path, &meta) != self.journal)
         {
+            eprintln!(
+                "Папка переноса изменилась, оставлена для проверки {}",
+                self.path.display()
+            );
+            return;
+        }
+        // Never recursively remove the wrapper. A new sibling of item must
+        // survive even if it appeared after the directory listing above.
+        let cleanup = || -> io::Result<()> {
+            let item = self.path.join("item");
+            if item.is_symlink() || item.try_exists()? {
+                cleanup_private(&item)?;
+            }
+            if let Some(journal) = &self.journal {
+                fs::remove_file(self.path.join(MARKER))?;
+                fs::remove_file(journal)?;
+            }
+            fs::remove_dir(&self.path)
+        };
+        if let Err(e) = cleanup() {
             eprintln!("Не удалить временную копию {}: {e}", self.path.display());
         }
     }
@@ -620,7 +764,30 @@ fn cleanup_private(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-fn remove_originals(root: &Path, expected: &Manifest) -> io::Result<()> {
+fn remove_originals(root: &Path, expected: &Manifest) -> Result<(), CopyError> {
+    remove_verified(root, expected).map_err(|reason| {
+        // A bounded preview keeps even a huge tree usable in the error dialog.
+        let remaining = manifest(root, &|| false)
+            .map(|manifest| {
+                manifest
+                    .0
+                    .into_keys()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .take(9)
+                    .collect()
+            })
+            .unwrap_or_default();
+        CopyError::Published { reason, remaining }
+    })
+}
+
+fn remove_verified(root: &Path, expected: &Manifest) -> io::Result<()> {
+    // Publishing may have taken time. Check the entire source before the
+    // first unlink, then keep checking individual objects during removal.
+    if manifest(root, &|| false)? != *expected {
+        return Err(io::Error::other("source changed before removal"));
+    }
+    let mut unlinked = BTreeSet::new();
     // Children sort after their parent. Remove only inventoried entries and use
     // rmdir for directories, so a newly added file is never recursively deleted.
     for (relative, entry) in expected.0.iter().rev() {
@@ -634,7 +801,9 @@ fn remove_originals(root: &Path, expected: &Manifest) -> io::Result<()> {
         if !same
             || (entry.kind != 0
                 && (meta.modified().ok() != entry.modified
-                    || (entry.kind == 1 && meta.len() != entry.size)))
+                    || (entry.kind == 1 && meta.len() != entry.size)
+                    // Unlinking another name for the same inode updates ctime.
+                    || (!unlinked.contains(&entry.identity) && (meta.ctime(),meta.ctime_nsec()) != entry.changed)))
         {
             return Err(io::Error::other("source changed before removal"));
         }
@@ -642,6 +811,9 @@ fn remove_originals(root: &Path, expected: &Manifest) -> io::Result<()> {
             fs::remove_dir(path)?;
         } else {
             fs::remove_file(path)?;
+            if meta.nlink() > 1 {
+                unlinked.insert(entry.identity);
+            }
         }
     }
     Ok(())
@@ -653,6 +825,8 @@ struct Entry {
     kind: u8,
     size: u64,
     modified: Option<SystemTime>,
+    changed: (i64, i64),
+    links: u64,
     link: Option<PathBuf>,
 }
 
@@ -719,6 +893,8 @@ fn manifest(root: &Path, stop: &impl Fn() -> bool) -> io::Result<Manifest> {
                 kind,
                 size: if kind == 1 { meta.len() } else { 0 },
                 modified: meta.modified().ok(),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+                links: meta.nlink(),
                 link,
             },
         );
@@ -730,13 +906,9 @@ fn verify(
     src: &Path,
     dest: &Path,
     expected: &Manifest,
+    direct: bool,
     stop: &impl Fn() -> bool,
 ) -> io::Result<()> {
-    // cp's successful status plus an exact inventory of types, lengths and link
-    // targets verifies the whole item. Source changes prevent source deletion.
-    if manifest(src, stop)? != *expected {
-        return Err(io::Error::other("source changed during transfer"));
-    }
     let actual = manifest(dest, stop)?;
     if actual.0.len() != expected.0.len()
         || !expected.0.iter().all(|(path, entry)| {
@@ -746,6 +918,90 @@ fn verify(
         })
     {
         return Err(io::Error::other("destination inventory differs"));
+    }
+    // A writer can keep both size and mtime. Compare the bytes for every
+    // two-phase move and for direct copies (cp -n can silently skip a file).
+    if !direct {
+        // Local cp -a must preserve aliases. Devices need not support them.
+        let mut links = BTreeMap::new();
+        for (path, file) in &expected.0 {
+            if file.kind == 1 && file.links > 1 {
+                let copied = actual.0[path].identity;
+                if *links.entry(file.identity).or_insert(copied) != copied {
+                    return Err(io::Error::other("destination hard links differ"));
+                }
+            }
+        }
+    }
+    verify_contents(src, dest, expected, &actual, stop)?;
+    if manifest(dest, stop)? != actual {
+        return Err(io::Error::other("destination changed during verification"));
+    }
+    if manifest(src, stop)? != *expected {
+        return Err(io::Error::other("source changed during transfer"));
+    }
+    Ok(())
+}
+
+fn verify_contents(
+    src: &Path,
+    dest: &Path,
+    expected: &Manifest,
+    actual: &Manifest,
+    stop: &impl Fn() -> bool,
+) -> io::Result<()> {
+    use std::io::Read;
+    let mut compared = BTreeSet::new();
+    let mut left = vec![0; 64 * 1024];
+    let mut right = vec![0; left.len()];
+    for (relative, entry) in &expected.0 {
+        cancelled(stop)?;
+        match entry.kind {
+            0 | 2 => continue, // Directories and link targets already checked.
+            1 => {}
+            _ => return Err(io::Error::other("cannot verify special file on device")),
+        }
+        if entry.links > 1
+            && actual.0[relative].links > 1
+            && !compared.insert((entry.identity, actual.0[relative].identity))
+        {
+            continue;
+        }
+        let open = |root: &Path| {
+            if relative.as_os_str().is_empty() {
+                fs::File::open(root)
+            } else {
+                fs::File::open(root.join(relative))
+            }
+        };
+        let (mut original, mut copied) = (open(src)?, open(dest)?);
+        let unchanged = |file: &fs::File, entry: &Entry| -> io::Result<()> {
+            let m = file.metadata()?;
+            if !m.is_file()
+                || (m.dev(), m.ino()) != entry.identity
+                || m.len() != entry.size
+                || m.modified().ok() != entry.modified
+                || (m.ctime(), m.ctime_nsec()) != entry.changed
+            {
+                return Err(io::Error::other("file changed during verification"));
+            }
+            Ok(())
+        };
+        unchanged(&original, entry)?;
+        unchanged(&copied, &actual.0[relative])?;
+        let mut remaining = entry.size;
+        while remaining != 0 {
+            cancelled(stop)?;
+            let n = remaining.min(left.len() as u64) as usize;
+            original.read_exact(&mut left[..n])?;
+            copied.read_exact(&mut right[..n])?;
+            if left[..n] != right[..n] {
+                return Err(io::Error::other("destination content differs"));
+            }
+            remaining -= n as u64;
+        }
+        unchanged(&original, entry)?;
+        unchanged(&copied, &actual.0[relative])?;
     }
     Ok(())
 }
@@ -934,6 +1190,7 @@ mod tests {
         fs::create_dir_all(src.join("empty")).unwrap();
         fs::write(src.join("file"), "contents").unwrap();
         std::os::unix::fs::symlink("file", src.join("link")).unwrap();
+        fs::hard_link(src.join("file"), src.join("alias")).unwrap();
         let dest = temp.join("destination");
         let pairs = vec![(src.clone(), dest.clone())];
         let mut job = Job::new(&pairs, true);
@@ -946,6 +1203,10 @@ mod tests {
             PathBuf::from("file")
         );
         assert!(dest.join("empty").is_dir());
+        assert_eq!(
+            fs::metadata(dest.join("alias")).unwrap().ino(),
+            fs::metadata(dest.join("file")).unwrap().ino()
+        );
         assert!(temp.staging().is_empty());
     }
 
@@ -1084,6 +1345,55 @@ mod tests {
         assert!(temp.staging().is_empty());
     }
     #[test]
+    #[ignore = "manual timing, writes two temporary 128 MiB files"]
+    fn measure_move_verification() {
+        use std::io::Write;
+        let temp = Temp::new();
+        let src = temp.join("source");
+        let dest = temp.join("destination");
+        let mut file = fs::File::create(&src).unwrap();
+        let chunk = vec![0x5a; 1024 * 1024];
+        for _ in 0..128 {
+            file.write_all(&chunk).unwrap();
+        }
+        drop(file);
+        fs::copy(&src, &dest).unwrap();
+        let source = manifest(&src, &|| false).unwrap();
+        for _ in 0..3 {
+            let start = Instant::now();
+            verify(&src, &dest, &source, false, &|| false).unwrap();
+            eprintln!("128 MiB, cached, comparison {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn same_length_edit_with_restored_mtime_never_loses_the_source() {
+        for direct in [true, false] {
+            let temp = Temp::new();
+            let src = temp.join("source");
+            let dest = temp.join("destination");
+            fs::write(&src, "aaaa").unwrap();
+            let pairs = [(src.clone(), dest.clone())];
+            let mut job = Job::new(&pairs, true);
+            job.count(&pairs);
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"set -e
+                cp -a -- "$1" "$2"
+                printf bbbb > "$1"
+                touch -r "$2" "$1""#,
+            ]);
+            assert!(
+                job.copy_item_mode(&mut cmd, &src, &dest, 0, true, direct)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&src).unwrap(), b"bbbb");
+            assert_eq!(dest.exists(), direct);
+        }
+    }
+
+    #[test]
     fn removal_keeps_files_added_after_verification() {
         let temp = Temp::new();
         let src = temp.join("source");
@@ -1093,8 +1403,43 @@ mod tests {
         fs::write(src.join("new"), "not copied").unwrap();
         assert!(remove_originals(&src, &inventory).is_err());
         assert_eq!(fs::read_to_string(src.join("new")).unwrap(), "not copied");
-        assert!(!src.join("copied").exists());
+        assert_eq!(fs::read(src.join("copied")).unwrap(), b"copied");
     }
+    #[test]
+    fn changed_after_publish_reports_both_versions_and_remaining_files() {
+        let temp = Temp::new();
+        let src = temp.join("source");
+        let dest = temp.join("destination");
+        fs::create_dir(&src).unwrap();
+        for name in ["a", "z"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        let inventory = manifest(&src, &|| false).unwrap();
+        let stage = Staging::new(&dest).unwrap();
+        let item = stage.path.join("item");
+        assert!(
+            copy()
+                .arg("--")
+                .arg(&src)
+                .arg(&item)
+                .status()
+                .unwrap()
+                .success()
+        );
+        verify(&src, &item, &inventory, false, &|| false).unwrap();
+        assert!(publish(&item, &dest).unwrap());
+        fs::write(src.join("a"), "latest").unwrap();
+        let err = remove_originals(&src, &inventory).unwrap_err();
+        let message =
+            crate::desktop_files::copy_error(&src, &dest, err, mimshel_core::i18n::Language::Ru);
+        for needle in ["source", "destination", "измен", "a, z"] {
+            assert!(message.contains(needle), "{message}");
+        }
+        assert_eq!(fs::read(src.join("z")).unwrap(), b"z");
+        assert_eq!(fs::read(src.join("a")).unwrap(), b"latest");
+        assert_eq!(fs::read(dest.join("a")).unwrap(), b"a");
+    }
+
     #[test]
     fn direct_copy_stop_leaves_the_partial_item_for_review() {
         stopped_transfer(false, true);
@@ -1165,6 +1510,43 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_same_size_file_never_commits_a_direct_transfer() {
+        for dir in [false, true] {
+            for moving in [false, true] {
+                let temp = Temp::new();
+                let src = temp.join("source");
+                let dest = temp.join("destination");
+                let mut cmd = Command::new("sh");
+                let (from, to) = if dir {
+                    fs::create_dir(&src).unwrap();
+                    fs::write(src.join("other"), b"keep me").unwrap();
+                    cmd.args(["-c", r#"mkdir "$2" && printf BBBB > "$2/file" && exec cp --no-clobber -T -r -- "$1" "$2""#]);
+                    (src.join("file"), dest.join("file"))
+                } else {
+                    cmd.args([
+                        "-c",
+                        r#"printf BBBB > "$2" && exec cp --no-clobber -T -r -- "$1" "$2""#,
+                    ]);
+                    (src.clone(), dest.clone())
+                };
+                fs::write(&from, b"AAAA").unwrap();
+                let pairs = [(src.clone(), dest.clone())];
+                let mut job = Job::new(&pairs, moving);
+                job.count(&pairs);
+                assert!(
+                    !job.copy_item_mode(&mut cmd, &src, &dest, 0, moving, true)
+                        .unwrap_or(false)
+                );
+                assert_eq!(fs::read(from).unwrap(), b"AAAA");
+                assert_eq!(fs::read(to).unwrap(), b"BBBB");
+                if dir {
+                    assert_eq!(fs::read(src.join("other")).unwrap(), b"keep me");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn direct_copy_rejects_existing_destination() {
         let temp = Temp::new();
         let src = temp.join("source");
@@ -1174,11 +1556,9 @@ mod tests {
         let pairs = vec![(src.clone(), dest.clone())];
         let mut job = Job::new(&pairs, true);
         job.count(&pairs);
-        assert_eq!(
-            job.copy_item_mode(&mut copy(), &src, &dest, 0, true, true)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::AlreadyExists
+        assert!(
+            matches!(job.copy_item_mode(&mut copy(), &src, &dest, 0, true, true),
+            Err(CopyError::Io(e)) if e.kind()==io::ErrorKind::AlreadyExists)
         );
         assert_eq!(fs::read_to_string(src).unwrap(), "source");
         assert_eq!(fs::read_to_string(dest).unwrap(), "existing");
@@ -1232,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_only_dead_owned_directories_with_exact_names() {
+    fn cleanup_skips_lookalikes_even_with_exact_names_and_a_dead_owner() {
         let temp = Temp::new();
         let dead_pid = u32::MAX;
         assert!(!Path::new(&format!("/proc/{dead_pid}")).exists());
@@ -1258,7 +1638,7 @@ mod tests {
         assert!(stale.exists());
         cleanup_stale(&temp.0);
         let new = Staging::new(&temp.join("destination")).unwrap();
-        assert!(!stale.exists());
+        assert_eq!(fs::read(stale.join("partial")).unwrap(), b"old partial");
         assert!(new.path.is_dir());
         assert_eq!(fs::read_to_string(live.join("active")).unwrap(), "active");
         assert!(lookalike.is_dir());
@@ -1270,11 +1650,34 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_requires_both_records_and_no_unknown_siblings() {
+        let temp = Temp::new();
+        let stale = temp.join(".mimshel-transfer-4294967295-8");
+        fs::create_dir(&stale).unwrap();
+        let journal = register(&stale, &stale.symlink_metadata().unwrap()).unwrap();
+        let item = stale.join("item");
+        fs::write(&item, "partial").unwrap();
+        fs::write(stale.join("notes"), "personal").unwrap();
+        cleanup_stale(&temp.0);
+        assert!(item.exists() && stale.join("notes").exists());
+        fs::remove_file(stale.join("notes")).unwrap();
+        let id = fs::read(stale.join(MARKER)).unwrap();
+        fs::write(stale.join(MARKER), "wrong").unwrap();
+        cleanup_stale(&temp.0);
+        assert!(item.exists());
+        fs::write(stale.join(MARKER), id).unwrap();
+        fs::remove_file(journal).unwrap();
+        cleanup_stale(&temp.0);
+        assert!(item.exists());
+    }
+
+    #[test]
     fn a_dead_transfers_folder_is_left_while_its_copy_still_writes() {
         let temp = Temp::new();
         let dead_pid = u32::MAX;
         let orphan = temp.join(&format!(".mimshel-transfer-{dead_pid}-7"));
         fs::create_dir(&orphan).unwrap();
+        register(&orphan, &orphan.symlink_metadata().unwrap()).unwrap();
         fs::write(orphan.join("item"), "being written").unwrap();
         // The copy the dead service started: it holds the folder's lock.
         let held = fs::File::open(&orphan).unwrap();
@@ -1286,7 +1689,15 @@ mod tests {
         );
         // The copy has ended: the leftovers go.
         drop(held);
-        cleanup_stale(&temp.0);
+        // A concurrent test can briefly inherit the lock between fork
+        // and exec. Cleanup deliberately skips any still-locked directory.
+        for _ in 0..50 {
+            cleanup_stale(&temp.0);
+            if !orphan.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!orphan.exists());
     }
 
@@ -1306,6 +1717,7 @@ mod tests {
         job.count(&pairs);
         let stale = temp.join(&format!(".mimshel-transfer-{dead_pid}-1"));
         fs::create_dir(&stale).unwrap();
+        register(&stale, &stale.symlink_metadata().unwrap()).unwrap();
         // The command's standard input must be its own staging folder.
         let checked = || {
             let mut cmd = Command::new("sh");

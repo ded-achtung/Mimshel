@@ -18,7 +18,7 @@ use mimshel_menubar::status::{
     Backlight, Battery, Sound, SysBattery, parse_default_state, parse_sinks, pick_backlight,
     sys_battery,
 };
-use mimshel_menubar::{NetState, parse_known, parse_wifi_list, parse_wired};
+use mimshel_menubar::{NetState, parse_wifi_list, parse_wired};
 
 use crate::ui::Msg;
 
@@ -263,28 +263,70 @@ pub enum ControlRequest {
     Bluetooth(bool),
 }
 
-pub fn control_worker(tx: Sender<Msg>) -> mpsc::SyncSender<ControlRequest> {
-    let (request, rx) = mpsc::sync_channel(8);
+#[derive(Default)]
+struct PendingControl {
+    wifi: Option<bool>,
+    bluetooth: Option<bool>,
+}
+
+/// The bounded channel carries only a wakeup, never the requested state.
+pub struct ControlQueue {
+    pending: std::sync::Arc<std::sync::Mutex<PendingControl>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl ControlQueue {
+    fn new() -> (Self, mpsc::Receiver<()>) {
+        let (wake, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                pending: Default::default(),
+                wake,
+            },
+            rx,
+        )
+    }
+
+    pub fn request(&self, request: ControlRequest) {
+        {
+            let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match request {
+                ControlRequest::Refresh => {}
+                ControlRequest::Wifi(on) => state.wifi = Some(on),
+                ControlRequest::Bluetooth(on) => state.bluetooth = Some(on),
+            }
+        }
+        if let Err(mpsc::TrySendError::Disconnected(_)) = self.wake.try_send(()) {
+            crate::desktop_files::error("Служба управления устройствами недоступна");
+        }
+    }
+}
+
+pub fn control_worker(tx: Sender<Msg>) -> ControlQueue {
+    let (queue, rx) = ControlQueue::new();
+    let pending = queue.pending.clone();
+    queue.request(ControlRequest::Refresh);
     std::thread::spawn(move || {
-        loop {
+        while rx.recv().is_ok() {
+            let changes = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(on) = changes.wifi {
+                run("nmcli", &["radio", "wifi", if on { "on" } else { "off" }]);
+            }
+            if let Some(on) = changes.bluetooth {
+                run("bluetoothctl", &["power", if on { "on" } else { "off" }]);
+            }
             let network = read_network();
             let bluetooth = read_bluetooth();
+            let newer = pending.lock().unwrap_or_else(|e| e.into_inner());
+            if newer.wifi.is_some() || newer.bluetooth.is_some() {
+                continue;
+            }
             if tx.send(Msg::Control(network, bluetooth)).is_err() {
                 return;
             }
-            match rx.recv() {
-                Ok(ControlRequest::Refresh) => {}
-                Ok(ControlRequest::Wifi(on)) => {
-                    run("nmcli", &["radio", "wifi", if on { "on" } else { "off" }])
-                }
-                Ok(ControlRequest::Bluetooth(on)) => {
-                    run("bluetoothctl", &["power", if on { "on" } else { "off" }])
-                }
-                Err(_) => return,
-            }
         }
     });
-    request
+    queue
 }
 
 /// Что сделать со звуком.
@@ -361,15 +403,19 @@ fn watch<T: Send + 'static>(
             return;
         }
         while ping_rx.recv().is_ok() {
-            let burst = std::time::Instant::now();
-            while burst.elapsed() < mimshel_dbus::QUIET_LIMIT * 2
-                && ping_rx.recv_timeout(Duration::from_millis(100)).is_ok()
-            {}
+            wait_for_quiet(&ping_rx);
             if tx.send(msg(read())).is_err() {
                 return;
             }
         }
     });
+}
+
+fn wait_for_quiet(rx: &mpsc::Receiver<()>) {
+    let burst = std::time::Instant::now();
+    while burst.elapsed() < mimshel_dbus::QUIET_LIMIT * 2
+        && rx.recv_timeout(Duration::from_millis(100)).is_ok()
+    {}
 }
 
 /// Держит программу-наблюдателя запущенной (упала — запустить снова через
@@ -381,6 +427,7 @@ fn spawn_watcher(
     ping_tx: Sender<()>,
 ) {
     std::thread::spawn(move || {
+        let mut retry = false;
         loop {
             let child = watcher_command(program)
                 .args(args)
@@ -390,15 +437,24 @@ fn spawn_watcher(
                 .stderr(Stdio::null())
                 .spawn();
             if let Ok(mut child) = child {
+                // A restart is a state change even when the new monitor stays silent.
+                if retry && ping_tx.send(()).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
                 if let Some(out) = child.stdout.take() {
                     for line in BufReader::new(out).lines().map_while(Result::ok) {
                         if relevant(&line) && ping_tx.send(()).is_err() {
+                            let _ = child.kill();
+                            let _ = child.wait();
                             return;
                         }
                     }
                 }
                 let _ = child.wait();
             }
+            retry = true;
             std::thread::sleep(Duration::from_secs(2));
         }
     });
@@ -470,7 +526,7 @@ pub fn watch_battery(tx: Sender<Msg>) {
             let changed = match ping_rx.recv_timeout(POWER_CHECK) {
                 Ok(()) => {
                     // При отключении событий приходит несколько подряд.
-                    while ping_rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
+                    wait_for_quiet(&ping_rx);
                     true
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -525,9 +581,7 @@ pub fn read_net_state(rescan: bool) -> NetState {
         _ => None,
     };
     let networks = if wifi == Some(true) {
-        let known = output("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"])
-            .map(|t| parse_known(&t))
-            .unwrap_or_default();
+        let profiles = mimshel_dbus::wifi::profiles();
         let list = bounded_command("nmcli", "15s")
             .args([
                 "-t",
@@ -545,7 +599,7 @@ pub fn read_net_state(rescan: bool) -> NetState {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        parse_wifi_list(&list, &known)
+        parse_wifi_list(&list, &profiles)
     } else {
         Vec::new()
     };
@@ -566,8 +620,8 @@ pub enum NetCmd {
     /// Поискать сети заново (окошко открыли).
     Scan,
     Wifi(bool),
-    /// Подключиться к сети: имя, есть ли сохранённое подключение.
-    Connect(String, bool),
+    /// Подключиться к сети: имя и UUID сохранённого подключения.
+    Connect(String, Option<String>),
 }
 
 /// Поток, который говорит с NetworkManager (`nmcli`). Подключение ждёт ответа
@@ -595,10 +649,10 @@ pub fn network_worker(tx: Sender<Msg>) -> Sender<NetCmd> {
                     }
                     read_net_state(on)
                 }
-                NetCmd::Connect(ssid, known) => {
+                NetCmd::Connect(ssid, profile) => {
                     let tx = tx.clone();
                     std::thread::spawn(move || {
-                        let err = connect_wifi(&ssid, known).err();
+                        let err = connect_wifi(&ssid, profile.as_deref()).err();
                         let _ = tx.send(Msg::NetDone(ssid, err));
                         let _ = tx.send(Msg::Net(read_net_state(false)));
                     });
@@ -615,10 +669,10 @@ pub fn network_worker(tx: Sender<Msg>) -> Sender<NetCmd> {
 
 /// Подключиться: к известной сети — её подключением, к новой — по имени (пароль
 /// NetworkManager спросит у nm-applet). Ошибка — словами для окошка.
-fn connect_wifi(ssid: &str, known: bool) -> Result<(), String> {
+fn connect_wifi(ssid: &str, profile: Option<&str>) -> Result<(), String> {
     let mut cmd = bounded_command("nmcli", "120s");
-    if known {
-        cmd.args(["connection", "up", "id", ssid]);
+    if let Some(uuid) = profile {
+        cmd.args(["connection", "up", "uuid", uuid]);
     } else {
         cmd.args(["device", "wifi", "connect", ssid]);
     }
@@ -661,6 +715,30 @@ pub fn watch_network(tx: Sender<Msg>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_bursts_leave_room_for_the_last_choice_per_device() {
+        let (q, wake) = ControlQueue::new();
+        for _ in 0..100 {
+            q.request(ControlRequest::Refresh);
+        }
+        q.request(ControlRequest::Wifi(false));
+        q.request(ControlRequest::Bluetooth(false));
+        q.request(ControlRequest::Wifi(true));
+        q.request(ControlRequest::Refresh);
+        assert_eq!(wake.try_iter().count(), 1);
+        let pending = q.pending.lock().unwrap();
+        assert_eq!(pending.wifi, Some(true));
+        assert_eq!(pending.bluetooth, Some(false));
+    }
+
+    #[test]
+    fn silent_monitor_restart_refreshes_state() {
+        let (tx, rx) = mpsc::channel();
+        spawn_watcher("/bin/true", &[], |_| false, tx);
+        rx.recv_timeout(Duration::from_secs(6))
+            .expect("no refresh on restart");
+    }
 
     #[test]
     fn command_timeout_and_output() {

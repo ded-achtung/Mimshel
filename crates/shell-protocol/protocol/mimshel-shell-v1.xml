@@ -47,4 +47,19 @@
       <arg name="group" type="uint"/>
     </event>
   </interface>
+
+  <interface name="mimshel_active_frame_v1" version="1">
+    <description summary="active window bounds for the shell's dock">
+      Available only to the shell. Coordinates are logical output coordinates,
+      including decorations. Sent on bind and when the active frame changes.
+      A zero size clears the previous frame.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <event name="geometry">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+    </event>
+  </interface>
 </protocol>

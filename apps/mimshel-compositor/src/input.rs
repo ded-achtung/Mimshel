@@ -60,26 +60,12 @@ impl State {
                 if let Some(drag) = self.drag.clone() {
                     self.update_drag(drag);
                 }
-                self.update_frame_pointer();
-                let under = if self.drag.is_some() {
-                    None
-                } else {
-                    self.surface_under()
-                };
-                pointer.motion(
-                    self,
-                    under.map(|(surface, origin)| {
-                        (crate::xwayland::Focus::pointer(self, surface), origin)
-                    }),
-                    &MotionEvent {
-                        location: self.pointer,
-                        serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
+                self.pointer_time = event.time_msec();
+                self.send_pointer_motion(true);
             }
             InputEvent::PointerButton { event, .. } => {
+                self.pointer_time = event.time_msec();
+                self.refresh_pointer();
                 let serial = SERIAL_COUNTER.next_serial();
                 if event.button_code() == 0x110
                     && event.state() == ButtonState::Released
@@ -90,6 +76,7 @@ impl State {
                         self.decoration_pressed = false;
                     }
                     if !pointer.is_grabbed() {
+                        self.refresh_pointer();
                         return;
                     }
                 }
@@ -98,6 +85,7 @@ impl State {
                     && self.decoration_pressed
                 {
                     self.decoration_pressed = false;
+                    self.refresh_pointer();
                     return;
                 }
                 if event.button_code() == 0x110
@@ -226,8 +214,13 @@ impl State {
                     },
                 );
                 pointer.frame(self);
+                if event.state() == ButtonState::Released {
+                    self.refresh_pointer();
+                }
             }
             InputEvent::PointerAxis { event, .. } => {
+                self.pointer_time = event.time_msec();
+                self.refresh_pointer();
                 let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
                 for axis in [Axis::Horizontal, Axis::Vertical] {
                     let discrete = event.amount_v120(axis);
@@ -249,6 +242,50 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    /// The window under a stationary pointer can change between input events.
+    pub(crate) fn refresh_pointer(&mut self) {
+        if !self.pointer_inside {
+            return;
+        }
+        if self.drag.is_some() || self.decoration_pressed || self.pointer_handle.is_grabbed() {
+            // Recheck local coordinates once the grab ends.
+            self.pointer_origin = None;
+            return;
+        }
+        self.send_pointer_motion(false);
+    }
+
+    fn send_pointer_motion(&mut self, moved: bool) {
+        self.update_frame_pointer();
+        let pointer = self.pointer_handle.clone();
+        let under = if self.drag.is_some() {
+            None
+        } else {
+            self.surface_under()
+                .map(|(surface, origin)| (crate::xwayland::Focus::pointer(self, surface), origin))
+        };
+        let origin = under.as_ref().map(|(_, p)| *p);
+        // A client may repaint in response to motion. Never feed an unchanged
+        // commit back to it as another motion.
+        if !moved
+            && origin == self.pointer_origin
+            && pointer.current_focus().as_ref() == under.as_ref().map(|(focus, _)| focus)
+        {
+            return;
+        }
+        self.pointer_origin = origin;
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: self.pointer,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: self.pointer_time,
+            },
+        );
+        pointer.frame(self);
     }
 
     /// Toggle output-sized presentation for a frame control.
@@ -420,6 +457,7 @@ impl State {
             width: drag.size.0,
             height: drag.size.1,
         };
+        let start = r;
         if let Some(edge) = drag.edges {
             let left = matches!(
                 edge,
@@ -439,19 +477,17 @@ impl State {
             );
             if left {
                 r.width = (r.width - delta.x).max(1);
-                r.x += drag.size.0 - r.width;
             }
             if right {
                 r.width = (r.width + delta.x).max(1);
             }
             if top {
-                let dy = delta.y.max(-r.y).min(r.height - 1);
-                r.y += dy;
-                r.height -= dy;
+                r.height -= delta.y.max(self.model.area.y - r.y).min(r.height - 1);
             }
             if bottom {
                 r.height = (r.height + delta.y).max(1);
             }
+            r = self.model.resize(id, start, r, left, top);
             if let Some(top) = drag.window.toplevel() {
                 top.with_pending_state(|s| {
                     s.size = Some((r.width, r.height).into());

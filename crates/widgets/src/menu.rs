@@ -45,6 +45,15 @@ pub struct Menu<C> {
     /// Пункт под указателем или выбранный стрелками.
     pub hover: Option<usize>,
     width: f32,
+    scroll: Option<Scroll>,
+}
+
+/// Only the leading, uniform list scrolls. Commands below it stay fixed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Scroll {
+    first: usize,
+    visible: usize,
+    count: usize,
 }
 
 /// Поля сверху и снизу, высота пункта и разделителя.
@@ -84,6 +93,7 @@ impl<C: Copy> Menu<C> {
             entries,
             hover: None,
             width: MIN_WIDTH,
+            scroll: None,
         }
     }
 
@@ -92,8 +102,9 @@ impl<C: Copy> Menu<C> {
     /// program (a global menu with its submenus shown inside, a tray menu)
     /// can be any length; one taller than the screen had rows nobody could
     /// reach, and thousands of rows meant a picture of hundreds of megabytes
-    /// in the service. There is no scrolling yet.
+    /// in the service. For menus with a fixed footer use scroll_prefix.
     pub fn fit(&mut self, max_h: f32) {
+        self.scroll = None;
         if self.height() <= max_h {
             return;
         }
@@ -106,6 +117,47 @@ impl<C: Copy> Menu<C> {
             last.checked = false;
         }
         self.hover = None;
+    }
+
+    /// Limit a leading list of equally spaced rows, keeping the entries
+    /// and their original indices for pointer and keyboard commands.
+    pub fn scroll_prefix(&mut self, count: usize, max_h: f32) {
+        self.scroll = None;
+        if count == 0 || count > self.entries.len() {
+            return;
+        }
+        let fixed = self.height() - count as f32 * ROW;
+        let visible = (((max_h - fixed) / ROW).floor() as usize).max(1);
+        if visible < count {
+            self.scroll = Some(Scroll {
+                first: 0,
+                visible,
+                count,
+            });
+            self.reveal_hover();
+        }
+    }
+
+    fn reveal_hover(&mut self) {
+        if let Some(s) = &mut self.scroll
+            && let Some(i) = self.hover.filter(|&i| i < s.count)
+        {
+            s.first = s.first.clamp((i + 1).saturating_sub(s.visible), i);
+        }
+    }
+
+    pub fn scroll_by(&mut self, rows: isize) -> MenuResult<C> {
+        let Some(s) = &mut self.scroll else {
+            return MenuResult::Nothing;
+        };
+        let first = s.first.saturating_add_signed(rows).min(s.count - s.visible);
+        if s.first == first {
+            return MenuResult::Nothing;
+        }
+        s.first = first;
+        // Enter must never activate a row that was scrolled out of view.
+        self.hover = None;
+        MenuResult::Redraw
     }
 
     /// Размер меню в пикселях (по самой длинной надписи).
@@ -129,7 +181,11 @@ impl<C: Copy> Menu<C> {
     fn rows(&self) -> Vec<(usize, f32)> {
         let mut y = PAD;
         let mut out = Vec::new();
-        for (i, e) in self.entries.iter().enumerate() {
+        let (first, end, footer) = self
+            .scroll
+            .map_or((0, 0, 0), |s| (s.first, s.first + s.visible, s.count));
+        for i in (first..end).chain(footer..self.entries.len()) {
+            let e = &self.entries[i];
             if e.separator_before && i > 0 {
                 y += SEPARATOR;
             }
@@ -196,11 +252,34 @@ impl<C: Copy> Menu<C> {
         };
         match key {
             Key::Down => {
-                self.hover = Some(step(self.hover.unwrap_or(n - 1), true));
+                let before = self
+                    .scroll
+                    .map_or(0, |s| s.first)
+                    .checked_sub(1)
+                    .unwrap_or(n - 1);
+                self.hover = Some(step(self.hover.unwrap_or(before), true));
+                self.reveal_hover();
                 MenuResult::Redraw
             }
             Key::Up => {
                 self.hover = Some(step(self.hover.unwrap_or(0), false));
+                self.reveal_hover();
+                MenuResult::Redraw
+            }
+            Key::PageUp | Key::PageDown if self.scroll.is_some() => {
+                let s = self.scroll.unwrap();
+                let current = self.hover.unwrap_or(s.first);
+                let i = if key == Key::PageUp {
+                    current.saturating_sub(s.visible)
+                } else {
+                    (current + s.visible).min(s.count - 1)
+                };
+                self.hover = Some(if self.entries[i].enabled {
+                    i
+                } else {
+                    step(i, key == Key::PageDown)
+                });
+                self.reveal_hover();
                 MenuResult::Redraw
             }
             Key::Return => match self.hover {
@@ -270,6 +349,20 @@ impl<C: Copy> Menu<C> {
                 disabled_style()
             };
             fonts.draw(&mut pm, &e.label, &style, left, ty, Some(w - left - 8.0));
+        }
+        if let Some(s) = self.scroll {
+            let track = s.visible as f32 * ROW;
+            let thumb = (track * s.visible as f32 / s.count as f32).max(8.0);
+            let top = PAD + (track - thumb) * s.first as f32 / (s.count - s.visible) as f32;
+            if let Some(path) = rounded(w - 5.0, top, 3.0, thumb, 1.5) {
+                pm.fill_path(
+                    &path,
+                    &paint(theme().muted()),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
         pm
     }
@@ -383,6 +476,38 @@ mod tests {
         m.key(Key::Down);
         assert_eq!(m.key(Key::Return), MenuResult::Run(MenuCommand::TogglePin));
         assert_eq!(m.key(Key::Escape), MenuResult::Close);
+    }
+
+    #[test]
+    fn list_scroll_keeps_commands_visible_and_enter_aligned() {
+        let mut m = menu();
+        for _ in 0..23 {
+            m.entries.insert(0, m.entries[0].clone());
+        }
+        m.scroll_prefix(24, 200.0);
+        let h = m.height();
+        assert!(h <= 200.0);
+        let first = PAD + 3.0;
+        let last = h - PAD - 3.0;
+        assert_eq!(m.entry_at(20.0, first), Some(0));
+        assert_eq!(m.entry_at(20.0, last), Some(25));
+        m.motion(20.0, first);
+        assert_eq!(m.scroll_by(4), MenuResult::Redraw);
+        assert_eq!(m.key(Key::Return), MenuResult::Nothing);
+        assert_eq!(m.entry_at(20.0, first), Some(4));
+        assert_eq!(m.entry_at(20.0, last), Some(25));
+        m.key(Key::Down);
+        assert_eq!(m.hover, Some(4));
+        for _ in 0..19 {
+            m.key(Key::Down);
+        }
+        assert!(m.rows().iter().any(|&(i, _)| Some(i) == m.hover && i == 23));
+        m.key(Key::Down);
+        assert_eq!(m.key(Key::Return), MenuResult::Run(MenuCommand::TogglePin));
+        m.key(Key::Up);
+        m.key(Key::PageUp);
+        assert!(m.rows().iter().any(|&(i, _)| Some(i) == m.hover));
+        assert_eq!(m.height(), h);
     }
 
     #[test]

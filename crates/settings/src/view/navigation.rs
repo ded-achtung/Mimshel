@@ -80,8 +80,18 @@ impl SettingsView {
     pub(super) fn draw_sidebar(&mut self, pm: &mut Canvas, fonts: &mut Fonts, _icons: &mut Icons) {
         let h = self.size.1 as f32;
         fill(pm, (0., 0., SIDEBAR_W, h), theme().panel(), 0.);
-        let query = self.query.text().trim().to_lowercase();
-        let mut y = SEARCH_H;
+        let query = self.search_term();
+        let pins = if query.is_empty() {
+            self.favorite_rows()
+        } else {
+            Vec::new()
+        };
+        let mut y = SEARCH_H
+            + if pins.is_empty() {
+                0.
+            } else {
+                SIDE_HEADER + pins.len() as f32 * 29. + 8.
+            };
         let mut entries = Vec::new();
         let mut group = None;
         let active = if self.finding && !query.is_empty() {
@@ -90,7 +100,7 @@ impl SettingsView {
             Some(self.page)
         };
         for (i, page) in self.pages.iter().enumerate() {
-            if !self.matches_page(page) {
+            if !self.matches_page(page, &query) {
                 continue;
             }
             let header = if matches!(page.kind, PageKind::Link(_)) {
@@ -135,6 +145,37 @@ impl SettingsView {
         self.reveal_side = false;
         self.side_h = y + 10.;
         self.side_scroll = self.side_scroll.clamp(0., (self.side_h - h).max(0.));
+        if !pins.is_empty() {
+            let mut y = SEARCH_H - self.side_scroll;
+            self.texts.draw(
+                fonts,
+                pm,
+                t(self.lang, "settings.pins"),
+                &header_style(),
+                20.,
+                y + 4.,
+                Some(SIDEBAR_W - 40.),
+            );
+            y += SIDE_HEADER;
+            for (p, i, label) in pins {
+                let r = (SIDE_PAD, y, SIDEBAR_W - 2. * SIDE_PAD, 28.);
+                let hit = Hit::Favorite(p, i);
+                if self.hover == Some(hit) {
+                    fill(pm, r, theme().hover(), 7.);
+                }
+                self.texts.draw(
+                    fonts,
+                    pm,
+                    &format!("★  {label}"),
+                    &text_style(),
+                    20.,
+                    y + 5.,
+                    Some(SIDEBAR_W - 38.),
+                );
+                self.side_hits.push((r, hit));
+                y += 29.;
+            }
+        }
         if entries.is_empty() {
             for (key, dy, font) in [
                 ("settings.no_matches", 20., text_sel_style()),

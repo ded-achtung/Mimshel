@@ -130,7 +130,7 @@ fn print_check(c: &Check) {
 /// `apply` = false (`mimshel set --no-apply`) — только записать: установщик
 /// пишет несколько настроек и применяет всё разом.
 pub fn set(key: &str, input: &str, apply: bool) -> i32 {
-    let key = match write_setting(key, input) {
+    let key = match write_setting(key, input, apply) {
         Ok(key) => key,
         Err(SetError::Value(key, e)) => {
             println!("✘ {key}: {e}");
@@ -161,7 +161,7 @@ pub enum SetError {
 
 /// Write `key = input` into the config file, as `mimshel set --no-apply`
 /// does; the key as it is called now (`language` → `look.language`).
-pub fn write_setting(key: &str, input: &str) -> Result<String, SetError> {
+pub fn write_setting(key: &str, input: &str, apply: bool) -> Result<String, SetError> {
     // Bare `mimshel set language en` is an alias for `look.language`.
     let key = if key == "language" {
         "look.language".to_string()
@@ -169,14 +169,27 @@ pub fn write_setting(key: &str, input: &str) -> Result<String, SetError> {
         config::current_key(key).to_string()
     };
     let value = setting_value(&key, input).map_err(|e| SetError::Value(key.clone(), e))?;
-    // Создаст файл, если его ещё нет.
-    load_config();
+    // Store::edit can start from defaults. Do not create or migrate a file
+    // before the backup has succeeded, even when wallpaper uses hot reload.
+    let backup =
+        apply && (restarts_service(&key) || key.starts_with("dock.") || key == "look.wallpaper");
+    if !backup {
+        load_config();
+    }
     let Some(path) = config_path() else {
         return Err(SetError::Write("Не найти папку настроек (нет HOME)".into()));
     };
     let (section, name) = key.split_once('.').expect("ключи из SETTINGS с точкой");
     config_store(path.clone())
         .edit(|text| {
+            // Still under the config lock, before the new choice is on disk.
+            if backup {
+                mimshel_setup::backup::ensure_original()?;
+            }
+            if key == "look.wallpaper" {
+                return mimshel_core::wallpaper::select(text, input.trim())
+                    .ok_or_else(|| std::io::Error::other("не удалось изменить обои"));
+            }
             let text = set_value(text, section, name, value)
                 .ok_or_else(|| std::io::Error::other("не удалось изменить настройки"))?;
             if key == "parts.folders" {
@@ -190,19 +203,29 @@ pub fn write_setting(key: &str, input: &str) -> Result<String, SetError> {
     Ok(key)
 }
 
-/// Whether applying `key` restarts the service (everything but the hot
-/// reload of the language and the wallpaper, and the terminal's settings).
+/// Whether the native Mimshel components need a restart for this key.
 pub fn restarts_service(key: &str) -> bool {
     !matches!(
         key,
         "look.language"
+            | "apps.terminal"
+            | "apps.hide"
+            | "apps.dgpu"
+            | "apps.no_dgpu"
+            | "apps.rename"
+            | "menubar.hidden"
+            | "dock.zoom"
+            | "dock.hide"
+            | "dock.icon_size"
+            | "dock.apps"
             | "look.wallpaper"
             | "look.appearance"
             | "look.accent"
             | "look.motion"
             | "look.density"
             | "look.pause_video"
-    ) && !key.starts_with("terminal.")
+    ) && !key.starts_with("look.wallpaper_")
+        && !key.starts_with("terminal.")
         && !key.starts_with("trackpad.")
 }
 
@@ -221,16 +244,21 @@ pub fn apply_setting(key: &str) -> i32 {
 /// The same, with what went wrong (the settings window shows it).
 pub fn apply_setting_checked(key: &str) -> Result<(), String> {
     let (section, name) = key.split_once('.').unwrap_or((key, ""));
-    // Hot reload (v2): language and wallpaper switch without restarting
-    // the daemon, the session or the machine. If no daemon is running,
-    // the setting simply takes effect on the next login. The wallpaper
-    // also goes to xfdesktop and the lock screen first, as `apply
-    // wallpaper` does.
-    if matches!(section, "look" | "trackpad") && !restarts_service(key) {
+    // Let the desktop start drawing as soon as the settings are saved.
+    // Its painter already schedules the lock image after the last choice.
+    // External Plank still needs its own settings applied.
+    if section != "terminal" && !restarts_service(key) && (section != "dock" || load_config().dock)
+    {
+        let reloaded = crate::ui::ask_daemon_reload();
         if name == "wallpaper" {
-            mimshel_setup::parts::apply_wallpaper(&load_config());
+            let config = load_config();
+            if reloaded && config.desktop {
+                mimshel_setup::parts::apply_backdrop(&config)?;
+            } else {
+                mimshel_setup::parts::apply_wallpaper(&config)?;
+            }
         }
-        if crate::ui::ask_daemon_reload() {
+        if reloaded {
             println!("Служба перечитала настройки (без перезапуска)");
         } else {
             println!("Служба не запущена — настройки применятся при следующем запуске");
@@ -328,24 +356,38 @@ pub fn apply_cmd(args: &[String]) -> i32 {
             other => rest.push(other.to_string()),
         }
     }
-    if greeter {
-        let mut code = match mimshel_setup::greeter::apply(&load_config(), dry) {
-            Ok(()) => 0,
-            Err(e) => {
-                println!("✘ {e}");
-                1
-            }
-        };
-        if code == 0 && !rest.is_empty() {
-            code = apply_parts(&rest);
-        }
-        return code;
-    }
-    if dry {
+    if dry && (!greeter || !rest.is_empty()) {
         println!("✘ --dry-run умеет только: mimshel apply greeter --dry-run");
         return 2;
     }
+    if greeter && dry {
+        return mimshel_core::names::preview(|| apply_greeter(&rest, true));
+    }
+    if greeter {
+        return apply_greeter(&rest, false);
+    }
     apply_parts(args)
+}
+
+fn apply_greeter(rest: &[String], dry: bool) -> i32 {
+    let config = if dry {
+        config_path()
+            .map(|p| config_store(p).preview())
+            .unwrap_or_default()
+    } else {
+        load_config()
+    };
+    let mut code = match mimshel_setup::greeter::apply(&config, dry) {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("✘ {e}");
+            1
+        }
+    };
+    if code == 0 && !rest.is_empty() {
+        code = apply_parts(rest);
+    }
+    code
 }
 
 /// Parts listed in `APPLY_PARTS` (the plain `mimshel apply [части…]`).
@@ -387,6 +429,7 @@ fn try_apply(config: &mimshel_core::config::Config, parts: &[&str]) -> Result<()
         let store = config_store(path);
         store
             .edit(|text| {
+                mimshel_setup::backup::ensure_original()?;
                 swap_settings(text)
                     .ok_or_else(|| std::io::Error::other("не удалось изменить настройки"))
             })
@@ -475,23 +518,57 @@ pub fn backup(label: Option<&str>) -> i32 {
 
 /// `mimshel backups`.
 pub fn backups() -> i32 {
-    let all = mimshel_setup::backup::list();
+    let all = match mimshel_setup::backup::inventory() {
+        Ok(all) => all,
+        Err(e) => {
+            println!("✘ Не прочитать список копий: {e}");
+            return 1;
+        }
+    };
     if all.is_empty() {
         println!("Резервных копий нет");
     }
-    for b in all {
-        println!("  {}", b.file_name().unwrap_or_default().to_string_lossy());
+    for (b, result) in all {
+        let name = b.file_name().unwrap_or_default().to_string_lossy();
+        match result {
+            Ok(()) => println!("  {name}"),
+            Err(e) => println!("✘ {name} — {e}"),
+        }
     }
     0
 }
 
 /// `mimshel restore [--dry-run] [ИМЯ]` — по умолчанию самая первая копия.
 pub fn restore(args: &[String]) -> i32 {
-    let dry = args.iter().any(|a| a == "--dry-run");
-    let name = args.iter().find(|a| *a != "--dry-run").map(String::as_str);
-    let Some(src) = mimshel_setup::backup::find(name) else {
-        println!("✘ Нет такой копии. Список: mimshel backups");
-        return 1;
+    let mut dry = false;
+    let mut name = None;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" if !dry => dry = true,
+            value if name.is_none() && !value.is_empty() && !value.starts_with('-') => {
+                name = Some(value)
+            }
+            _ => {
+                println!(
+                    "✘ Неверный аргумент «{arg}». Использование: mimshel restore [--dry-run] [ИМЯ]"
+                );
+                return 2;
+            }
+        }
+    }
+    if dry {
+        return mimshel_core::names::preview(|| restore_selected(name, true));
+    }
+    restore_selected(name, false)
+}
+
+fn restore_selected(name: Option<&str>, dry: bool) -> i32 {
+    let src = match mimshel_setup::backup::select(name) {
+        Ok(src) => src,
+        Err(e) => {
+            println!("✘ {e}");
+            return 1;
+        }
     };
     if dry {
         println!("Откат к {} (ничего не меняется):", src.display());

@@ -1,5 +1,7 @@
 //! Desktop file actions, background transfers and directory watching.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -9,7 +11,7 @@ use inotify::{Inotify, WatchMask};
 use std::collections::{HashMap, HashSet};
 
 use mimshel_apps::entry::DesktopEntry;
-use mimshel_desktop::files::{Item, Kind, MimeDb, free_name, listing, trusted_launcher};
+use mimshel_desktop::files::{FileId, Item, Kind, MimeDb, free_name, listing, trusted_launcher};
 use mimshel_desktop::icon_grid::Slot;
 
 use crate::desktop_ui::DesktopMsg;
@@ -30,6 +32,8 @@ impl DirectoryWatch {
     pub(crate) fn new(dir: &Path) -> std::io::Result<Self> {
         let inotify = Inotify::init()?;
         let mask = WatchMask::CREATE
+            | WatchMask::MOVE_SELF
+            | WatchMask::DELETE_SELF
             | WatchMask::DELETE
             | WatchMask::MOVED_FROM
             | WatchMask::MOVED_TO
@@ -119,23 +123,26 @@ pub fn watch(dir: PathBuf, tx: Sender<Msg>) {
 
 /// Открыть: ярлык — запустить программу, остальное — программой по умолчанию.
 pub fn open(item: &Item) {
-    let path = item.path.display().to_string();
     match item.kind {
-        Kind::Launcher if trusted_launcher(&item.path) => spawn(&["gio", "launch", &path], None),
+        Kind::Launcher if trusted_launcher(&item.path) => {
+            spawn_path(&["gio", "launch"], &item.path)
+        }
         Kind::Launcher => launch_untrusted(item.path.clone()),
         // gio не нашёл программу (бывает, когда список «тип → программа» в
         // ~/.local/share/applications устарел) — пробуем xdg-open.
-        _ => spawn(
-            &[
-                "sh",
-                "-c",
-                "gio open \"$1\" || xdg-open \"$1\"",
-                "open",
-                &path,
-            ],
-            None,
-        ),
+        _ => {
+            if let Err(e) = crate::ui::spawn_detached(open_command(&item.path)) {
+                eprintln!("Не открыть {}: {e}", item.path.display());
+            }
+        }
     }
+}
+
+fn open_command(path: &Path) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "gio open \"$1\" || xdg-open \"$1\"", "open"])
+        .arg(path);
+    cmd
 }
 
 /// Ярлык без права на выполнение: сначала спросить, показав настоящую
@@ -167,7 +174,7 @@ fn launch_untrusted(path: PathBuf) {
             );
             return;
         }
-        spawn(&["gio", "launch", &path.display().to_string()], None);
+        spawn_path(&["gio", "launch"], &path);
     });
 }
 
@@ -218,13 +225,32 @@ pub fn drop_moves(paths: &[PathBuf], into: &Path) -> bool {
 /// do nothing and say nothing. The names go as they are on disk, also those
 /// that are not valid UTF-8.
 pub fn trash<'a>(paths: impl IntoIterator<Item = &'a Path>) {
-    let batches = trash_batches(paths);
+    trash_worker(trash_batches(paths), HashMap::new());
+}
+
+pub(super) fn trash_checked(sources: Vec<(PathBuf, FileId)>) {
+    let batches = trash_batches(sources.iter().map(|(p, _)| p.as_path()));
+    trash_worker(batches, sources.into_iter().collect());
+}
+
+fn trash_worker(batches: Vec<Vec<PathBuf>>, expected: HashMap<PathBuf, FileId>) {
     if batches.is_empty() {
         return;
     }
     std::thread::spawn(move || {
+        let valid = |path: &PathBuf| {
+            expected.is_empty() || expected.get(path).copied() == FileId::read(path)
+        };
+        if batches.len() > 1 && !batches.iter().flatten().all(valid) {
+            error(changed_message());
+            return;
+        }
         let mut failed = Vec::new();
         for batch in batches {
+            if !batch.iter().all(valid) {
+                failed.push(changed_message().into());
+                break;
+            }
             let done = Command::new("gio")
                 .args(["trash", "--"])
                 .args(&batch)
@@ -314,12 +340,12 @@ pub fn new_text_file(dir: &Path) -> Option<PathBuf> {
 
 /// Only one pending rename of a path, including across windows and the desktop.
 /// The guard releases the path on every exit, even if the worker fails to start.
-struct PendingRename(PathBuf);
+pub(super) struct PendingRename(PathBuf);
 static RENAMING: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 impl PendingRename {
-    fn start(path: PathBuf) -> Option<Self> {
+    pub(super) fn start(path: PathBuf) -> Option<Self> {
         RENAMING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -339,6 +365,7 @@ impl Drop for PendingRename {
 pub fn rename_async(
     path: PathBuf,
     name: String,
+    expected: Option<FileId>,
     done: impl FnOnce(PathBuf, Option<PathBuf>) + Send + 'static,
 ) -> bool {
     let Some(guard) = PendingRename::start(path) else {
@@ -347,7 +374,7 @@ pub fn rename_async(
     match std::thread::Builder::new()
         .name("file-rename".into())
         .spawn(move || {
-            let target = match rename(&guard.0, &name) {
+            let target = match rename_checked(&guard.0, &name, expected) {
                 Ok(target) => Some(target),
                 Err(message) => {
                     error(&message);
@@ -365,7 +392,21 @@ pub fn rename_async(
 }
 
 /// Переименовать файл в той же папке. Ошибка — словами для окна.
-pub fn rename(path: &Path, new: &str) -> Result<PathBuf, String> {
+#[cfg(test)]
+fn rename(path: &Path, new: &str) -> Result<PathBuf, String> {
+    rename_checked(path, new, None)
+}
+
+pub(super) fn changed_message() -> &'static str {
+    mimshel_core::i18n::t(mimshel_core::i18n::language_from_config(), "folder.changed")
+}
+
+pub(super) fn rename_checked(
+    path: &Path,
+    new: &str,
+    expected: Option<FileId>,
+) -> Result<PathBuf, String> {
+    use rustix::fs::{Mode, OFlags, RenameFlags, open, openat, renameat_with};
     if new.is_empty() || matches!(new, "." | "..") || new.contains('/') {
         return Err(mimshel_core::i18n::t(
             mimshel_core::i18n::language_from_config(),
@@ -381,48 +422,36 @@ pub fn rename(path: &Path, new: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
-    // Already on a worker. Wait for the actual result even on a slow share.
-    match std::fs::symlink_metadata(&target) {
-        Ok(_) => {
-            return Err(mimshel_core::i18n::t(
-                mimshel_core::i18n::language_from_config(),
-                "desktop.rename_exists",
-            )
-            .replace("{new}", new));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(mimshel_core::i18n::t(
-                mimshel_core::i18n::language_from_config(),
-                "desktop.rename_check_failed",
-            )
-            .replace("{e}", &e.to_string()));
-        }
-    }
-    // std::fs::rename может заменить файл, созданный между проверкой и переименованием.
-    // GNU mv с none-fail не заменяет назначения даже при гонке.
-    let status = Command::new("mv")
-        .args(["--no-clobber", "-T", "--"])
-        .arg(path)
-        .arg(&target)
-        .status()
-        .map_err(|e| {
-            mimshel_core::i18n::t(
-                mimshel_core::i18n::language_from_config(),
-                "desktop.rename_failed",
-            )
-            .replace("{e}", &e.to_string())
-        })?;
-    if !status.success()
-        || std::fs::symlink_metadata(path).is_ok()
-        || std::fs::symlink_metadata(&target).is_err()
+    // Anchor both names to the same parent. A destination created after
+    // preview must still be protected by the kernel at the point of rename.
+    let old = path.file_name().ok_or_else(changed_message)?;
+    let parent = open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| e.to_string())?;
+    let entry = openat(
+        &parent,
+        old,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|_| changed_message())?;
+    if let Some(id) = expected
+        && entry.metadata().ok().as_ref().map(FileId::from) != Some(id)
     {
-        return Err(mimshel_core::i18n::t(
-            mimshel_core::i18n::language_from_config(),
-            "desktop.rename_not_done",
-        )
-        .into());
+        return Err(changed_message().into());
     }
+    renameat_with(&parent, old, &parent, new, RenameFlags::NOREPLACE).map_err(|err| {
+        use mimshel_core::i18n::{language_from_config, t};
+        if err == rustix::io::Errno::EXIST {
+            t(language_from_config(), "desktop.rename_exists").replace("{new}", new)
+        } else {
+            t(language_from_config(), "desktop.rename_failed").replace("{e}", &err.to_string())
+        }
+    })?;
     Ok(target)
 }
 
@@ -450,6 +479,69 @@ fn rename_transfer(src: &Path, dest: &Path) -> bool {
 /// Run the group sequentially; callers display the returned errors.
 fn transfer(pairs: &[(PathBuf, PathBuf)], moving: bool) -> Vec<String> {
     transfer_tracked(pairs, moving).0
+}
+
+// Prefer a failing exit status on a skipped file when cp supports it.
+// Older coreutils still need the independent byte check before commit.
+fn direct_copy_option() -> &'static str {
+    static OPTION: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    OPTION.get_or_init(|| {
+        if Command::new("cp")
+            .args(["--update=none-fail", "--version"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            "--update=none-fail"
+        } else {
+            "--no-clobber"
+        }
+    })
+}
+
+pub(crate) fn copy_error(
+    src: &Path,
+    dest: &Path,
+    err: crate::transfer_job::CopyError,
+    lang: mimshel_core::i18n::Language,
+) -> String {
+    use crate::transfer_job::CopyError;
+    use mimshel_core::i18n::t;
+    let (key, reason, mut names) = match err {
+        CopyError::Published { reason, remaining } => {
+            ("desktop.transfer_published", reason, remaining)
+        }
+        CopyError::Io(reason) => ("desktop.transfer_error", reason, Vec::new()),
+    };
+    let more = names.len() > 8;
+    names.truncate(8);
+    let mut list = names
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more {
+        list.push_str(", …");
+    }
+    let detail = reason.to_string();
+    let detail = match detail.as_str() {
+        "source changed before removal"
+        | "source changed during transfer"
+        | "file changed during verification" => t(lang, "desktop.transfer_changed"),
+        "destination content differs"
+        | "destination inventory differs"
+        | "destination hard links differ"
+        | "destination changed during verification" => t(lang, "desktop.transfer_differs"),
+        _ => &detail,
+    };
+    let message = t(lang, key)
+        .replace("{src}", &src.to_string_lossy())
+        .replace("{dest}", &dest.to_string_lossy())
+        .replace("{e}", detail);
+    if list.is_empty() {
+        message
+    } else {
+        format!("{message}\n{list}")
+    }
 }
 
 fn transfer_tracked(pairs: &[(PathBuf, PathBuf)], moving: bool) -> (Vec<String>, bool) {
@@ -509,18 +601,42 @@ fn transfer_tracked(pairs: &[(PathBuf, PathBuf)], moving: bool) -> (Vec<String>,
         }
         let rename = moving && rename_transfer(src, dest);
         let mut cmd = Command::new(if rename { "mv" } else { "cp" });
-        cmd.args(["--no-clobber", "-T"]);
         let phone = !rename && dest.starts_with(mimshel_folder::gvfs_dir());
+        let option = if phone {
+            direct_copy_option()
+        } else {
+            "--no-clobber"
+        };
+        cmd.args([option, "-T"]);
         if !rename {
             // Phones (MTP over gvfs) do not keep owners and permissions:
             // `cp -a` would copy the file and still report a failure.
             cmd.arg(if phone { "-r" } else { "-a" });
         }
         let ok = if !rename {
-            job.as_ref().is_some_and(|job| {
-                job.copy_item(&mut cmd, src, dest, index, moving)
-                    .unwrap_or(false)
-            })
+            match job
+                .as_ref()
+                .map(|job| job.copy_item(&mut cmd, src, dest, index, moving))
+            {
+                Some(Ok(ok)) => ok,
+                Some(Err(e)) if !job.as_ref().is_some_and(|j| j.stopped()) => {
+                    let lang = mimshel_core::i18n::language_from_config();
+                    let partial = phone
+                        && matches!(e, crate::transfer_job::CopyError::Io(_))
+                        && dest.symlink_metadata().is_ok();
+                    let mut msg = copy_error(src, dest, e, lang);
+                    if partial {
+                        msg.push('\n');
+                        msg.push_str(
+                            &mimshel_core::i18n::t(lang, "desktop.transfer_partial")
+                                .replace("{dest}", &dest.to_string_lossy()),
+                        );
+                    }
+                    errors.push(msg);
+                    continue;
+                }
+                _ => false,
+            }
         } else {
             cmd.arg("--")
                 .arg(src)
@@ -604,29 +720,65 @@ fn places_file() -> PathBuf {
     mimshel_core::names::dir_in(&state).join("desktop-icons")
 }
 
-pub fn load_places() -> HashMap<String, Slot> {
-    std::fs::read_to_string(places_file())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let (pos, name) = l.split_once('\t')?;
+// Hex-encode the exact Unix file name bytes, including newlines and invalid UTF-8.
+const PLACES_V2: &str = "# mimshel desktop-icons v2";
+
+fn parse_places(text: &str) -> HashMap<OsString, Slot> {
+    let v2 = text.lines().next() == Some(PLACES_V2);
+    text.lines()
+        .filter_map(|line| {
+            let (pos, name) = line.split_once('\t')?;
             let (c, r) = pos.split_once(' ')?;
-            Some((name.to_string(), (c.parse().ok()?, r.parse().ok()?)))
+            let name = if v2 {
+                if name.is_empty() || !name.len().is_multiple_of(2) {
+                    return None;
+                }
+                let bytes = name
+                    .as_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| {
+                        let hi = char::from(pair[0]).to_digit(16)?;
+                        let lo = char::from(pair[1]).to_digit(16)?;
+                        Some((hi * 16 + lo) as u8)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                OsString::from_vec(bytes)
+            } else {
+                OsString::from(name)
+            };
+            Some((name, (c.parse().ok()?, r.parse().ok()?)))
         })
         .collect()
 }
 
-pub fn save_places(places: &HashMap<String, Slot>) {
+fn places_text(places: &HashMap<OsString, Slot>) -> String {
+    use std::fmt::Write;
     let mut lines: Vec<String> = places
         .iter()
-        .map(|(name, (c, r))| format!("{c} {r}\t{name}"))
+        .map(|(name, (c, r))| {
+            let mut line = format!("{c} {r}\t");
+            for byte in name.as_bytes() {
+                write!(line, "{byte:02x}").unwrap();
+            }
+            line
+        })
         .collect();
     lines.sort();
+    format!("{PLACES_V2}\n{}\n", lines.join("\n"))
+}
+
+pub fn load_places() -> HashMap<OsString, Slot> {
+    parse_places(&std::fs::read_to_string(places_file()).unwrap_or_default())
+}
+
+pub fn save_places(places: &HashMap<OsString, Slot>) {
     let path = places_file();
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, lines.join("\n") + "\n")?;
+        std::fs::write(&tmp, places_text(places))?;
         std::fs::rename(&tmp, &path)
     };
     if let Err(e) = write() {
@@ -744,11 +896,23 @@ pub fn error(text: &str) {
 
 /// Запустить программу отдельно от службы (в своей группе процессов).
 pub fn spawn(args: &[&str], dir: Option<&Path>) {
+    spawn_command(args, dir, None);
+}
+
+/// Keep the final argument as a Unix path. Lossy display text can name a different file.
+pub fn spawn_path(args: &[&str], path: &Path) {
+    spawn_command(args, None, Some(path));
+}
+
+fn spawn_command(args: &[&str], dir: Option<&Path>, path: Option<&Path>) {
     let Some((program, rest)) = args.split_first() else {
         return;
     };
     let mut cmd = Command::new(program);
     cmd.args(rest);
+    if let Some(path) = path {
+        cmd.arg(path);
+    }
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
@@ -760,6 +924,47 @@ pub fn spawn(args: &[&str], dir: Option<&Path>) {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn icon_positions_roundtrip_filename_bytes_and_read_legacy_rows() {
+        let mut places = parse_places("0 1\told\tname\n1 2\tЧертёж\n");
+        assert_eq!(places[std::ffi::OsStr::new("old\tname")], (0, 1));
+        places.insert("line\n3 4\tother\\file".into(), (1, 3));
+        places.insert(OsString::from_vec(vec![0xff]), (0, 4));
+        places.insert(OsString::from_vec(vec![0xfe]), (0, 5));
+        let encoded = places_text(&places);
+        assert_eq!(parse_places(&encoded), places);
+        assert_eq!(parse_places(&(encoded + "1 2\txy\n3 4\t123\n")), places);
+    }
+
+    #[test]
+    fn both_openers_receive_the_original_unix_path() {
+        use std::{
+            ffi::OsStr,
+            fs,
+            os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let selected = tmp.path().join(OsStr::from_bytes(b"selected-\xff"));
+        fs::write(&selected, "chosen").unwrap();
+        fs::write(tmp.path().join("selected-�"), "other").unwrap();
+        for program in ["gio", "xdg-open"] {
+            let script = tmp.path().join(program);
+            fs::write(
+                &script,
+                "#!/bin/sh\nif [ \"$1\" = open ]; then shift; fi\n/bin/cat -- \"$1\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = open_command(&selected)
+                .env("PATH", tmp.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"chosen");
+            fs::remove_file(script).unwrap();
+        }
+    }
 
     #[test]
     fn pending_rename_excludes_only_the_same_path() {
