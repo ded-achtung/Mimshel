@@ -7,8 +7,9 @@
 Оболочка рабочего стола для Linux/X11 в стиле macOS на Rust. Окнами управляет
 xfwm4; Mimshel рисует док, строку меню, окна «Поиск» и «Программы» и уведомления.
 Отрисовка — на процессоре через tiny-skia, текст — cosmic-text, связь с X11 —
-x11rb, с D-Bus — zbus. Wayland пока не поддерживается: свой композитор в работе
-(`docs/wayland-plan.md`, `docs/compositor.md`).
+x11rb, с D-Bus — zbus. Экспериментальный композитор Wayland запускается
+в отдельном окне X11. Для него нужны XWayland, EGL и OpenGL ES.
+Инструкция по запуску находится в `apps/mimshel-compositor/README.md`.
 
 ## Возможности
 

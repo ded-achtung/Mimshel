@@ -14,7 +14,7 @@
 single program with a single config file. It draws the menu bar, the dock, the
 desktop, the file manager, the Search and Apps windows, notifications, the
 Control Center, the lock screen and its own terminal. Windows are managed by
-xfwm4 from Xfce. Wayland is not supported yet (see Status).
+xfwm4 from Xfce. A separate experimental compositor runs nested on X11.
 
 The name comes from Saturn's moon Mimas, its Herschel crater, and the word *shell*.
 
@@ -139,8 +139,10 @@ CPU when idle.
 
 Alpha. It is used daily on a real laptop (EndeavourOS, Xfce, X11), but expect
 rough edges. It runs on X11, where the target programs (Houdini and others) run.
-Wayland is being worked on — an own compositor with XWayland, not usable yet:
-the plan and its state are in `docs/wayland-plan.md` and `docs/compositor.md`.
+The experimental Wayland compositor runs inside an X11 window. It needs
+XWayland, EGL and OpenGL ES. Run `tools/nested-session.sh` from the source
+tree with both release binaries in `target/release` to try it with a
+separate shell and D-Bus session. See `apps/mimshel-compositor/README.md`.
 
 **Security notes.**
 - The lock screen protects an unattended session from people at the keyboard. It

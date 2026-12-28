@@ -39,6 +39,10 @@ experimental Wayland compositor runs in a separate window on X11.
   Xfwm4 setting. The offline installer uses the theme revisions, manifests
   and lockfile from the same commit.
 
+### D-Bus
+
+- Updated zbus to 5.19.1 for [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html).
+
 ### Experimental Wayland compositor
 
 - A stationary pointer follows the visible window after minimize and restore.

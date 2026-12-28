@@ -8,6 +8,7 @@ xkbcommon, Wayland, EGL and GLES (Mesa llvmpipe works without a GPU).
 
 ```sh
 cargo build -p mimshel-compositor --locked
+target/debug/mimshel-compositor --version
 MIMSHEL_TIMING=1 target/debug/mimshel-compositor --nested -- kitty
 ```
 

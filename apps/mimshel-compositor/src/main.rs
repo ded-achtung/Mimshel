@@ -4,7 +4,20 @@
 )]
 fn main() -> Result<(), mimshel_compositor::Error> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--nested")) {
+    let mode = args.next();
+    if matches!(
+        mode.as_deref().and_then(std::ffi::OsStr::to_str),
+        Some("--version" | "-V")
+    ) {
+        use std::io::Write;
+        writeln!(
+            std::io::stdout().lock(),
+            "mimshel-compositor {}",
+            mimshel_core::VERSION
+        )?;
+        return Ok(());
+    }
+    if mode.as_deref() != Some(std::ffi::OsStr::new("--nested")) {
         return Err("usage: mimshel-compositor --nested [--shell COMMAND…] [-- COMMAND…]".into());
     }
     let mut remaining: Vec<_> = args.collect();
